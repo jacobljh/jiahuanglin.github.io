@@ -53,7 +53,7 @@ const SIBLIST = (PLAN.siblings || []).concat(PLAN.spineLink ? [PLAN.spineLink] :
 // dirDev: while the new series is built aside (psychology_new), cross-links into it are checked against that folder
 const SIBS = SIBLIST.map(s => { const dev = s.dirDev && !useFinal ? path.join(ALL, s.dirDev) : null; return { name: s.name, dir: dev && fs.existsSync(dev) ? dev : path.join(ALL, s.dir) }; }).filter(s => fs.existsSync(s.dir));
 const sibTitles = {};
-for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) m[f.slice(0, 2)] = h1Of(fs.readFileSync(path.join(s.dir, f), 'utf8')); sibTitles[s.name] = m; }
+for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) { const src = fs.readFileSync(path.join(s.dir, f), 'utf8'); if (src.includes('consolidated-stub')) continue; m[f.slice(0, 2)] = h1Of(src); } sibTitles[s.name] = m; }
 const SIB_RE = new RegExp(SIBLIST.map(s => s.name + '|' + s.dir.split('/')[0]).join('|') || '^$');
 function sibOf(pre) { for (const k of Object.keys(sibTitles)) if (pre.includes(k)) return k; return null; }
 
