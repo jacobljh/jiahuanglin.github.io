@@ -43,7 +43,14 @@ function head(s) { return s.split(/[：:]/)[0].replace(/[「」《》"“”\s]/
 const titles = {}; PLAN.lessons.forEach(l => { titles[pad(l.n)] = l.h1; });
 const SIBS = (PLAN.siblings || []).map(s => ({ name: s.name, dir: path.join(ALL, s.dir) })).filter(s => fs.existsSync(s.dir));
 const sibTitles = {};
-for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) m[f.slice(0, 2)] = h1Of(fs.readFileSync(path.join(s.dir, f), 'utf8')); sibTitles[s.name] = m; }
+// Files that a consolidation move retires (tools/consolidate/moves/*.json "from") and redirect stubs are not real siblings:
+// after a reorder they share a number with the new file, so they must not shadow it.
+const MOVED_FROM = (() => { const out = new Set(); const md = path.join(__dirname, '..', 'consolidate', 'moves');
+  try { for (const j of fs.readdirSync(md).filter(x => x.endsWith('.json'))) for (const mv of JSON.parse(fs.readFileSync(path.join(md, j), 'utf8'))) if (mv && mv.from) out.add(path.join(ALL, mv.from)); } catch (e) {}
+  return out; })();
+for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f)).sort()) {
+  const p = path.join(s.dir, f); if (MOVED_FROM.has(p)) continue; const src = fs.readFileSync(p, 'utf8'); if (src.includes('consolidated-stub')) continue;
+  m[f.slice(0, 2)] = h1Of(src); } sibTitles[s.name] = m; }
 const SIB_RE = new RegExp((PLAN.siblings || []).map(s => s.name + '|' + s.dir.split('/')[0]).join('|') || '^$');
 function sibOf(pre) { for (const k of Object.keys(sibTitles)) if (pre.includes(k)) return k; return null; }
 

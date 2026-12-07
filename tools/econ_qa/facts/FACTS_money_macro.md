@@ -254,3 +254,28 @@
 ---
 
 > 说明：本文件所用的 FRED 序列（M2V、CPIAUCNS、FEDFUNDS、UNRATE、GDPCA、CSUSHPINSA、CMDEBT、GDP、HDTGPDUSQ163N、FPCPITOTLZGJPN、FPCPITOTLZGCHN）与 BIS/Eurostat 数据均在 2026-11-05 读取；FRED 的 2025 年 10 月 CPI 与失业率各缺一个点（该月数据缺口），任何涉及"2025 年 10 月"的同比/环比计算均不得使用 FRED 序列。
+
+---
+
+## Addenda (fix pass 2026-12)
+
+Added 2026-12-06 for the new lesson 18b（长期利率：钱的时间价格由谁决定）and for the valuation 05 counterexample. Same rules as above: [V] = read in the source; only what is written here may be used.
+
+### 【18b】长期利率
+
+- [V] 美联储 2024 年降息：2024-09-18 把联邦基金目标区间下调 50 个基点到 4¾–5%（"decided to lower the target range for the federal funds rate by 1/2 percentage point to 4-3/4 to 5 percent"）；2024-12-18 再降 25 个基点到 4¼–4½%（"lower the target range … by 1/4 percentage point"）。从 5¼–5½% 到 4¼–4½%，2024 年 9–12 月合计下调 1 个百分点（中间 11 月一次 25 个基点，由起止两端推得）。 — https://www.federalreserve.gov/newsevents/pressreleases/monetary20240918a.htm ; https://www.federalreserve.gov/newsevents/pressreleases/monetary20241218a.htm
+- [V] 美国 10 年期国债收益率（FRED DGS10，日度，固定期限）：2024-09-17（首次降息前一天）**3.65%**；2024-12-18 4.50%；2025-01-13 **4.79%**（2024-09 至 2025-02 区间的最高日值）。 — FRED, https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10 （2026-12-06 读取）
+- [V] 同一序列的月均值（FRED DGS10，fq=Monthly，avg）：1981 年 9 月 **15.32%**（1981 年以来最高月均），2020 年 7 月 **0.62%**（最低月均），2026 年 11 月 4.97%。 — 同上，参数 fq=Monthly&fam=avg（2026-12-06 读取）
+- [V] r* 的定义：纽约联储页面称其为 "real short-term interest rate expected to prevail" when the economy is at full strength and inflation is stable；发布 Laubach–Williams（2003）、Holston–Laubach–Williams（2017；2023 年 COVID 后调整）模型估计，LW 估计更新于 2026-11-27。 — https://www.newyorkfed.org/research/policy/rstar
+- [V] 威廉姆斯（John C. Williams，纽约联储主席）2025-08-25 演讲《All the Stars We Cannot See》（墨西哥银行百年会议）：模型估计"exhibited a sizable downtrend over the quarter-century leading up to the COVID-19 pandemic"；原因包括寿命延长、出生率下降两项人口趋势与生产率增速放缓（约 2%（1996–2005）到约 1%（2006–2023））；r* "has not meaningfully rebounded"，四个经济体 GDP 加权估计 "around half of a percent"；引 Laubach–Williams："very imprecise and are subject to considerable real-time mismeasurement"。 — https://www.newyorkfed.org/newsevents/speeches/2025/wil250825
+- [V] Del Negro, Elbarmi & Pham，《The Post-Pandemic Global R*》，Liberty Street Economics，2026-02-25：1990–2019 年 r* 下降的中位估计 "about 3.5 percentage points for both the world and the U.S."（表中美国 −3.27）；2019–2024 年回升约 1 个百分点（全球约 0.8，美国略高于 1）；LW/HLW 模型给出的美国 r* "about 1 percent"，作者自己的 2024 年美国中位估计 0.46%。**与上条的分歧要并列呈现，不要选边。** — https://libertystreeteconomics.newyorkfed.org/2026/02/the-post-pandemic-global-r
+- [V] 维克塞尔（Knut Wicksell）1898 年德文著作《利息与价格》（*Geldzins und Güterpreise*；英译 *Interest and Prices*，1936 年）提出「自然利率」与「货币（市场）利率」之分：市场利率低于自然利率时物价累积上涨，高于时下跌。 — https://mises.org/library/book/interest-and-prices ; https://en.wikipedia.org/wiki/Knut_Wicksell
+- [V] 伯南克 2005-03-10 演讲《全球储蓄过剩与美国经常账户赤字》（"The Global Saving Glut and the U.S. Current Account Deficit"，Sandridge Lecture，弗吉尼亚州里士满）：全球储蓄供给上升有助于解释美国经常账户赤字和低长期实际利率；"From a narrow U.S. perspective, these low long-term rates are puzzling; from a global perspective, they may be less so." — https://www.federalreserve.gov/boarddocs/speeches/2005/200503102/
+- [V] ACM 期限溢价（Adrian, Crump & Moench 2013，五因子无套利期限结构模型）把国债收益率拆成预期短期利率与期限溢价；Liberty Street 2017-03：彭博把该模型的 10 年期期限溢价"traced … into negative territory for much of 2016"，2016 年 11 月回到零以上；1960 年代也曾间或为负。 — https://libertystreeteconomics.newyorkfed.org/2017/03/from-the-vault-factor-this-in/ ; https://libertystreeteconomics.newyorkfed.org/2014/05/treasury-term-premia-1961-present/
+- [V] Diercks & Asnani，《The Treasury Tantrum of 2023》，FEDS Notes，2024-09-03：10 年期收益率从 2023-07-26 的 3.88% 到 2023-10-19 的峰值约升 115 个基点（表中 1.17）；各模型对这次上升的拆分（期限溢价 / 预期短期利率，百分点）：ACM 约 1.16 / 0.01，CR 1.03 / 0.14，KW 0.69 / 0.44，线性回归 0.64 / 0.53，Blue Chip 调查 1.08 / 0.09；作者认为只用收益率的模型（ACM、CR）比结合调查的模型给期限溢价更多份额，调查类可能因反应慢而高估期限溢价的上升。**教学措辞：同一次上涨，不同模型给期限溢价的份额从约六成到几乎全部不等。** — https://www.federalreserve.gov/econres/notes/feds-notes/the-treasury-tantrum-of-2023-20240903.html
+
+### 【valuation 05 反例，供 18b 引用】
+
+- [V] 2 年–10 年美债利差自 2022 年 7 月初持续倒挂，2024 年 3 月超过 1978 年 624 天的纪录（Reuters 引 Deutsche Bank）。 — https://www.kitco.com/news/off-the-wire/2024-03-21/us-treasury-key-yield-curve-inversion-becomes-longest-record
+- [V] 3 个月–10 年利差 2022-10-25 至 2024-12-13 倒挂。 — https://www.usbank.com/investing/financial-perspectives/market-news/treasury-yields-invert-as-investors-weigh-risk-of-recession.html
+- [V] NBER 经济周期年表：最近一次峰 2020 年 2 月、谷 2020 年 4 月；页面没有列出之后的衰退（2026-12-06 读取）。 — https://www.nber.org/research/business-cycle-dating

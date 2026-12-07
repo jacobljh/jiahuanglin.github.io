@@ -17,10 +17,17 @@ for sec in re.finditer(r'<section class="series-group" id="(grp-path-[a-z]+)">(.
         if not os.path.exists(f): print('missing', f); continue
         def link(j):
             return '<a href="%s">%s</a>' % (os.path.relpath(os.path.join(ROOT, tracks[j][2]), os.path.dirname(f)), tracks[j][1])
-        parts = ['<strong>%s</strong>, track %d of %d.' % (gtitle, i + 1, len(tracks))]
-        if i > 0: parts.append('Before this: ' + link(i - 1) + '.')
-        if i < len(tracks) - 1: parts.append('After this: ' + link(i + 1) + '.')
-        parts.append('<a href="%s#%s">All paths</a>' % (os.path.relpath(os.path.join(ROOT, 'index.html'), os.path.dirname(f)), gid))
+        zh = bool(re.search('[\u4e00-\u9fff]', gtitle))
+        if zh:
+            parts = ['<strong>%s</strong>，第 %d / %d 门。' % (gtitle, i + 1, len(tracks))]
+            if i > 0: parts.append('前一门：' + link(i - 1) + '。')
+            if i < len(tracks) - 1: parts.append('后一门：' + link(i + 1) + '。')
+            parts.append('<a href="%s#%s">全部阅读路径</a>' % (os.path.relpath(os.path.join(ROOT, 'index.html'), os.path.dirname(f)), gid))
+        else:
+            parts = ['<strong>%s</strong>, track %d of %d.' % (gtitle, i + 1, len(tracks))]
+            if i > 0: parts.append('Before this: ' + link(i - 1) + '.')
+            if i < len(tracks) - 1: parts.append('After this: ' + link(i + 1) + '.')
+            parts.append('<a href="%s#%s">All paths</a>' % (os.path.relpath(os.path.join(ROOT, 'index.html'), os.path.dirname(f)), gid))
         banner = '<!-- path-banner --><div class="path-banner" style="%s">%s</div><!-- /path-banner -->' % (STYLE, ' '.join(parts))
         h = open(f, encoding='utf-8').read()
         h = re.sub(r'\n?<!-- path-banner -->.*?<!-- /path-banner -->', '', h, flags=re.S)

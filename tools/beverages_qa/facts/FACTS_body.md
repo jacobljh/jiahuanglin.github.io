@@ -238,3 +238,8 @@ Do NOT state any of the following as fact; they were searched for and not confir
 15. 太烫比喝什么更要紧：65 °C 以上的"很烫饮品"被 IARC 列为 2A（可能致食管癌），咖啡本身在 2016 年被降为第 3 类（IARC PR 244）。
 16. 功能饮料 = 咖啡因 + 糖 + 少量维生素/牛磺酸：一罐国际版红牛 80 mg 咖啡因、27 g 糖；深圳 2020 测试 10 款中 9 款含糖 > 10 g/100 mL。运动饮料只在特定情形（>1 小时运动）有意义：ACSM 1996 建议含 4–8% 碳水、钠 0.5–0.7 g/L。中国只有带"蓝帽子"的保健食品才能声称保健功能。
 17. 多数中国成年人消化乳糖能力有限：北方汉族成人乳糖吸收不良 92.3%、蒙古族 87.9%（Wang 1984）；儿童到 7–8 岁乳糖酶缺乏升至 87%（Yang 2000）。无乳糖奶把乳糖拆成葡萄糖+半乳糖，喝起来反而更甜（Brouns 2020 甜度表推导）。
+
+## Addenda (fix pass 2026-12)
+
+- **FDA wording on 400 mg re-checked (content current as of 2024-08-28).** Source: FDA Consumer Update "Spilling the Beans: How Much Caffeine is Too Much?", https://www.fda.gov/consumers/consumer-updates/spilling-beans-how-much-caffeine-too-much — "400 milligrams a day — that's about two to three 12-fluid-ounce cups of coffee — as an amount not generally associated with negative effects"; "toxic effects, like seizures, can be observed with rapid consumption of around 1,200 milligrams". The audit's "(verify)" on `02_caffeine.html` resolves in favour of the lesson's current text; no change made.
+- **Cross-link added (no new number):** `22_why_we_drink.html` and `00_orientation.html` now point to 《酒的逻辑》 17 (ethanol metabolism) and to drinks 00 (shared engine: 拿出来 / 加进去 / 造出来). The ethanol facts live in that lesson's sources box.

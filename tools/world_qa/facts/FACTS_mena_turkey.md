@@ -590,3 +590,10 @@ Method notes:
 - **The Egyptian military's share of GDP.** No reliable figure; Sayigh argues it is smaller than commonly believed.
 - **Kanal İstanbul status after May 2025.**
 - **The "US$4 billion" figure** in the brief for Suez revenue: true only for **calendar 2024** ($3.991 bn). Do not attach it to a fiscal year.
+
+
+## Addenda (fix pass 2026-12)
+
+These are confirmed against sources dated before 2026-12-06. The 「最新状况」 boxes are rendered from `latest.json` by `build_latest.py`.
+
+- [✓] L14 MINURSO lapsed after the Security Council failed to renew it. https://press.un.org/en/2026/sc16498.doc.htm — "is in limbo after the Security Council failed today to adopt two draft resolutions" (SC/16498, 2026-10-30). Morocco's reaction: https://aljazeera.com/news/2026/11/1/why-is-morocco-celebrating-the-defeat-of-a-un-resolution-on-western-sahara (2026-11-01).

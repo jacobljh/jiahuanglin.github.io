@@ -359,3 +359,13 @@ Method notes. (1) The shared web-search budget ran out after about ten searches.
 
 ## Lead amendments (2026-10-13)
 - [V] Canada's total area is **9,984,670 km²** (land 9,093,507 + freshwater 891,163) — Statistics Canada, Canada Year Book (2008/2012 editions), https://www150.statcan.gc.ca/n1/pub/11-402-x/2012000/chap/geo/geo01-eng.htm . The World Bank series AG.SRF.TOTL.K2 shows 15,634,410 km² for 2021–2024, which is a WB data error; do not use it.
+
+
+## Addenda (fix pass 2026-12)
+
+These are confirmed against sources dated before 2026-12-06. The 「最新状况」 boxes are rendered from `latest.json` by `build_latest.py`.
+
+- [✓] L21 Brazil runoff, 2026-10-25. https://aljazeera.com/news/2026/10/26/lula-holds-off-far-right-with-victory-in-brazil-presidential-election — "Brazil's Superior Electoral Court called the race for Lula, who had earned more than 51 percent of the vote."
+- [✓] L21 Venezuela, 2026-01-03: US strike, Maduro taken into US custody, Delcy Rodríguez sworn in as acting president. https://www.pbs.org/newshour/world/what-we-know-about-a-u-s-strike-that-captured-venezuelas-maduro — "The overnight operation left Venezuela reeling, with its leadership uncertain."
+- [✓] L21 Colombia runoff, 2026-06-21: De la Espriella wins narrowly and Cepeda concedes. https://pbs.org/newshour/world/progressive-candidate-concedes-colombian-presidential-election-to-outsider-endorsed-by-trump (search-result title).
+- [✓] L24 US midterms, 2026-11. https://www.wrdw.com/2026/11/18/democrats-flipped-9-us-senate-seats-midterms-most-almost-70-years/ — "Peltola's victory gives Democrats a 56-44 majority when the new Congress begins in January" (AP, 2026-11-18). [✗] The final certified House count was not confirmed, so the page gives none.

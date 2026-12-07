@@ -20,6 +20,7 @@ const FILE = n => PLAN.lessons[n].slug + '.html';
 const H1 = n => PLAN.lessons[n].h1;
 const partOf = n => PLAN.parts.find(p => n >= p.from && n <= p.to).name;
 const B = PLAN.batons;
+const LATEST = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'facts/latest.json'), 'utf8')); } catch (e) { return { lessons: {} }; } })();
 const pad = n => String(n).padStart(2, '0');
 const batonIn = n => n === 0 ? B.in00 : B[`${pad(n - 1)}-${pad(n)}`];
 const batonOut = n => n === TOTAL - 1 ? B[`out${pad(TOTAL - 1)}`] : B[`${pad(n)}-${pad(n + 1)}`];
@@ -46,10 +47,20 @@ const SIBS = [
   { name: '政治的逻辑', dir: path.join(ALL, 'politics/lessons') },
   { name: '人类学', dir: path.join(ALL, 'anthropology/lessons') },
   { name: '刘仲敬思想的逻辑', dir: path.join(ALL, 'liu_zhongjing/lessons') },
+  { name: '政体的逻辑', dir: path.join(ALL, 'regimes/lessons') },
+  { name: '经济的逻辑', dir: path.join(ALL, 'economics/lessons') },
+  { name: '法律的逻辑', dir: path.join(ALL, 'law/lessons') },
 ];
 const sibTitles = {};
-for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) m[f.slice(0, 2)] = h1Of(fs.readFileSync(path.join(s.dir, f), 'utf8')); sibTitles[s.name] = m; }
-const SIB_RE = /地理的逻辑|人类与文明简史|人类简史|政治的逻辑|人类学|刘仲敬思想的逻辑|geography|history|politics|anthropology|liu_zhongjing/;
+// Files that a consolidation move retires (tools/consolidate/moves/*.json "from") and redirect stubs are not real siblings:
+// after a reorder they share a number with the new file, so they must not shadow it.
+const MOVED_FROM = (() => { const out = new Set(); const md = path.join(__dirname, '..', 'consolidate', 'moves');
+  try { for (const j of fs.readdirSync(md).filter(x => x.endsWith('.json'))) for (const mv of JSON.parse(fs.readFileSync(path.join(md, j), 'utf8'))) if (mv && mv.from) out.add(path.join(ALL, mv.from)); } catch (e) {}
+  return out; })();
+for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f)).sort()) {
+  const p = path.join(s.dir, f); if (MOVED_FROM.has(p)) continue; const src = fs.readFileSync(p, 'utf8'); if (src.includes('consolidated-stub')) continue;
+  m[f.slice(0, 2)] = h1Of(src); } sibTitles[s.name] = m; }
+const SIB_RE = /地理的逻辑|人类与文明简史|人类简史|政治的逻辑|人类学|刘仲敬思想的逻辑|政体的逻辑|经济的逻辑|法律的逻辑|同一系列|geography|history|politics|anthropology|liu_zhongjing|regimes|economics|law/;
 function sibOf(pre) { for (const k of Object.keys(sibTitles)) if (pre.includes(k)) return k; return null; }
 
 console.log(`verify: ${files.length} file(s) present of ${TOTAL} planned in ${PLAN.dir}${structureOnly ? ' [structure-only]' : ''}`);
@@ -119,6 +130,19 @@ for (const f of files) {
     }
   }
   if (!/<!-- reviewed:v\d+ -->/.test(t)) W(f, 'missing reviewed:vN marker');
+  // 5a. 「最新状况」 box: must match tools/world_qa/facts/latest.json (edit the JSON, run build_latest.py) and not be stale
+  {
+    const L = LATEST.lessons[pad(n)];
+    const box = t.match(/<!-- latest:start -->([\s\S]*?)<!-- latest:end -->/);
+    if (L && !box) E(f, 'latest.json has an entry but the page has no 「最新状况」 box (run tools/world_qa/build_latest.py)');
+    if (box && !L) E(f, '「最新状况」 box present but no entry in latest.json');
+    if (box && L) {
+      for (const it of L.items) if (!box[1].includes(it.text)) E(f, `「最新状况」 box out of sync with latest.json (run build_latest.py): ${it.text.slice(0, 30)}…`);
+      const asof = (box[1].match(/data-asof="(\d{4}-\d{2}-\d{2})"/) || [])[1];
+      if (!asof || asof !== L.asof) E(f, `「最新状况」 data-asof ${asof} ≠ latest.json ${L.asof}`);
+      else { const days = (Date.now() - Date.parse(asof + 'T00:00:00Z')) / 864e5; if (days > 92) W(f, `「最新状况」 is ${Math.round(days)} days old (asof ${asof}): re-check the facts and update latest.json`); }
+    }
+  }
   // 5b. region-lesson template (04–25)
   const plan = PLAN.lessons[n];
   if (plan.countries) {
@@ -166,7 +190,11 @@ for (const f of files) {
   for (const m of txt.matchAll(/第\s*(\d{1,2})\s*课\s*《([^》]+)》/g)) {
     const num = m[1].padStart(2, '0'), ttl = m[2];
     const pre = txt.slice(Math.max(0, m.index - 24), m.index);
-    const sib = sibOf(pre);
+    let sib = sibOf(pre);
+    if (!sib && pre.includes('同一系列')) {   // 「见同一系列的第 NN 课」: the sibling named most recently before it
+      const wide = txt.slice(Math.max(0, m.index - 200), m.index); let best = -1;
+      for (const k of Object.keys(sibTitles)) { const i = wide.lastIndexOf(k); if (i > best) { best = i; sib = k; } }
+    }
     if (sib) {
       const st = sibTitles[sib];
       if (!st[num]) E(f, `xref 《${sib}》第${m[1]}课 → no such file`);

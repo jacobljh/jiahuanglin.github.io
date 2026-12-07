@@ -256,3 +256,10 @@ Scope: lessons 00–09 (hook & obedience; selectorate theory; revenue; bureaucra
 - Contested event facts (Milea's death, Romanian casualty totals, La Boétie dates) should be taught with the 「说法不一」 formula, giving the official version and the main alternative.
 - Present China-related findings (censorship targeting collective action; fabricated posts as distraction; 2018 term-limit change) as published research findings and official vote counts, without adjectives; the same neutral register applies to all cases (Romania, Syria, Mexico, Russia).
 - Keep "no one can rule alone" as the series' own thesis; attribute specific numbers and quotes only to the sources above.
+
+
+## Addenda (fix pass 2026-12)
+
+- [V] Francis Fukuyama, *Political Order and Political Decay* (Farrar, Straus and Giroux, 2014): political order = the state, the rule of law, democratic accountability, which must be in balance; decay through institutional rigidity ("self-interest of insiders", "cognitive inertia"), "repatrimonialization" by small networks, interest-group capture, and "vetocracy". — https://en.wikipedia.org/wiki/Political_Order_and_Political_Decay . Used in 05.
+- [V] Samuel P. Huntington, *Political Order in Changing Societies* (Yale University Press, 1968): instability comes from "the rapid mobilization of new groups into politics coupled with the slow development of political institutions." — https://en.wikipedia.org/wiki/Political_Order_in_Changing_Societies . Used in 05.
+- [V] Botswana's 30 Oct 2024 vote is counted as the country's thirteenth general election when the 1965 pre-independence election is included (it elected the 13th Parliament); post-independence elections 1969–2024 number 12. Item C4's "13th since 1966" is reworded in 04 to 「从 1965 年第一次大选算起的第 13 次」. — https://www.wikiwand.com/en/articles/2024_Botswana_general_election ; https://journals.ub.bw/index.php/bnr/article/view/2631/1590

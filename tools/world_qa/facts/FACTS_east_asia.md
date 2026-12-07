@@ -323,3 +323,10 @@ Legend: [V] verified from the cited source · [~] approximate / estimated / cont
 ## Lead amendments (2026-10-13)
 - [V] 大韩民国宪法（1987）第 3 条：领土由朝鲜半岛（韩方称"韩半岛"）及其附属岛屿构成；第 4 条：大韩民国追求统一，制定并推行以自由民主基本秩序为基础的和平统一政策。— Constitute Project, https://www.constituteproject.org/constitution/Republic_of_Korea_1987
 - [V] 1991 年 9 月 17 日联合国大会第 46/1 号决议（未经表决通过）同时接纳朝鲜与韩国为会员国；安理会第 702 号决议（1991-08-08，未经表决）先作推荐。朝鲜此前长期反对南北分别入联（反对"两个朝鲜"固定化）。— UN Digital Library A/RES/46/1, https://digitallibrary.un.org/record/282560 ; Wikipedia "Korea and the United Nations" (pointer, for the prior DPRK position)
+
+
+## Addenda (fix pass 2026-12)
+
+These are confirmed against sources dated before 2026-12-06. The 「最新状况」 boxes are rendered from `latest.json` by `build_latest.py`.
+
+- [✓] L06 Takaichi reshuffle, 2026-09-17: Ishin enters the cabinet. https://abcnews.com/International/wireStory/takaichi-shuffles-japans-cabinet-revive-sagging-support-key-136518441 — per the search-result summary, "Former Ishin Secretary-General Hiroshi Nakatsuka was appointed to a ministerial post overseeing regulatory reform". The East Asia Forum page (2026-11-10) returned 403.

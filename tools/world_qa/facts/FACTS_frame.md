@@ -299,3 +299,10 @@ Ethnic / Linguistic / Religious (0 = everyone the same group; 1 = every person d
 - The Bank of Korea's primary release for North Korea's GNI and the exact North/South ratio.
 - A sourced claim that the Himalaya or Alps "shaped" particular states (none checked; use Zomia and the Sahara-border statistics above instead).
 - Dates of first farming in Arabia, the Ethiopian highlands and Russia's forest zone (left as "date uncertain" in the timeline).
+
+
+## Addenda (fix pass 2026-12)
+
+These are confirmed against sources dated before 2026-12-06. The 「最新状况」 boxes are rendered from `latest.json` by `build_latest.py`.
+
+- [✓] L03 Hormuz box: the strait is still closed and the US blockade of Iranian ports continues. https://www.aljazeera.com/news/2026/12/4/why-are-attacks-intensifying-in-the-strait-of-hormuz-and-whats-next — "The Strait of Hormuz will remain closed until Iran's seven conditions are fully met." (Al Jazeera, 2026-12-04)

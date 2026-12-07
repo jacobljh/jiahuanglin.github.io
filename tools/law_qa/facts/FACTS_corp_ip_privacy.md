@@ -166,3 +166,13 @@
 - COPPA 的内容、HIPAA/FCRA 的具体生效日期：只核到年份（Wikipedia）。
 - CPRA 公投具体日期（2020-11-03）：未核，只写「2020 年 11 月」。
 - 欧盟《基本权利宪章》2000 年文本之后（2007/2012 版）第 7、8 条的条号是否变动：未核。
+
+## Addenda (fix pass 2026-12)
+
+Used by the AI paragraph in 15《知识产权》. It is dated 「截至 2026 年 12 月」.
+
+- [✓] Bartz v. Anthropic, ruling by Alsup J. (N.D. Cal.) on 2025-06-23. https://en.wikipedia.org/wiki/Bartz_v._Anthropic — training on the digital copies "constituted fair use"; "the court found that Anthropic's acquisition and retention of millions of pirated books raised separate copyright issues", and those copies were sent to trial.
+- [✓] Bartz settlement, 2025-09. Same URL — "agreed to pay $1.5 billion to settle the case." The page also says a judge acted on it in July 2026; that detail is not used in the lesson.
+- [✓] US Copyright Office on human authorship. https://en.wikipedia.org/wiki/Artificial_intelligence_and_copyright — works not created by a human author "are not eligible for copyright protection".
+- [✓] Beijing Internet Court AI-image ruling, 2023-11-27. Same URL: the page gives the date, but not the parties or the reasoning. The lesson names neither.
+- [✗] Thomson Reuters v. Ross: the 2026 Third Circuit details were not confirmed against a second source, so they are not in the lesson.

@@ -389,3 +389,11 @@ Researched 2026-10-13. Population, area, GDP per capita (current US$) and income
 
 ## Lead amendments (2026-10-13)
 - [V] Russia's official name for the 24 Feb 2022 operation: Putin's televised address of 24 Feb 2022 was titled "On conducting a special military operation" (「特别军事行动」); it invoked Article 51 of the UN Charter (self-defence) and named "demilitarisation and denazification" as goals. Ukraine and Western governments rejected these justifications as a pretext. — Kremlin address 24 Feb 2022 (en.kremlin.ru/events/president/news/67843, not re-opened); Wikipedia "Putin's invasion of Ukraine speech" (pointer), https://en.wikipedia.org/wiki/Putin%27s_invasion_of_Ukraine_speech ; Bloomberg 24 Feb 2022
+
+
+## Addenda (fix pass 2026-12)
+
+These are confirmed against sources dated before 2026-12-06. The 「最新状况」 boxes are rendered from `latest.json` by `build_latest.py`.
+
+- [✓] L17 Abu Dhabi talks ended with a prisoner-exchange agreement and no ceasefire. https://aljazeera.com/news/2026/11/11/russia-ukraine-talks-in-abu-dhabi-end-with-prisoner-exchange-agreement — "a very tough meeting but a productive one" (2026-11-11).
+- [✓] L17 Ukraine v. Russia (Genocide Convention) at the ICJ, written as 「各方说法」. https://www.lawfaremedia.org/article/whats-status-ukraines-case-against-russia-icj — "The court rejected Russia's argument that the court lacked jurisdiction."

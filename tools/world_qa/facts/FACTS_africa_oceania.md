@@ -809,3 +809,12 @@ Method notes: (1) The shared web-search budget was already used up when this fil
 - **Outcome of PNG parliament's Bougainville ratification debate** (after 27 Aug 2026).
 - **Bantu language count** (e.g. "about 500"/"535").
 - **The three-capital arrangement of South Africa** (Pretoria / Cape Town / Bloemfontein): standard, but not fetched this session. The lead may confirm before use.
+
+
+## Addenda (fix pass 2026-12)
+
+These are confirmed against sources dated before 2026-12-06. The 「最新状况」 boxes are rendered from `latest.json` by `build_latest.py`.
+
+- [✓] L25 New Zealand election of 2026-11-07, final result 2026-11-27: no bloc has a majority and Opportunity is the decider. https://www.ajc.com/news/2026/11/deadlocked-final-result-in-new-zealands-election-leaves-a-new-centrist-party-the-decider/ — Luxon: "These negotiations may be challenging and they could take some time."
+- [✓] L25 Bougainville: the PNG parliament rejects recognition of the referendum result. https://aljazeera.com/news/2026/12/2/papua-new-guinea-rejects-bougainvilles-bid-for-independence — "Eighty-one lawmakers voted against recognising the result of the referendum, with 25 voting in favour." (2026-12-02)
+- [✗] L25 New Caledonia status after October 2026: not confirmed, so the page does not update it.

@@ -48,7 +48,8 @@ for (const f of all) titles[f.slice(0, 2)] = h1Of(fs.readFileSync(path.join(DIR,
 const sibTitles = {};
 for (const s of SIBS) {
   if (path.resolve(s.dir) === path.resolve(DIR) || !fs.existsSync(s.dir)) continue;
-  const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) m[f.slice(0, 2)] = h1Of(fs.readFileSync(path.join(s.dir, f), 'utf8'));
+  // skip redirect stubs left by tools/consolidate/apply_moves.py, so a moved lesson's number maps to the live file
+  const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) { const h = fs.readFileSync(path.join(s.dir, f), 'utf8'); if (h.includes('<!-- consolidated-stub -->')) continue; m[f.slice(0, 2)] = h1Of(h); }
   sibTitles[s.name] = m;
 }
 function sibOf(pre) { for (const k of Object.keys(sibTitles)) if (pre.includes(k)) return k; return null; }

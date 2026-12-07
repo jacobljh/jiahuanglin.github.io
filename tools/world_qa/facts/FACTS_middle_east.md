@@ -521,3 +521,13 @@ Researched 2026-10-13. Population, area, GDP per capita and income group come fr
 
 ## Lead amendments (2026-10-13)
 - [V] 7 Oct 2023: per the UN Independent International Commission of Inquiry (report to the HRC, June 2024, A/HRC/56/26 + conference room paper), a coordinated assault by more than 1,000 members of Hamas's military wing and other Palestinian armed groups (joined by some Palestinian civilians) on Israeli civilian sites and military bases near the Gaza border, under cover of a rocket and mortar barrage. — UN News, https://news.un.org/en/story/2024/06/1150946
+
+
+## Addenda (fix pass 2026-12)
+
+These are confirmed against sources dated before 2026-12-06. The 「最新状况」 boxes are rendered from `latest.json` by `build_latest.py`.
+
+- [✓] L11/L12 Hormuz boxes, with the same source as L03. https://www.aljazeera.com/news/2026/12/4/why-are-attacks-intensifying-in-the-strait-of-hormuz-and-whats-next — "The Strait of Hormuz will remain closed until Iran's seven conditions are fully met."
+- [✓] L13 Gaza casualties since the ceasefire. https://www.ochaopt.org/content/humanitarian-situation-report-26-november-2026 — "reported casualties since the October 2025 ceasefire agreement to 1,679 fatalities and 6,100 injuries" (OCHA, 2026-11-26).
+- [✓] L13 Board of Peace and disarmament, written as 「各方说法」. https://pbs.org/newshour/world/board-of-peace-envoy-mladenov-says-ceasefire-hinges-on-hamas-disarmament — "You cannot build a future with armed groups running the streets". Hamas's position: https://www.aljazeera.com/amp/news/2026/7/31/gaza-board-of-peace-announces-hamas-disarmament-agreement-what-we-know.
+- [✓] L13 South Africa v. Israel at the ICJ: the case is still pending and Israel has raised jurisdictional objections. https://www.gov.za/news/media-statements/presidency-notes-icj-order-south-africa-and-israel-case-02-jun-2026 — the Presidency says Israel remains bound by the three provisional-measures orders (from a search-result summary; the statement page itself was not fetched) [~].

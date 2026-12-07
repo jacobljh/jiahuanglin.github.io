@@ -22,12 +22,15 @@ const H1 = n => PLAN.lessons[n].h1;
 const partOf = n => PLAN.parts.find(p => n >= p.from && n <= p.to).name;
 const B = PLAN.batons;
 const pad = n => String(n).padStart(2, '0');
-const batonIn = n => n === 0 ? B.in00 : B[`${pad(n - 1)}-${pad(n)}`];
-const batonOut = n => n === TOTAL - 1 ? B[`out${pad(TOTAL - 1)}`] : B[`${pad(n)}-${pad(n + 1)}`];
+// n = reading position (step-pill n+1); NUM(n) = file number as written in slug/title/crumb/prose ('05b' for an insertion).
+const NUM = n => PLAN.lessons[n].num || pad(PLAN.lessons[n].n);
+const numKey = s => /^\d+$/.test(s) ? s.padStart(2, '0') : s.padStart(3, '0');
+const batonIn = n => n === 0 ? B.in00 : B[`${NUM(n - 1)}-${NUM(n)}`];
+const batonOut = n => n === TOTAL - 1 ? B[`out${NUM(TOTAL - 1)}`] : B[`${NUM(n)}-${NUM(n + 1)}`];
 
 let structureOnly = false; const only = [];
 for (const a of args) { if (a === '--structure-only') structureOnly = true; else only.push(path.basename(a)); }
-const present = fs.readdirSync(DIR).filter(f => /^\d\d_.*\.html$/.test(f)).sort();
+const present = fs.readdirSync(DIR).filter(f => /^\d\d[a-z]?_.*\.html$/.test(f)).sort();
 const files = only.length ? present.filter(f => only.includes(f)) : present;
 let errors = 0, warns = 0;
 const E = (f, m) => { errors++; console.log(`  ✗ ${f}: ${m}`); };
@@ -40,10 +43,17 @@ function plain(s) { return s.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
 function h1Of(t) { const m = t.match(/<h1[^>]*>([\s\S]*?)<\/h1>/); return m ? plain(m[1]) : ''; }
 function head(s) { return s.split(/[：:]/)[0].replace(/[「」《》"“”\s]/g, ''); }
 
-const titles = {}; PLAN.lessons.forEach(l => { titles[pad(l.n)] = l.h1; });
+const titles = {}; PLAN.lessons.forEach((l, i) => { titles[NUM(i)] = l.h1; });
 const SIBS = (PLAN.siblings || []).map(s => ({ name: s.name, dir: path.join(ALL, s.dir) })).filter(s => fs.existsSync(s.dir));
 const sibTitles = {};
-for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) m[f.slice(0, 2)] = h1Of(fs.readFileSync(path.join(s.dir, f), 'utf8')); sibTitles[s.name] = m; }
+// Files that a consolidation move retires (tools/consolidate/moves/*.json "from") and redirect stubs are not real siblings:
+// after a reorder they share a number with the new file, so they must not shadow it.
+const MOVED_FROM = (() => { const out = new Set(); const md = path.join(__dirname, '..', 'consolidate', 'moves');
+  try { for (const j of fs.readdirSync(md).filter(x => x.endsWith('.json'))) for (const mv of JSON.parse(fs.readFileSync(path.join(md, j), 'utf8'))) if (mv && mv.from) out.add(path.join(ALL, mv.from)); } catch (e) {}
+  return out; })();
+for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d[a-z]?_.*\.html$/.test(f)).sort()) {
+  const p = path.join(s.dir, f); if (MOVED_FROM.has(p)) continue; const src = fs.readFileSync(p, 'utf8'); if (src.includes('consolidated-stub')) continue;
+  m[f.split('_')[0]] = h1Of(src); } sibTitles[s.name] = m; }
 const SIB_RE = new RegExp((PLAN.siblings || []).map(s => s.name + '|' + s.dir.split('/')[0]).join('|') || '^$');
 function sibOf(pre) { for (const k of Object.keys(sibTitles)) if (pre.includes(k)) return k; return null; }
 
@@ -51,8 +61,8 @@ console.log(`verify: ${files.length} file(s) present of ${TOTAL} planned in ${PL
 
 for (const f of files) {
   const t = fs.readFileSync(path.join(DIR, f), 'utf8');
-  const n = parseInt(f.slice(0, 2), 10);
-  if (!PLAN.lessons[n] || FILE(n) !== f) { E(f, `not in plan (want ${PLAN.lessons[n] ? FILE(n) : '—'})`); continue; }
+  const n = PLAN.lessons.findIndex(l => l.slug + '.html' === f);
+  if (n < 0) { E(f, 'not in plan (no lessons.json entry with this slug)'); continue; }
   const body = stripComments(stripScripts(t));
   const size = Buffer.byteLength(t);
   if (size < 18000 || size > 56000) W(f, `size ${Math.round(size / 1024)} KB (aim 22–48 KB)`);
@@ -76,9 +86,9 @@ for (const f of files) {
   const want = `第 ${n + 1} 课 / 共 ${TOTAL} 课`;
   if (!pill) E(f, 'no step-pill'); else if (pill[1].trim() !== want) E(f, `step-pill "${pill[1]}" want "${want}"`);
   const tt = t.match(/<title>([^<]*)<\/title>/);
-  const wantTitle = `${pad(n)} · ${H1(n)} | ${PLAN.series}`;
+  const wantTitle = `${NUM(n)} · ${H1(n)} | ${PLAN.series}`;
   if (!tt || tt[1] !== wantTitle) E(f, `<title> "${tt && tt[1]}" want "${wantTitle}"`);
-  if (!t.includes(`<span class="crumb">${pad(n)}</span>`)) E(f, 'crumb number missing/mismatch');
+  if (!t.includes(`<span class="crumb">${NUM(n)}</span>`)) E(f, 'crumb number missing/mismatch');
   if (h1Of(t) !== H1(n)) E(f, `h1 "${h1Of(t)}" want "${H1(n)}"`);
   const kick = t.match(/<p class="kicker">([^<]*)<\/p>/);
   if (!kick || kick[1] !== partOf(n)) E(f, `kicker "${kick && kick[1]}" want "${partOf(n)}"`);
@@ -93,7 +103,7 @@ for (const f of files) {
       if (L[2] !== '被什么逼出' || M[2] !== '本课' || R[2] !== '逼出下一课' || !M[1]) E(f, 'chain labels must be 被什么逼出 / 本课 (class="this") / 逼出下一课');
       if (plain(L[3]) !== batonIn(n)) E(f, `chain left ≠ baton in\n      got:  ${plain(L[3])}\n      want: ${batonIn(n)}`);
       const r = plain(R[3]);
-      const wantR = n === TOTAL - 1 ? batonOut(n) : `${batonOut(n)} → ${pad(n + 1)}`;
+      const wantR = n === TOTAL - 1 ? batonOut(n) : `${batonOut(n)} → ${NUM(n + 1)}`;
       if (r !== wantR) E(f, `chain right ≠ baton out\n      got:  ${r}\n      want: ${wantR}`);
     }
   }
@@ -116,7 +126,7 @@ for (const f of files) {
     else {
       const p = plain(nx[1]);
       if (!p.startsWith(batonOut(n))) E(f, '下一步 must start with the exit baton verbatim');
-      if (!p.includes(`第 ${pad(n + 1)} 课《${H1(n + 1)}》`)) E(f, `下一步 must name 第 ${pad(n + 1)} 课《${H1(n + 1)}》`);
+      if (!p.includes(`第 ${NUM(n + 1)} 课《${H1(n + 1)}》`)) E(f, `下一步 must name 第 ${NUM(n + 1)} 课《${H1(n + 1)}》`);
     }
   }
   if (!t.includes('<!-- reviewed:v1 -->')) W(f, 'missing reviewed:v1 marker');
@@ -129,8 +139,8 @@ for (const f of files) {
     const prev = n === 0 ? 'index.html' : FILE(n - 1), next = n === TOTAL - 1 ? 'index.html' : FILE(n + 1);
     if (hrefs[0] !== prev) E(f, `footer prev ${hrefs[0]} want ${prev}`);
     if (hrefs[1] !== next) E(f, `footer next ${hrefs[1]} want ${next}`);
-    const wantPrevT = n === 0 ? '← 课程总览' : `${pad(n - 1)} · ${H1(n - 1)}`;
-    const wantNextT = n === TOTAL - 1 ? '回到课程总览 →' : `${pad(n + 1)} · ${H1(n + 1)}`;
+    const wantPrevT = n === 0 ? '← 课程总览' : `${NUM(n - 1)} · ${H1(n - 1)}`;
+    const wantNextT = n === TOTAL - 1 ? '回到课程总览 →' : `${NUM(n + 1)} · ${H1(n + 1)}`;
     if (ttls[0] !== wantPrevT) E(f, `footer prev label "${ttls[0]}" want "${wantPrevT}"`);
     if (ttls[1] !== wantNextT) E(f, `footer next label "${ttls[1]}" want "${wantNextT}"`);
   }
@@ -145,8 +155,8 @@ for (const f of files) {
   if (/\\(text|texttt|frac|sqrt|cdot|times|to)\b|\$\$/.test(txt)) E(f, 'LaTeX-style escape in prose');
   if (/[他她]们?的?(?:认为|说|发现)/.test(txt) && false) W(f, 'pronoun');
   // 9. xref: 第 NN 课《title》
-  for (const m of txt.matchAll(/第\s*(\d{1,2})\s*课\s*《([^》]+)》/g)) {
-    const num = m[1].padStart(2, '0'), ttl = m[2];
+  for (const m of txt.matchAll(/第\s*(\d{1,2}b?)\s*课\s*《([^》]+)》/g)) {
+    const num = numKey(m[1]), ttl = m[2];
     const pre = txt.slice(Math.max(0, m.index - 24), m.index);
     const sib = sibOf(pre);
     if (sib) {
@@ -161,10 +171,10 @@ for (const f of files) {
       E(f, `xref 第${m[1]}课《${ttl}》 but lesson ${num} is 《${titles[num]}》${hit ? ` (title is lesson ${hit[0]})` : ''}`);
     }
   }
-  for (const m of txt.matchAll(/第\s*(\d{1,2})\s*课(?!\s*\/\s*共)/g)) {
+  for (const m of txt.matchAll(/第\s*(\d{1,2}b?)\s*课(?!\s*\/\s*共)/g)) {
     const pre = txt.slice(Math.max(0, m.index - 24), m.index);
     if (SIB_RE.test(pre)) continue;
-    if (parseInt(m[1], 10) > TOTAL - 1) E(f, `bare ref 第${m[1]}课 > max lesson ${TOTAL - 1}`);
+    if (!titles[numKey(m[1])]) E(f, `bare ref 第${m[1]}课 is not a lesson number of this series`);
     if (m[1].length === 1) W(f, `ref 第${m[1]}课 should be two digits (第 0${m[1]} 课)`);
   }
   // 10. random/date in scripts; widget ids prefixed
@@ -172,7 +182,7 @@ for (const f of files) {
     const code = s[1].replace(/\/\*[\s\S]*?\*\//g, '').replace(/(^|[^:'"\\])\/\/.*$/gm, '$1');
     if (/Math\.random|new Date|Date\.now/.test(code)) E(f, 'Math.random/Date in widget code');
   }
-  const pre = `w${pad(n)}-`;
+  const pre = `w${NUM(n)}-`;
   for (const m of body.matchAll(/\bid="([^"]+)"/g)) if (!m[1].startsWith(pre)) E(f, `id "${m[1]}" lacks prefix ${pre}`);
 
   // 11. headless widget run (child process)

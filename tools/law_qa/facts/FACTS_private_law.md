@@ -219,3 +219,22 @@
 - Calabresi《The Costs of Accidents》的三类成本（primary/secondary/tertiary）定义。
 - Shavell (1980) "Strict Liability versus Negligence" 摘要的原文（只有检索转述）。
 - Towers Watson 报告原文、占 GDP 比例；Danzon 等对医疗事故律师费占比的估计：均未核。
+
+## Addenda (fix pass 2026-12)
+
+Used by the new lesson 05b《家庭：一份法律替你写好的长期合同》 and the econ cross-links in 03/04/06.
+
+- [✓] 《民法典》第 1062 条（夫妻共同财产）. https://zh.wikisource.org/wiki/中华人民共和国民法典/第五编_婚姻家庭 — "夫妻在婚姻关系存续期间所得的下列财产，为夫妻的共同财产"; (一) 工资、奖金、劳务报酬.
+- [✓] 第 1063 条（个人财产）. Same URL — "（一）一方的婚前财产".
+- [✓] 第 1088 条（家务补偿）. Same URL — "夫妻一方因抚育子女、照料老年人、协助另一方工作等负担较多义务的，离婚时有权向另一方请求补偿".
+- [✓] 第 1087 条（离婚财产分割）. Same URL — "按照照顾子女、女方和无过错方权益的原则判决". 1065 条（约定财产制）and 1077 条（离婚冷静期）were read on the same page; no quote is kept.
+- [✓] 第 1123 条（法定、遗嘱、遗赠扶养协议的顺位）. https://zh.wikisource.org/wiki/中华人民共和国民法典/第六编_继承 — "继承开始后，按照法定继承办理；有遗嘱的，按照遗嘱继承或者遗赠办理".
+- [✓] 第 1127 条（法定继承顺序）. Same URL — "（一）第一顺序：配偶、子女、父母".
+- [✓] 第 1133 条（遗嘱自由）. Same URL — "自然人可以依照本法规定立遗嘱处分个人财产".
+- [✓] 第 1141 条（必留份）. Same URL — "遗嘱应当为缺乏劳动能力又没有生活来源的继承人保留必要的遗产份额". 1130 条（同一顺序一般均等）was read on the same page.
+- [✓] BGB §1363（Zugewinngemeinschaft）. https://www.gesetze-im-internet.de/bgb/__1363.html — "Die Ehegatten leben im Güterstand der Zugewinngemeinschaft, wenn sie nicht durch Ehevertrag etwas anderes vereinbaren."
+- [✓] BGB §2303（Pflichtteil = half）. https://www.gesetze-im-internet.de/bgb/__2303.html — "Der Pflichtteil besteht in der Hälfte des Wertes des gesetzlichen Erbteils."
+- [✓] Inheritance (Provision for Family and Dependants) Act 1975 s.1. https://www.legislation.gov.uk/ukpga/1975/63/section/1 — "is not such as to make reasonable financial provision for the applicant".
+- [✓] Forced heirship, civil-law framing. https://en.wikipedia.org/wiki/Forced_heirship — "a form of testate partible inheritance which mandates how the deceased's estate is to be disposed".
+- [✓] Coase theorem, for the link from 06 to economics 08. https://en.wikipedia.org/wiki/Coase_theorem — "postulates the economic efficiency of an economic allocation or outcome in the presence of externalities".
+- [~] England's testamentary freedom is written in 05b only as "the 1975 Act lets the court step in". Testamentary_freedom and Ilott v The Blue Cross on Wikipedia were read but are not quoted.

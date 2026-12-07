@@ -46,7 +46,8 @@ const SIBS = [
   { name: '酒的逻辑', dir: path.join(ALL, 'drinks/lessons') },
 ];
 const sibTitles = {};
-for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) m[f.slice(0, 2)] = h1Of(fs.readFileSync(path.join(s.dir, f), 'utf8')); sibTitles[s.name] = m; }
+// skip redirect stubs left by tools/consolidate/apply_moves.py, so a moved lesson's number maps to the live file
+for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f))) { const h = fs.readFileSync(path.join(s.dir, f), 'utf8'); if (h.includes('<!-- consolidated-stub -->')) continue; m[f.slice(0, 2)] = h1Of(h); } sibTitles[s.name] = m; }
 const SIB_RE = /烹饪的逻辑|从零学会做饭|酒的逻辑|cooking|drinks/;
 function sibOf(pre) { for (const k of Object.keys(sibTitles)) if (pre.includes(k)) return k; return null; }
 
