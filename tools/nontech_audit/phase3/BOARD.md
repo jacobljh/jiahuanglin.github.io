@@ -60,3 +60,19 @@ moves for re-chain swaps + math split, linkcheck, sibling lists in other kits).
 - Launched rel G3 (08–10), rel G4 (11–14), phys R6 (18), crim R1 (00–05).
 - bio R1 (00–05) done. Calls: keep bridge sentences (non-coding DNA as switch sites; 存款 = sugar/fat; vitalism line) and
   correct given names in source notes. Coordinator added bio 01 → physics 11, bio 02 → physics 10 (random walk).
+
+## 2026-12-07 — user: "skip the review and start commit and push" → COMMITTED + PUSHED 453b87b
+- Reviewers stopped (bio 11–16 partly reviewed, phys 18 unreviewed, crim reviews barely started). Rulings applied by
+  hand: Wolfgang 6% removed (crim 05/06); Mayfield name KEPT (case name in the OIG report title; FACTS wording).
+- Committed: physics (19), biology (21), crim swap (20, crim_rechain.json), cm swap (13, cm_rechain.json), ml_math split,
+  master cards/paths (B: physics first; C renamed 生命与心智, biology first), banners, EPUB volumes physics + life,
+  theme tags, anchor-text fixer, verifier stub-skip + new siblings.
+- NOT committed: all_lessons/religion (writers G3 08–10, G4 11–14, G5 15–18 still running; 00–07 on disk), tools/rel_qa,
+  the two *_next staging folders (redundant now), dist/.
+- Religion still owes: finish writing → (review?) → master card in 通识 D after history, PATHS, banners, EPUB, theme
+  inject, inbound links (anthropology/history/philosophy), commit.
+
+## 2026-12-07 — user: "let's commit and push" (religion) → all 19 religion lessons written (no review pass)
+- Wired: track index rebuilt (build_index), master card in 通识 D after history, PATHS, banners, EPUB volume (人类与文明 #3),
+  theme tags, inbound links from anthropology 10 + history 09. verify 0 errors (2 warnings = 「正信」 inside the verbatim
+  08-09 baton); linkcheck 0 broken site-wide. Writer flags for a later review in tools/rel_qa/briefs/WRITER_FLAGS.md.

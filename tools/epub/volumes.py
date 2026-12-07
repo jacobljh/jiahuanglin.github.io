@@ -334,6 +334,16 @@ VOLUMES: list[Volume] = [
         series_index=2,
     ),
     Volume(
+        "religion",
+        "宗教的逻辑",
+        "zh-CN",
+        "宗教",
+        "两副眼镜看宗教：局外人看它怎样让陌生人之间的承诺变得可信，传统自己怎样讲自己——不判断任何一种宗教的真假。",
+        [_p("religion", "宗教的逻辑")],
+        series="人类与文明",
+        series_index=3,
+    ),
+    Volume(
         "life",
         "生命的逻辑",
         "zh-CN",
