@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 14: when one GPU cannot hold the model or its batch, split the model across GPUs. Compare tensor parallelism, replication and pipeline parallelism by per-token latency and by throughput, with the all-reduce cost per decode step and the memory each split leaves for the KV cache.">
+<title>14 · Parallel inference | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">14 · Parallel inference</span><span class="step-pill">lesson 14 / 19</span></div></header>
+<main>
+
+<h1>Parallel inference</h1>
+<p class="subtitle">A 70-billion-parameter model in BF16 does not fit on an 80 GB GPU, and a model that fits may leave no room for the cache. Split it. Tensor parallelism cuts every layer across GPUs so each reads a fraction of the weights per step, and pays two all-reduces per layer for it; replication copies the whole model and pays nothing; pipeline parallelism cuts the stack of layers. Which one wins depends on whether you are buying latency or throughput, and on how much memory each split leaves for the KV cache.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A decode step is a read of the weights plus a read of the cache (lesson 1). Splitting a model across GPUs changes two things: how many bytes each GPU reads per step, which sets latency, and how much memory each GPU has left for the cache, which sets the batch and therefore throughput. Tensor parallelism divides both the read and the weight memory by the number of GPUs, at the cost of communication inside every layer. Replication divides neither; it multiplies the number of independent batches. The arithmetic below is enough to choose between them for a given model, context length and latency target.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 13</b>One GPU's memory and bandwidth cap the model size and the batch; serving bigger models needs several GPUs.</span>
+  <span class="this"><b>This step</b>Compare tensor parallelism (split every layer, pay an all-reduce per layer) with replication (copy the model, pay nothing) and pipeline parallelism, by latency and by throughput.</span>
+  <span><b>Forces 15</b>Prefill and decode want different parallelism and different batch sizes, yet they share the same GPUs and interfere.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) The single-GPU ceiling for a 70B model, in bytes and milliseconds. (2) Tensor parallelism: what is split, what is communicated, and what the all-reduce costs per decode step. (3) Replication, and why per-GPU throughput at batch 1 is the same either way. (4) Memory changes the answer: the split decides how big a batch fits. (5) Pipeline parallelism, and where it is used at inference. (6) When attention has one KV head: data-parallel attention.
+</div>
+
+<h2>1 · The single-GPU ceiling</h2>
+
+<p>Take Llama-3.1-70B on H100s: 80 layers, model width 8,192, 64 query heads and 8 KV heads of dimension 128. In BF16 its weights are about 140 GB, against 80 GB of HBM, so it cannot run on one GPU at all. If it could, every decode step would stream all 140 GB through the GPU's 3.35 TB/s of HBM bandwidth:</p>
+
+<p class="math block">time per step ≥ weight bytes ÷ HBM bandwidth = 140 GB ÷ 3.35 TB/s ≈ 41.8 ms</p>
+
+<p>That is about 24 tokens per second for a single sequence, at perfect bandwidth. The cache is the other half of the read. At 327,680 bytes (320 KiB) per token (lesson 2), one sequence with 4,096 tokens of context holds 1.34 GB of cache, read every step. Both reads are bandwidth; neither is arithmetic. The H100's ridge point is about 295 FLOP per byte, and decode does about one FLOP per weight byte per sequence in the batch (two FLOPs per weight per token, two bytes per BF16 weight), so the weight read only stops dominating somewhere around a batch of 200 to 300 sequences. Below that, splitting the read across more GPUs' bandwidth is the lever.</p>
+
+<h2>2 · Tensor parallelism: split every layer, all-reduce twice</h2>
+
+<p>Megatron-style tensor parallelism splits each layer's matrices across <span class="math">N</span> GPUs so that the layer needs only two collective operations in the forward pass. In the MLP the first matrix is split by columns (each GPU computes a slice of the hidden activations, with no communication) and the second by rows (each GPU produces a partial sum of the output); an all-reduce adds the partial sums. Attention is split by heads the same way, with an all-reduce after the output projection. Inference runs only the forward pass, so a decode step costs</p>
+
+<p class="math block">all-reduces per step = 2 · layers = 160 for Llama-3.1-70B</p>
+
+<p>half of what a training step pays, since training repeats them in the backward pass. Each all-reduce carries one row of activations per sequence: 8,192 × 2 bytes = 16 KiB per token. With NCCL's ring or tree algorithms a rank moves <span class="math">2(N − 1)/N</span> times the message, so at <span class="math">N</span> = 8 and a batch of 32 the 512 KiB all-reduce puts about 0.9 MiB on each GPU's link: about 2 µs at NVLink's roughly 450 GB/s per direction. The bandwidth term is negligible. What is not negligible is the fixed cost of each call (launch, synchronisation, the latency of the collective), and 160 of them per step add up. That per-call cost depends on the library, the topology and whether the all-reduce is fused with the matmul; measure it on your system. The widget below makes it a parameter you set, defaulting to 10 µs as an assumption: 160 calls then add 1.6 ms to every step.</p>
+
+<p>What tensor parallelism buys: each GPU reads <span class="math">1/N</span> of the weights, so the weight-read floor becomes 20.9 ms at <span class="math">N</span> = 2, 10.4 ms at 4 and 5.2 ms at 8. Each GPU also stores <span class="math">1/N</span> of the weights and, because attention is split by heads, <span class="math">1/N</span> of every sequence's cache, as long as <span class="math">N</span> does not exceed the number of KV heads. Llama-3.1-70B has 8 KV heads, so <span class="math">N</span> = 8 gives each GPU one KV head and 40 KiB per token; at <span class="math">N</span> = 16 two GPUs would need the same head, and the cache would be duplicated rather than split. An 8-GPU H100 server is also where NVLink ends; beyond it, collectives cross the much slower network between machines (about 50 GB/s per InfiniBand NIC). Both limits put the usual ceiling for tensor parallelism at one server.</p>
+
+<p>Prefill gains even more directly. Its time is compute: a 2,048-token prompt on a 70B model is about 2 × 70 × 10<sup>9</sup> × 2,048 ≈ 2.9 × 10<sup>14</sup> FLOPs, about 290 ms of an H100's dense BF16 peak, and about 36 ms when eight GPUs share it. Time to first token scales down with <span class="math">N</span> as long as each GPU's slice of the matmul stays large.</p>
+
+<h2>3 · Replication: copy the model, communicate nothing</h2>
+
+<p>The alternative is to give each copy of the model its own GPUs and send different requests to different copies. Nothing crosses between copies, so no all-reduce. At batch 1 the comparison is stark and simple. With eight GPUs and a model that fits on one (Llama-3.1-8B: 16 GB in BF16, 32 layers):</p>
+
+<table>
+<tr><th>layout on 8 H100s</th><th>time per token (all-reduce at the assumed 10 µs)</th><th>tokens/s, all 8 GPUs (batch 1 per copy)</th></tr>
+<tr><td>8 copies, no tensor parallelism</td><td>4.94 ms</td><td>1,621</td></tr>
+<tr><td>1 copy, tensor parallel over 8</td><td>1.26 ms (0.62 ms reading, 0.64 ms in 64 all-reduces)</td><td>794</td></tr>
+</table>
+
+<p>At the assumed 10 µs per all-reduce, tensor parallelism made each token 3.9 times faster and the cluster half as productive, because eight GPUs now serve one sequence and the all-reduces are pure overhead. Without any all-reduce cost the two layouts would produce the same tokens per second: the same bytes are read either way, just spread differently. That is the first rule: <strong>tensor parallelism trades throughput for latency; it never adds throughput by itself.</strong> Choose it when a latency target demands it, or when the model does not fit otherwise.</p>
+
+<h2>4 · Memory decides the batch, and the batch decides throughput</h2>
+
+<p>Real servers do not run batch 1; continuous batching (lesson 6) fills the batch as far as memory allows. And here the splits differ in a way the batch-1 comparison hides. A GPU's memory holds its share of the weights plus the cache of its sequences; whatever the weights leave is the batch. The widget assumes 90% of 80 GB is usable for the two (the rest goes to activations and the runtime, an assumption), a context of 4,096 tokens per sequence, and the per-call all-reduce cost above.</p>
+
+<div class="widget" id="w14">
+  <div class="title">Eight GPUs, four ways to split them</div>
+  <div class="hint">Each curve is one layout of 8 H100s: 8 copies with no tensor parallelism (TP1 ×8), 4 copies of TP2, 2 of TP4, or 1 of TP8. Along each curve the batch per copy doubles from 1 until memory runs out (the last point is the largest batch that fits). x: time per decode step, which is each sequence's time per token. y: tokens per second from all 8 GPUs. The highlighted points are at the batch you choose. A layout whose weights alone exceed a GPU's memory has no curve.</div>
+  <div class="controls">
+    <label class="inline">batch per copy <input type="range" id="w14-b" min="0" max="10" step="1" value="5"> <span class="val" id="w14-b-v">32</span></label>
+    <label class="inline">model <select id="w14-m"><option value="l8">Llama-3.1-8B, BF16</option><option value="l70" selected>Llama-3.1-70B, BF16</option><option value="l70f">Llama-3.1-70B, FP8</option></select></label>
+    <label class="inline">context <input type="range" id="w14-l" min="1" max="32" step="1" value="4"> <span class="val" id="w14-l-v">4,096</span></label>
+    <label class="inline">all-reduce cost (assumed) <input type="range" id="w14-a" min="0" max="40" step="1" value="10"> <span class="val" id="w14-a-v">10 µs</span></label>
+  </div>
+  <canvas id="w14-canvas" style="height:340px" aria-label="Aggregate tokens per second against time per decode step for four ways of splitting eight GPUs"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">TP1 ×8</div><div class="v" id="w14-r1">—</div></div>
+    <div class="metric"><div class="k">TP2 ×4</div><div class="v" id="w14-r2">—</div></div>
+    <div class="metric"><div class="k">TP4 ×2</div><div class="v" id="w14-r4">—</div></div>
+    <div class="metric"><div class="k">TP8 ×1</div><div class="v" id="w14-r8">—</div></div>
+    <div class="metric"><div class="k">largest batch per copy</div><div class="v" id="w14-mx">—</div></div>
+    <div class="metric"><div class="k">all-reduce share, TP8</div><div class="v" id="w14-ar">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// one copy of tensor-parallel degree N decoding B sequences of context L (H100: 80 GB, 3.35 TB/s)
+var kvShard = Math.min(N, m.kvHeads);                 // heads shard up to the KV-head count
+var wPer = m.wBytes / N, kvPer = B * L * m.kvTok / kvShard;
+var maxB = Math.floor((0.9 * 80e9 - wPer) / (L * m.kvTok / kvShard));   // what memory leaves for the cache
+var tMem = (wPer + kvPer) / 3.35e12;                  // every step reads its weights and its cache
+var tCmp = 2 * m.P * B / (N * 989e12 * m.peakMul);    // 2 FLOPs per weight per token
+var nAR  = N &gt; 1 ? 2 * m.layers : 0;                  // two all-reduces per layer, forward only
+var tAR  = nAR * (alpha + (B * m.hidden * 2 / 450e9) * 2 * (N - 1) / N);
+var t    = Math.max(tMem, tCmp) + tAR;                // seconds per step = per token for each sequence
+var aggregate = (8 / N) * B / t;                      // tokens/s from all 8 GPUs</code></pre>
+  </details>
+</div>
+
+<p>Read the 70B BF16 defaults. TP1 has no curve: 140 GB of weights. TP2 fits the weights (70 GB per GPU) and leaves 2 GB for cache, so each copy holds just <strong>2</strong> sequences of 4,096 tokens: 349 tokens per second from eight GPUs, at best. TP4 leaves 37 GB per GPU and fits 110 sequences per copy: 9,156 tokens/s. TP8 leaves 54.5 GB per GPU and fits 324: 12,295 tokens/s. For a model that barely fits, more tensor parallelism is not a latency luxury; it is what frees the memory for a batch, and it wins throughput as well. At batch 32 the time per token is 15.5 ms at TP4 and 8.8 ms at TP8, of which 1.9 ms is all-reduce.</p>
+
+<p>Now look at the right end of every curve. At the largest batch that fits, every layout's step takes about 21–27 ms, because a full GPU reads nearly all of its 72 usable GB each step, and 72 GB at 3.35 TB/s is 21.5 ms. Tensor parallelism's latency advantage exists only while the GPUs are not full. And replication has a cost the batch-1 table hid: every copy stores its own weights. For the 8B model, eight copies spend 128 GB of the cluster's memory on weights where one TP8 copy spends 16 GB, so at 4,096 tokens of context TP1 ×8 fits 104 sequences per GPU and tops out at 38,800 tokens/s, while TP2 ×4 reaches 42,545 and TP4 ×2 44,017 (all at the 10 µs assumption). The replication argument of section 3 holds when the cache has room; when memory is the limit, sharing one copy of the weights is worth some all-reduces. Switch the model to 70B FP8: the weights halve to 70 GB, TP1 just fits, with room for a single 4,096-token sequence.</p>
+
+<p>The practical rule that falls out: pick the smallest tensor-parallel degree that (a) fits the weights with enough room for the batch your traffic needs and (b) meets the time-per-token target at that batch; then replicate that unit to reach the request rate.</p>
+
+<h2>5 · Pipeline parallelism: across machines, for capacity</h2>
+
+<p>Pipeline parallelism gives each GPU a contiguous slice of layers and passes activations from slice to slice. Its communication is one activation transfer per boundary per step, far less than tensor parallelism's 160 all-reduces, which is why it is the split that tolerates the slow network between machines. But it does nothing for latency: a token still passes through every layer in sequence, and each stage waits for the previous one, so a single sequence sees the full model's time plus the transfers. It adds throughput only if enough micro-batches are in flight to keep every stage busy, which in decode means more sequences, which means more cache.</p>
+
+<p>So at inference it is the capacity tool of last resort: when a model's weights exceed one server even at full tensor parallelism. Llama-3.1-405B is about 810 GB in BF16, more than eight 80 GB GPUs hold. vLLM's guidance at its release was FP8 on a single node (about 405 GB, which fits on 8 H100s) or pipeline parallelism across nodes. Tensor parallelism inside each server and pipeline parallelism between servers is the usual composition.</p>
+
+<p>The axes compose because each one's communication fits a different link:</p>
+
+<table>
+<tr><th>axis</th><th>what is split</th><th>communication per decode step</th><th>where it fits</th></tr>
+<tr><td>tensor parallel (TP)</td><td>every weight matrix, by columns or rows (by heads in attention)</td><td>2 all-reduces per layer, one hidden-width row per sequence</td><td>inside an NVLink server (about 450 GB/s per direction per H100)</td></tr>
+<tr><td>pipeline parallel (PP)</td><td>the stack of layers, one slice per stage</td><td>one activation transfer per stage boundary</td><td>across servers (about 50 GB/s per InfiniBand NIC)</td></tr>
+<tr><td>data parallel (DP), i.e. replication</td><td>nothing; whole copies of the model</td><td>none on the critical path; a router picks the copy</td><td>anywhere in the fleet</td></tr>
+<tr><td>expert parallel (EP)</td><td>the experts of each MoE layer</td><td>2 all-to-alls per MoE layer (dispatch, combine)</td><td>lesson 16</td></tr>
+</table>
+
+<p>Two worked compositions. A 70B model in BF16 on 8-GPU servers: TP8 inside each server (section 4's best layout at long context), then as many such replicas as the request rate needs behind a router; lesson 10 is about making that router send each request to the replica that already holds its prefix. Llama-3.1-405B in BF16 needs about 810 GB for weights: TP8 inside each of two servers and PP2 between them gives 16 × 80 = 1,280 GB, leaving room for cache; in FP8 (about 405 GB) one server suffices, which is the layout vLLM recommended at the model's release. How an engine drives workers on several machines (one process per GPU, launched by the engine's multiprocessing or Ray backend) is lesson 7's subject; what changes here is only how many of them share one copy of the model.</p>
+
+<h2>6 · When there is one KV head: data-parallel attention</h2>
+
+<p>Tensor parallelism splits attention by heads, and section 2 noted the limit: it shards the cache only up to the number of KV heads. Multi-head latent attention (lesson 3, which previewed the problem) takes that to the extreme. DeepSeek-V3 caches one compressed latent per token per layer, 576 elements, shared by all 128 query heads (an equivalent multi-head cache would hold 2 × 128 × 128 = 32,768 elements per layer, 57 times as many). There is nothing to shard by head: tensor parallelism over eight GPUs would leave a full copy of every sequence's latent cache on each GPU, eight copies of the thing MLA exists to make small.</p>
+
+<p>SGLang's answer (v0.4, December 2024) is <strong>data-parallel attention</strong>: each GPU runs attention for its own subset of the requests and holds only their cache; before the next layer that needs all tokens (the MoE layer in DeepSeek's models) the GPUs all-gather the activations. Every GPU's cache memory now holds different sequences, so the batch grows with the number of GPUs. The price, besides the all-gather, is that the cache is no longer shared: each GPU's prefix cache (lesson 9) holds only its own requests' prefixes, so requests that share a prefix should be sent to the same GPU. SGLang reported 1.9× decoding throughput over its previous release on 8 H100s for DeepSeek models. DeepSeek-V3 also shows why tensor parallelism alone cannot serve it: 671 B parameters at one byte each in FP8 are about 671 GB, more than the 640 GB of eight 80 GB GPUs, before any cache. Its experts have to be spread differently, which is lesson 16.</p>
+
+<table>
+<tr><th>situation</th><th>split</th><th>why</th></tr>
+<tr><td>model fits one GPU with room for the batch</td><td>replicate, TP1</td><td>no communication; tensor parallelism only costs throughput</td></tr>
+<tr><td>latency target the single-GPU step cannot meet</td><td>TP 2–8 inside one server</td><td>each GPU reads 1/N of the weights per step</td></tr>
+<tr><td>model barely fits</td><td>more TP than the weights strictly need</td><td>frees memory for the cache, so the batch and throughput grow</td></tr>
+<tr><td>weights exceed one server</td><td>TP inside, PP across servers (or fewer bytes, lesson 18)</td><td>pipeline traffic tolerates the slower network</td></tr>
+<tr><td>MLA attention (one latent KV head)</td><td>data-parallel attention</td><td>head-split TP would copy the cache onto every GPU</td></tr>
+<tr><td>mixture of experts</td><td>expert parallelism</td><td>lesson 16</td></tr>
+</table>
+
+<h2>Where this points next</h2>
+
+<p>Every number in this lesson was a decode number, and decode is half the job. Prefill is compute-bound and wants its matmuls spread wide to cut time to first token, at any batch; decode is bandwidth-bound and wants a large batch of sequences sharing each weight read, with the parallelism chosen for time per token. DistServe's analysis makes the split concrete: for prefill, tensor (intra-operator) parallelism wins at low request rates and tight time-to-first-token targets, pipeline (inter-operator) parallelism at high rates; for decode, tensor parallelism cuts the time per token with diminishing returns, while pipeline parallelism scales throughput almost linearly. A server that runs both on the same GPUs has to pick one layout for two phases, and lesson 7's token budget mixes them in every step. Prefill and decode want different parallelism and different batch sizes, yet they share the same GPUs and interfere. Lesson 15 separates them.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A decode step reads weights and cache: Llama-3.1-70B's 140 GB would take <strong>41.8 ms</strong> on one H100 if it fit. <strong>Tensor parallelism</strong> divides the read and the memory by N (5.2 ms of reading at TP8) but pays <strong>2 all-reduces per layer</strong> (160 per step), whose cost is per-call latency, not bandwidth (16 KiB per token per all-reduce); it caps at the KV-head count and at one NVLink server. At batch 1 it trades throughput for latency. When memory is the limit it is the reverse: TP2 leaves room for 2 sequences of 4,096 tokens, TP8 for 324, and at full memory every layout's step takes about 21–27 ms. <strong>Replicate</strong> the smallest unit that fits with its batch and meets the latency target; use <strong>pipeline</strong> parallelism across servers for capacity, and <strong>data-parallel attention</strong> when MLA leaves one KV head.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>What is the minimum time per decode step for a 70B BF16 model on one H100, and why? <em>(§1 — every step reads the weights: 140 GB ÷ 3.35 TB/s ≈ 41.8 ms, and the model does not fit anyway.)</em></li>
+<li>How many all-reduces does a Megatron-style TP decode step need, and how large is each? <em>(§2 — two per layer, 160 for 80 layers; one hidden-width row per sequence, 16 KiB per token in BF16.)</em></li>
+<li>Why is the all-reduce cost at decode dominated by latency rather than bandwidth? <em>(§2 — a batch-32 message is 512 KiB, about 2 µs of NVLink bandwidth time; 160 fixed per-call costs add up to milliseconds.)</em></li>
+<li>Eight copies of an 8B model or one TP8 copy: which gives more tokens per second at batch 1? <em>(§3 — eight copies: 1,621 vs 794 tok/s; TP buys 3.9× lower latency, not throughput.)</em></li>
+<li>Why can more tensor parallelism raise throughput for a 70B model? <em>(§4 — it frees per-GPU memory for the cache: at 4,096 tokens TP2 fits 2 sequences per copy, TP8 fits 324.)</em></li>
+<li>Why is TP usually capped at 8 for Llama-3.1-70B? <em>(§2 — 8 KV heads: beyond that the cache is duplicated, and an 8-GPU server is the NVLink domain.)</em></li>
+<li>When is pipeline parallelism used at inference? <em>(§5 — when weights exceed one server, across the slower inter-node network; it adds no per-token speed.)</em></li>
+<li>Why does SGLang use data-parallel attention for DeepSeek models? <em>(§6 — MLA has one latent per token; head-split TP would copy every sequence's cache onto every GPU.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Tensor-parallel layer split and its all-reduces: <a href="https://arxiv.org/abs/1909.08053">Megatron-LM (Shoeybi et al.)</a>. All-reduce bus bandwidth: <a href="https://github.com/NVIDIA/nccl-tests/blob/master/doc/PERFORMANCE.md">nccl-tests performance notes</a>. Model shapes: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>, <a href="https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json">DeepSeek-V3 config</a>, <a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2 (MLA)</a>. H100 numbers: <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100 datasheet</a>. 405B serving guidance: <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2024-07-23-llama31.md">vLLM's Llama 3.1 post</a>. Data-parallel attention: <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-12-04-sglang-v0-4.md">SGLang v0.4 release post</a>. Engine processes and multi-node workers: <a href="07_one_token_budget.html">lesson 7</a>. Per-phase parallelism: <a href="https://arxiv.org/abs/2401.09670">DistServe</a>. The training-side view of the same splits: <a href="../cs336/lessons/09_model_parallel.html">CS336 · model parallelism</a>.
+</div>
+
+<footer class="lesson-nav"><a href="13_structured_output.html"><span class="dir">Previous</span><span class="ttl">13 · Structured output</span></a><a class="next" href="15_disaggregation.html"><span class="dir">Next</span><span class="ttl">15 · Prefill and decode apart</span></a></footer>
+</main>
+
+<script>
+(function () {
+/* core:begin */
+var GPU = { hbm: 80e9, usable: 0.9, bw: 3.35e12, peak: 989e12, link: 450e9 };   // H100 SXM; NVLink per direction
+var MODELS = {
+  l8:   { name: 'Llama-3.1-8B, BF16',  P: 8.0e9,  wBytes: 16.0e9,  layers: 32, hidden: 4096, kvTok: 131072, kvHeads: 8, peakMul: 1 },
+  l70:  { name: 'Llama-3.1-70B, BF16', P: 70e9, wBytes: 140e9, layers: 80, hidden: 8192, kvTok: 327680, kvHeads: 8, peakMul: 1 },
+  l70f: { name: 'Llama-3.1-70B, FP8',  P: 70e9, wBytes: 70e9,  layers: 80, hidden: 8192, kvTok: 327680, kvHeads: 8, peakMul: 2 }
+};
+// one replica of tensor-parallel degree N decoding B sequences of context L; arAlpha = assumed latency per all-reduce (s)
+function replica(m, N, B, L, arAlpha) {
+  var kvShard = Math.min(N, m.kvHeads);                       // KV heads shard up to the head count, then replicate
+  var wPer = m.wBytes / N, kvPer = B * L * m.kvTok / kvShard;
+  var room = GPU.hbm * GPU.usable - wPer;
+  var maxB = room > 0 ? Math.floor(room / (L * m.kvTok / kvShard)) : 0;
+  var tMem = (wPer + kvPer) / GPU.bw;                         // bytes each GPU reads per step
+  var tCmp = 2 * m.P * B / (N * GPU.peak * m.peakMul);       // 2 FLOPs per weight per token
+  var nAR = N > 1 ? 2 * m.layers : 0;                         // two all-reduces per layer, forward only
+  var msg = B * m.hidden * 2;                                 // BF16 activations, one row per sequence
+  var tAR = N > 1 ? nAR * (arAlpha + (msg / GPU.link) * 2 * (N - 1) / N) : 0;
+  var t = Math.max(tMem, tCmp) + tAR;
+  return { fits: room > 0 && B <= maxB, maxB: maxB, wPer: wPer, tMem: tMem, tCmp: tCmp, tAR: tAR, nAR: nAR, msg: msg,
+           t: t, tokPerS: B / t };
+}
+// a pool of G GPUs cut into G/N replicas
+function pool(m, G, N, B, L, arAlpha) {
+  var r = replica(m, N, B, L, arAlpha);
+  r.replicas = G / N; r.aggTokPerS = r.fits ? r.replicas * r.tokPerS : 0;
+  return r;
+}
+/* core:end */
+
+  var cv = document.getElementById('w14-canvas');
+  if (!cv) return;
+  function $(id) { return document.getElementById(id); }
+  var TPS = [1, 2, 4, 8], BS = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 340;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function curve(m, N, L, a) {
+    var mx = replica(m, N, 1, L, a).maxB;
+    if (mx < 1) return { pts: [], maxB: 0 };
+    var list = BS.filter(function (B) { return B <= mx; });
+    if (list[list.length - 1] !== mx) list.push(mx);
+    return { maxB: mx, pts: list.map(function (B) { var p = pool(m, 8, N, B, L, a); p.B = B; return p; }) };
+  }
+  function fmt(x) { return Math.round(x).toLocaleString('en-US'); }
+  function update() {
+    var B = BS[+$('w14-b').value], m = MODELS[$('w14-m').value], L = +$('w14-l').value * 1024, a = +$('w14-a').value * 1e-6;
+    $('w14-b-v').textContent = String(B); $('w14-l-v').textContent = fmt(L); $('w14-a-v').textContent = $('w14-a').value + ' µs';
+    var curves = TPS.map(function (N) { return curve(m, N, L, a); });
+    TPS.forEach(function (N, i) {
+      var r = pool(m, 8, N, B, L, a), el = $('w14-r' + N);
+      if (curves[i].maxB < 1) el.textContent = 'weights do not fit';
+      else if (!r.fits) el.textContent = 'batch ' + B + ' does not fit';
+      else el.textContent = (r.t * 1e3).toFixed(1) + ' ms · ' + fmt(r.aggTokPerS) + ' tok/s';
+    });
+    $('w14-mx').textContent = TPS.map(function (N, i) { return 'TP' + N + ': ' + curves[i].maxB; }).join(' · ');
+    var r8 = pool(m, 8, 8, Math.min(B, Math.max(1, curves[3].maxB)), L, a);
+    $('w14-ar').textContent = (100 * r8.tAR / r8.t).toFixed(0) + '%';
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888');
+    var cols = [css('--amber', '#d98a00'), css('--green', '#1a8a4a'), css('--accent', '#2a6fdb'), css('--red', '#c0392b')];
+    g.clearRect(0, 0, w, h);
+    var Lp = 64, T = 16, PW = w - Lp - 110, PH = h - 56;
+    var xmax = 0, ymax = 0;
+    curves.forEach(function (cu) { cu.pts.forEach(function (p) { xmax = Math.max(xmax, p.t * 1e3); ymax = Math.max(ymax, p.aggTokPerS); }); });
+    xmax = Math.max(5, xmax * 1.08); ymax = Math.max(100, ymax * 1.1);
+    function X(v) { return Lp + v / xmax * PW; }
+    function Y(v) { return T + PH - v / ymax * PH; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(Lp, T); g.lineTo(Lp, T + PH); g.lineTo(Lp + PW, T + PH); g.stroke();
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'center';
+    for (var i = 0; i <= 5; i++) { var xv = xmax * i / 5; g.fillText(xv.toFixed(xmax < 20 ? 1 : 0), X(xv), T + PH + 15); }
+    g.fillText('time per decode step = time per token (ms)', Lp + PW / 2, T + PH + 32);
+    g.textAlign = 'right';
+    for (i = 0; i <= 4; i++) { var yv = ymax * i / 4; g.fillText(fmt(yv), Lp - 6, Y(yv) + 4); }
+    g.save(); g.translate(12, T + PH / 2); g.rotate(-Math.PI / 2); g.textAlign = 'center'; g.fillText('tokens/s, all 8 GPUs', 0, 0); g.restore();
+    curves.forEach(function (cu, k) {
+      if (!cu.pts.length) return;
+      g.strokeStyle = cols[k]; g.lineWidth = 2; g.beginPath();
+      cu.pts.forEach(function (p, j) { var xx = X(p.t * 1e3), yy = Y(p.aggTokPerS); if (j) g.lineTo(xx, yy); else g.moveTo(xx, yy); });
+      g.stroke();
+      cu.pts.forEach(function (p) { g.fillStyle = cols[k]; g.beginPath(); g.arc(X(p.t * 1e3), Y(p.aggTokPerS), 2.5, 0, 2 * Math.PI); g.fill(); });
+      var sel = pool(m, 8, TPS[k], B, L, a);
+      if (sel.fits) { g.strokeStyle = ink; g.lineWidth = 2; g.beginPath(); g.arc(X(sel.t * 1e3), Y(sel.aggTokPerS), 6, 0, 2 * Math.PI); g.stroke(); }
+      var last = cu.pts[cu.pts.length - 1];
+      g.fillStyle = cols[k]; g.textAlign = 'left'; g.font = '11px sans-serif';
+      g.fillText('TP' + TPS[k] + ' ×' + (8 / TPS[k]) + ' (max ' + cu.maxB + ')', Math.min(X(last.t * 1e3) + 6, w - 104), Y(last.aggTokPerS) + 4);
+    });
+    g.fillStyle = mute; g.textAlign = 'left';
+    curves.forEach(function (cu, k) { if (!cu.pts.length) { g.fillStyle = cols[k]; g.fillText('TP' + TPS[k] + ': weights do not fit', Lp + 10, T + 14 + 14 * k); } });
+  }
+  ['w14-b', 'w14-l', 'w14-a'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w14-m').addEventListener('change', update);
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>28 · Norm &amp; activation backward</title><link rel="stylesheet" href="../reinforcement_learning/lessons/style.css"><style>main{overflow-wrap:break-word}table{table-layout:fixed}th,td{overflow-wrap:anywhere}input[type="range"]{max-width:min(200px,44vw)}label.inline{flex-wrap:wrap;max-width:100%}</style></head>
-<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">28 · norm &amp; activation backward</span><span class="step-pill">lesson 28 / 33</span></div></header><main>
+<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">28 · norm &amp; activation backward</span><span class="step-pill">lesson 19 / 24</span></div></header><main>
 
 <h1>Norm &amp; activation backward</h1>
-<p class="subtitle">The forward norm (lesson 19's fused RMSNorm) was a clean per-row job. Its backward splits into two halves with opposite kernel personalities: a per-row gradient that recomputes the row statistic instead of storing it, and a per-feature weight gradient that is a reduction across <em>every token in the batch</em>. The second half is where the engineering is.</p>
+<p class="subtitle">The forward norm (lesson 19's fused RMSNorm) was a clean per-row job. Its backward splits into two halves with opposite kernel personalities: a per-row gradient that recomputes the row statistic instead of storing it, and a per-feature weight gradient that is a reduction across <em>every token in the batch</em>. The second half is where the engineering is. The lesson ends with the whole thing as one deterministic Triton kernel.</p>
 
 <div class="callout">
   <div class="label">Builds on</div>
-  Lesson 19 built the fused RMSNorm forward; lesson 25 flagged "recompute the stat" and "gradients accumulate, so backward has extra reductions"; lesson 07 is the reduction template. This lesson cashes all three in.
+  Lesson 19 built the fused RMSNorm forward; lesson 25 flagged "recompute the stat" and "gradients accumulate, so backward has extra reductions"; lesson 07 is the reduction template. <a href="../triton_kernels/lessons/11_rmsnorm.html">Triton lesson 11</a> wrote the forward in Triton. This lesson cashes all of them in.
 </div>
 
 <h2>The question this lesson answers</h2>
@@ -24,7 +24,7 @@ dβ = Σ<sub>tokens</sub> dy                                   (per-feature)</di
 <h2>Half one: dx recomputes the statistic, doesn't store it</h2>
 <p>To compute <span class="math">dx</span> you need <span class="math">σ</span> and <span class="math">x̂</span>. You have two choices: <strong>save</strong> them from the forward, or <strong>recompute</strong> them from the saved <span class="math">x</span>. The decision is lesson 25's save-vs-recompute trade, and recompute wins decisively here:</p>
 <table><thead><tr><th>Option</th><th>Extra HBM per row</th><th>Extra compute per row</th></tr></thead><tbody>
-<tr><td>Save x̂ (the full normalized row)</td><td>+ d·2 bytes read (same size as x — <em>doubles</em> the norm's HBM)</td><td>none</td></tr>
+<tr><td>Save x̂ (the full normalized row)</td><td>+ d·2 bytes written in the forward and held until the backward (a second activation the size of x)</td><td>none</td></tr>
 <tr><td>Save σ only (1 scalar/row), recompute x̂ = (x−μ)/σ</td><td>+ a few bytes</td><td>one elementwise pass over x (already loaded)</td></tr>
 <tr><td><strong>Save nothing extra; recompute μ, σ from x</strong></td><td>0</td><td>one extra reduction over x (already loaded for dx anyway)</td></tr>
 </tbody></table>
@@ -36,7 +36,8 @@ dβ = Σ<sub>tokens</sub> dy                                   (per-feature)</di
 <table><thead><tr><th>Strategy</th><th>How</th><th>Cost</th><th>Determinism</th></tr></thead><tbody>
 <tr><td><strong>Atomic add to a [d] buffer</strong></td><td>each block <code>atomicAdd</code>s its partial dγ/dβ</td><td>contention on d slots when many blocks write; fp32 atomics</td><td>❌ non-deterministic order → bitwise-variable</td></tr>
 <tr><td><strong>Partial buffers + reduce kernel</strong></td><td>block <em>g</em> writes a row of a [num_groups, d] workspace; a second kernel sums the groups</td><td>extra HBM = num_groups·d, one extra pass</td><td>✅ deterministic</td></tr>
-<tr><td><strong>Locked accumulation</strong></td><td>per-feature lock (or grouped rows so each block owns disjoint features)</td><td>serialization on hot features</td><td>✅ if order-fixed</td></tr>
+<tr><td><strong>Locked accumulation</strong></td><td>a spin-lock per partial row; whoever holds it read-modify-writes that row, then a reduce kernel sums the rows</td><td>serialization on hot locks</td><td>❌ the lock gives mutual exclusion, not a fixed order: which block adds first varies run to run</td></tr>
+<tr><td><strong>Disjoint row blocks + reduce</strong></td><td>block <em>g</em> owns a contiguous run of rows, sums their dγ/dβ in registers, stores one partial row; a reduce kernel sums the partials in order</td><td>same small workspace and second pass as row 2</td><td>✅ deterministic, no atomics anywhere</td></tr>
 </tbody></table>
 
 <p>The production pattern (PyTorch, Apex, Liger) is the <strong>two-pass partial-buffer</strong> one: assign each program a contiguous group of rows, accumulate that group's partial <span class="math">dγ/dβ</span> in registers, write one partial row per group to a small workspace, then a tiny second kernel reduces the <span class="math">num\_groups × d</span> workspace to <span class="math">d</span>. It is deterministic, and the workspace is small (a few hundred groups × d), so the extra HBM is negligible against the activation. Atomics are faster to write but you give up reproducibility — and lesson 30 explains why a training run that isn't bitwise-reproducible is a debugging nightmare.</p>
@@ -60,15 +61,92 @@ dβ = Σ<sub>tokens</sub> dy                                   (per-feature)</di
   <text x="20" y="186" font-size="11" fill="var(--text-mute)">Deterministic: the reduce kernel sums groups in a fixed order. Atomics would skip the workspace but lose that order.</text>
 </svg>
 
+<h2>The whole backward in Triton, deterministically</h2>
+<p>One kernel does both halves. Each program owns a contiguous block of rows: for each row it computes <span class="math">dx</span> with the two in-row reductions, and it accumulates that row's <span class="math">dy·x̂</span> and <span class="math">dy</span> into fp32 register vectors it alone owns. At the end it stores one partial row of <span class="math">dγ</span> and one of <span class="math">dβ</span>. No two programs ever write the same address, so there are no atomics; a fixed-order sum over the partials finishes the job. This is the pattern Liger Kernel's norm backward kernels use.</p>
+<pre><code>@triton.jit
+def layernorm_bwd_kernel(
+    dy_ptr, x_ptr, w_ptr, mean_ptr, rstd_ptr,     # inputs (mean/rstd saved by the forward)
+    dx_ptr, dw_part_ptr, db_part_ptr,             # dx [n_rows, N]; partials [num_progs, N] fp32
+    n_rows, N, stride_row, ROWS_PER_PROG,
+    BLOCK: tl.constexpr,                          # next_power_of_2(N): one row fits in a tile
+):
+    pid  = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols &lt; N
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+
+    dw_acc = tl.zeros((BLOCK,), dtype=tl.float32)   # this program's slice of dγ
+    db_acc = tl.zeros((BLOCK,), dtype=tl.float32)   # this program's slice of dβ
+
+    row_start = pid * ROWS_PER_PROG
+    row_end   = tl.minimum(row_start + ROWS_PER_PROG, n_rows)
+    for row in range(row_start, row_end):
+        x  = tl.load(x_ptr  + row * stride_row + cols, mask=mask, other=0.0).to(tl.float32)
+        dy = tl.load(dy_ptr + row * stride_row + cols, mask=mask, other=0.0).to(tl.float32)
+        mean = tl.load(mean_ptr + row)
+        rstd = tl.load(rstd_ptr + row)
+        xhat  = (x - mean) * rstd                   # RMSNorm: xhat = x * rstd
+        dyhat = dy * w                              # masked lanes: dy = w = 0
+        c1 = tl.sum(dyhat, axis=0) / N              # mean(dyhat)        — in-row
+        c2 = tl.sum(dyhat * xhat, axis=0) / N       # mean(dyhat * xhat) — in-row
+        dx = (dyhat - c1 - xhat * c2) * rstd        # RMSNorm: drop c1
+        tl.store(dx_ptr + row * stride_row + cols, dx.to(dx_ptr.dtype.element_ty), mask=mask)
+        dw_acc += dy * xhat                         # cross-token sums, in registers
+        db_acc += dy
+
+    tl.store(dw_part_ptr + pid * N + cols, dw_acc, mask=mask)   # one partial row per program
+    tl.store(db_part_ptr + pid * N + cols, db_acc, mask=mask)
+
+def layernorm_backward(dy, x, w, mean, rstd):
+    n_rows, N = x.shape
+    sms = torch.cuda.get_device_properties(x.device).multi_processor_count
+    num_progs = min(2 * sms, n_rows)
+    rows_per = triton.cdiv(n_rows, num_progs)
+    dx = torch.empty_like(x)
+    dw_part = torch.empty((num_progs, N), device=x.device, dtype=torch.float32)
+    db_part = torch.empty((num_progs, N), device=x.device, dtype=torch.float32)
+    layernorm_bwd_kernel[(num_progs,)](
+        dy, x, w, mean, rstd, dx, dw_part, db_part,
+        n_rows, N, x.stride(0), rows_per,
+        BLOCK=triton.next_power_of_2(N),
+    )
+    # fixed-order reduction over the program axis ⇒ the same bits every run
+    return dx, dw_part.sum(0).to(w.dtype), db_part.sum(0).to(w.dtype)</code></pre>
+<p>What to notice:</p>
+<ul>
+  <li><strong>Two reductions on two axes.</strong> <code>c1</code> and <code>c2</code> reduce along the row (the d-axis, inside one program, <code>tl.sum(..., axis=0)</code> over the tile). <span class="math">dγ</span>/<span class="math">dβ</span> reduce along the token axis — first in registers over this program's rows, then across programs through the workspace.</li>
+  <li><strong>The stat.</strong> This version takes the middle row of the save-vs-recompute table: the forward saved <code>mean</code> and <code>rstd</code>, two scalars per row. Replacing the two loads with a mean/variance reduction over the <code>x</code> already in registers gives the bottom row.</li>
+  <li><strong>fp32 everywhere a sum happens.</strong> Loads upcast immediately; the partials are fp32; only <code>dx</code> and the final <span class="math">dγ</span>, <span class="math">dβ</span> cast back.</li>
+  <li><strong>Workspace size.</strong> With 132 SMs, <code>num_progs = 264</code>: 264 × 4096 × 4 B ≈ 4.3 MB per partial buffer. The <code>.sum(0)</code> reads it once; sub-ten-microsecond work next to the ~120 µs main kernel.</li>
+</ul>
+
+<h3>The same reduction done the other ways, and what each buys</h3>
+<p>For comparison, the alternatives in the strategy table look like this in Triton:</p>
+<ul>
+  <li><strong>Atomics straight to [d]:</strong> one program per row, ending in <code>tl.atomic_add(dw_ptr + cols, dy * xhat, mask=mask)</code>. No workspace, no second pass, but B·T writers per slot and an order that changes every run.</li>
+  <li><strong>Grouped partials via atomics:</strong> row <em>r</em> adds into partial row <code>r % GROUPS</code> with <code>tl.atomic_add</code>, then a reduce kernel sums the groups. Contention drops to ≤ B·T / GROUPS writers per slot, and the final reduce is ordered, but the partial rows themselves were built in arbitrary order — still not bitwise reproducible.</li>
+  <li><strong>Lock + partial rows:</strong> the <a href="https://triton-lang.org/main/getting-started/tutorials/05-layer-norm.html">official Triton layer-norm tutorial</a> guards each partial row with a spin-lock (<code>tl.atomic_cas</code> to acquire, <code>tl.atomic_xchg</code> to release) and read-modify-writes it. That makes each update safe, but whichever program grabs the lock first adds first, so the order is still not fixed.</li>
+</ul>
+<p>Only the disjoint-block kernel above is deterministic; it also has the least contention, because nothing is shared until the final ordered sum.</p>
+
+<div class="callout warn">
+  <div class="label">Trap · the wrong reduction axis</div>
+  The single most common norm-backward bug is reducing on the wrong axis: summing <span class="math">dγ</span> across the row instead of across tokens, or reducing <code>c2</code> across programs instead of within the row. The in-row reductions and the cross-token reduction live on orthogonal axes; write down which axis each <code>tl.sum</code> collapses before you write the kernel.
+</div>
+
 <h2>Activation backward: fuse it into the epilogue</h2>
-<p>GELU/SiLU sit between matmuls in the MLP. Their backward is elementwise — <span class="math">dx = dy · f'(preact)</span> — so the only question is whether <span class="math">dpreact</span> round-trips through HBM. It shouldn't: fuse the activation derivative into the epilogue of the matmul-backward that feeds it, exactly as the forward fused activation into the matmul epilogue (lesson 19, Triton lesson 08). For SiLU, <span class="math">f'(x) = σ(x)·(1 + x·(1−σ(x)))</span>; you recompute <span class="math">σ(x)</span> from the saved pre-activation rather than storing the derivative. One saved tensor (preact, or its sign for ReLU), one fused multiply, no extra HBM pass.</p>
+<p>GELU/SiLU sit between matmuls in the MLP. Their backward is elementwise — <span class="math">dx = dy · f'(preact)</span> — so the only question is whether <span class="math">dpreact</span> round-trips through HBM. It shouldn't: fuse the activation derivative into the epilogue of the matmul-backward that feeds it, exactly as the forward fused activation into the matmul epilogue (lesson 19, Triton lesson 08). For SiLU, <span class="math">f'(x) = σ(x)·(1 + x·(1−σ(x)))</span>; you recompute <span class="math">σ(x)</span> from the saved pre-activation rather than storing the derivative. One saved tensor (preact, or its sign for ReLU), one fused multiply, no extra HBM pass. In a Triton dgrad epilogue that is three lines:</p>
+<pre><code># inside the matmul-backward epilogue; preact was saved by the forward
+s     = tl.sigmoid(preact)                     # recompute, don't store
+dsilu = s * (1.0 + preact * (1.0 - s))         # SiLU'
+dx    = dy * dsilu                             # fused: no extra HBM pass</code></pre>
 
 <h2>Worked number</h2>
 <p>RMSNorm backward, B·T = 16384 rows, d = 4096, bf16, on H100.</p>
 <ul>
   <li><strong>dx</strong>: reads dy + x (2·16384·4096·2 = 0.27 GB), writes dx (0.13 GB), recomputes σ on chip. Bandwidth-bound: ~0.4 GB / 3.35 TB/s ≈ <strong>120 µs</strong>.</li>
   <li><strong>dγ/dβ</strong>: the same dy and x reads can be folded into the dx pass (one fused kernel does both halves), so the only extra cost is the tiny workspace (say 256 groups × 4096 × 4 B = 4 MB) and a sub-microsecond reduce kernel.</li>
-  <li><strong>If you had stored x̂ instead of recomputing</strong>: + 0.13 GB extra read ≈ +40 µs, a 33% slowdown on a bandwidth-bound kernel — for zero benefit.</li>
+  <li><strong>If you had stored x̂ as well as x</strong>: the forward writes an extra 0.13 GB (≈ +40 µs on a ~120 µs-class kernel) and 0.13 GB more activation memory stays alive until the backward, per norm layer — for zero benefit, since x̂ is a subtract and a multiply away from x.</li>
 </ul>
 
 <h2>Interactive · dγ/dβ reduction: atomics vs partial buffers</h2>

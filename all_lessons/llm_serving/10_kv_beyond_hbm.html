@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 10: HBM is too small to keep every useful prefix. Moving a cached prefix over PCIe or the network costs bytes; recomputing it costs prefill FLOPs. For modern GQA and MLA models any link faster than a few GB/s wins, so engines treat KV as a tiered store (HBM, CPU memory, SSD, remote pools) and route requests to the replica that already holds their prefix.">
+<title>10 · KV beyond HBM | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">10 · KV beyond HBM</span><span class="step-pill">lesson 10 / 19</span></div></header>
+<main>
+
+<h1>KV beyond HBM</h1>
+<p class="subtitle">Lesson 9's cache lives in the same HBM that running requests need, so it evicts prefixes that would have been reused. The fix rests on one comparison: fetching a prefix's keys and values costs bytes over a link, recomputing them costs prefill FLOPs. Work it out for real models and the link wins by one to two orders of magnitude, which turns the KV cache into a storage hierarchy (HBM, CPU memory, SSD, a remote pool) and turns load balancing into routing by cache contents.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A cached token is worth its recompute cost, about <span class="math">2N</span> FLOPs plus an attention term that grows with context, and it occupies a fixed number of bytes. The ratio, bytes per FLOP, is tiny for models with grouped-query or latent attention: 2.3 µB per FLOP for Llama-3.1-70B. So the cache can afford to live far from the GPU, as long as transfers are large and overlapped with compute. The same arithmetic says a hit on another machine is still a hit, which is why the newest serving layers (LMCache, Mooncake, SGLang's HiCache, llm-d, NVIDIA Dynamo) are built around where KV is, not just where GPUs are free.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 09</b>HBM holds only so much cache, so popular prefixes get evicted while they are still useful.</span>
+  <span class="this"><b>This step</b>Treat KV as a tiered store (HBM, CPU memory, local SSD, remote) and route requests to the replica that already holds their prefix: a cache hit across machines beats recomputing it.</span>
+  <span><b>Forces 11</b>With the memory questions settled, the step loop itself shows overhead: thousands of small kernel launches and Python on the critical path.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Five moves. (1) Size the problem: how many tokens of cache HBM holds, and what one more terabyte would hold. (2) Derive when moving a cached prefix beats recomputing it, as a break-even bandwidth. (3) Lay out the tiers and what each costs, and the systems that implement them. (4) Replicas each have their own cache: derive what random routing loses and how cache-aware routing recovers it. (5) Note what tiering asks of the engine.
+</div>
+
+<h2>1 · HBM is the smallest place the cache could live</h2>
+
+<p>Serve Llama-3.1-70B in BF16 on one node of eight H100s. The node has 8 × 80 = 640 GB of HBM; the weights take about 140 GB; ignore activations and the rest is about 500 GB for the cache. At 327,680 bytes per token that is about 1.53 million tokens: some 47 conversations of 32,768 tokens each, shared between the requests running now and the prefixes kept for later. Every running request's growing cache competes with every idle prefix for the same space, and lesson 8 already ruled that running requests win.</p>
+
+<p>Each terabyte of somewhere else holds 1 × 10<sup>12</sup> / 327,680 ≈ 3.05 million tokens of this model's cache, twice what the node's HBM holds. CPU memory and NVMe drives come in terabytes per server; pooled storage, in petabytes. The question is only whether a prefix stored there is still worth anything by the time it is needed.</p>
+
+<p>The production evidence says yes. DeepSeek reported that in one day of serving V3 and R1, 342 B of 608 B input tokens (56.3%) hit its <em>on-disk</em> KV cache. The LMCache team reports a field finding that runs the other way: context truncation in applications "can greatly reduce prefix cache hit ratio by half", because a truncated prompt no longer shares its old prefix (lesson 9, section 2).</p>
+
+<h2>2 · Move or recompute</h2>
+
+<p>Suppose a request's prefix of <span class="math">L</span> tokens is cached somewhere other than HBM. Two ways to get its keys and values into HBM:</p>
+
+<p class="math block">recompute: t<sub>c</sub> = (2N · L + a · L²) / (e · F)     move: t<sub>m</sub> = b · L / BW</p>
+
+<p>Here <span class="math">N</span> is the active parameter count (lesson 1's 2N FLOPs per token for the linear layers), <span class="math">a · L²</span> is causal attention over the prefix (for a dense model <span class="math">a</span> = 2 · layers · heads · head dim, because the score and the weighted sum each cost <span class="math">d · L² / 2</span> multiply-adds per layer, times two FLOPs each), <span class="math">F</span> is peak FLOP/s, <span class="math">e</span> the fraction prefill achieves, <span class="math">b</span> the cache bytes per token, and <span class="math">BW</span> the link. Moving wins when <span class="math">t<sub>m</sub> &lt; t<sub>c</sub></span>, i.e. when the link is faster than the <strong>break-even bandwidth</strong></p>
+
+<p class="math block">BW* = b · L / t<sub>c</sub> = b · e · F / (2N + a · L)</p>
+
+<p>Two properties make this robust. It is <em>per GPU</em>: with tensor parallelism over <span class="math">n</span> GPUs, each GPU recomputes <span class="math">1/n</span> of the FLOPs and holds <span class="math">1/n</span> of the KV heads, so both sides divide by <span class="math">n</span> and BW* is the bandwidth each GPU needs on its own link. (That holds for grouped-query attention. MLA's single latent cannot be split by heads, so tensor parallelism would duplicate it on every GPU; SGLang serves them with data-parallel attention instead, which keeps each request's cache, and its recompute, on one GPU.) And it <em>falls</em> with <span class="math">L</span>: long prefixes are quadratically expensive to recompute but only linearly expensive to move.</p>
+
+<p>With <span class="math">F</span> = 989 TFLOPS (H100, BF16 dense) and an assumed <span class="math">e</span> = 50%:</p>
+
+<table>
+<tr><th>model</th><th>cache per token</th><th>2N per token</th><th>bytes per FLOP</th><th>BW* at 1,000 tokens</th><th>BW* at 32,768</th><th>BW* at 131,072</th></tr>
+<tr><td>Llama-3.1-8B (GQA, 8 KV heads)</td><td>128 KiB</td><td>16 GFLOP</td><td>8.2 µB</td><td>4.0 GB/s</td><td>2.6 GB/s</td><td>1.3 GB/s</td></tr>
+<tr><td>Llama-3.1-70B (GQA, 8 KV heads)</td><td>320 KiB</td><td>140 GFLOP</td><td>2.3 µB</td><td>1.1 GB/s</td><td>0.89 GB/s</td><td>0.52 GB/s</td></tr>
+<tr><td>DeepSeek-V3 (MLA, 576 per layer)</td><td>68.6 KiB</td><td>74 GFLOP</td><td>0.95 µB</td><td>0.45 GB/s</td><td>0.22 GB/s</td><td>0.09 GB/s</td></tr>
+</table>
+
+<p>Every link in a GPU server beats these. PCIe Gen5 moves about 64 GB/s per direction; an NDR InfiniBand NIC about 50 GB/s. The shrinking-cache techniques of lesson 3 pay twice here: a smaller cache per token is more requests per GPU <em>and</em> a cheaper cache to move. DeepSeek-V3's latent cache costs under one byte per million FLOPs of recompute.</p>
+
+<p>A worked case. A returning user's 32,768-token conversation on Llama-3.1-70B: 10.7 GB of cache, and 6.0 × 10<sup>15</sup> FLOPs to rebuild (attention adds 31% at this length). On eight H100s at the assumed rate, recompute takes about 1.52 s. Loading the same bytes from host memory over eight PCIe Gen5 links takes about 21 ms; from a remote pool over one 50 GB/s NIC, about 215 ms. Even the slowest of those is seven times faster than recomputing, and recompute also takes those 1.52 s of eight GPUs away from every other request, while the load uses links that prefill and decode leave mostly idle.</p>
+
+<div class="callout warn"><div class="label">Why "just bandwidth" is not the whole story</div>
+Three costs hide behind <span class="math">b · L / BW</span>. <strong>Transfer size.</strong> The PagedAttention paper found swapping to CPU "incurs excessive overhead with small block sizes": a 16-token block is many small PCIe transfers. LMCache moves KV in chunks of 256 tokens by default for this reason. <strong>Latency to first use.</strong> A load must finish before attention reads it, but not all at once: LMCache and SGLang's HiCache load layer by layer, so layer <span class="math">ℓ + 1</span> arrives while layer <span class="math">ℓ</span> computes. <strong>Space at the destination.</strong> A loaded prefix needs free HBM blocks, which is the scarce thing the whole lesson is about; loading is a cache <em>promotion</em> and evicts something else.
+</div>
+
+<div class="widget" id="w10">
+  <div class="title">Move it or rebuild it</div>
+  <div class="hint">Slide the prefix length. The thick curve is the time to recompute the prefix's cache; the straight lines are the time to load it over three links and over the link you set. Both axes are logarithmic. Times are for one GPU doing all the work; with tensor parallelism over n GPUs every curve drops by n and the comparison is unchanged.</div>
+  <div class="controls">
+    <label class="inline">prefix length <input type="range" id="w10-l" min="0" max="8" step="1" value="5"> <span class="val" id="w10-l-v">32,768</span></label>
+    <label class="inline">model <select id="w10-m"><option value="8b">Llama-3.1-8B</option><option value="70b" selected>Llama-3.1-70B</option><option value="v3">DeepSeek-V3 (MLA)</option></select></label>
+    <label class="inline">prefill efficiency <input type="range" id="w10-e" min="20" max="80" step="5" value="50"> <span class="val" id="w10-e-v">50%</span></label>
+    <label class="inline">your link (GB/s) <input type="range" id="w10-bw" min="0" max="10" step="1" value="2"> <span class="val" id="w10-bw-v">1</span></label>
+  </div>
+  <canvas id="w10-canvas" style="height:360px" aria-label="Log-log plot of time to recompute a prefix's KV cache versus time to load it over several links, against prefix length"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">cache to move</div><div class="v" id="w10-kv">—</div></div>
+    <div class="metric"><div class="k">recompute</div><div class="v" id="w10-tc">—</div></div>
+    <div class="metric"><div class="k">load over your link</div><div class="v" id="w10-tm">—</div></div>
+    <div class="metric"><div class="k">recompute ÷ load</div><div class="v" id="w10-r">—</div></div>
+    <div class="metric"><div class="k">break-even link</div><div class="v" id="w10-be">—</div></div>
+    <div class="metric"><div class="k">attention share of recompute</div><div class="v" id="w10-at">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>var MODELS10 = {                    // cache bytes/token, 2N FLOPs/token, attention coefficient a
+  '8b':  { kv: 131072, lin: 2 * 8e9,  attn: 2 * 32 * 4096 },        // 32 layers × 32 heads × 128
+  '70b': { kv: 327680, lin: 2 * 70e9, attn: 2 * 80 * 8192 },        // 80 layers × 64 heads × 128
+  'v3':  { kv: 70272,  lin: 2 * 37e9, attn: 61 * 128 * (192 + 128) } // MLA: q·k dim 192, v dim 128
+};
+function flops10(m, L)          { return m.lin * L + m.attn * L * L; }       // prefill a prefix of L tokens
+function recompute10(m, L, eff) { return flops10(m, L) / (eff * 989e12); }   // H100 BF16 dense peak
+function load10(m, L, bw)       { return m.kv * L / bw; }
+function breakeven10(m, L, eff) { return m.kv * L / recompute10(m, L, eff); } // bytes/s where they tie</code></pre>
+  </details>
+</div>
+
+<p>At the default setting (Llama-3.1-70B, 32,768 tokens) one GPU would need 12.1 s to recompute and 168 ms to load over PCIe: a ratio of 72. The break-even link is 0.89 GB/s, so the default link of 1 GB/s only just wins (1.13×). Move to DeepSeek-V3 and the break-even drops to 0.22 GB/s; move to short prefixes and it rises, but even Llama-3.1-8B at 1,000 tokens needs only about 4 GB/s. The slowest tier, a local NVMe drive at an assumed 5 GB/s (the highest of the three straight lines), still beats recompute at every length for all three models.</p>
+
+<h2>3 · The tiers</h2>
+
+<table>
+<tr><th>tier</th><th>path to HBM</th><th>bandwidth (per GPU or per NIC)</th><th>what it buys</th></tr>
+<tr><td>HBM</td><td>none</td><td>3.35 TB/s (H100), read by attention directly</td><td>the working set; lesson 9's cache</td></tr>
+<tr><td>host CPU memory</td><td>PCIe</td><td>about 64 GB/s per direction (Gen5 x16)</td><td>terabytes per server; the first offload tier</td></tr>
+<tr><td>local SSD</td><td>PCIe, often via the host or GPUDirect Storage</td><td>a few GB/s per drive (assumed here as 5)</td><td>tens of terabytes; survives restarts</td></tr>
+<tr><td>remote pool (other servers' DRAM or SSD)</td><td>RDMA over the NIC</td><td>about 50 GB/s per NDR NIC</td><td>a cache shared by every replica</td></tr>
+</table>
+
+<p>The systems that implement this, each described from its own documentation:</p>
+<ul>
+<li><strong>vLLM</strong> (as of v0.34.0, Nov 2026) has native CPU offloading, off unless a size is set (<code>kv_offloading_size</code> in GiB, with <code>kv_offloading_backend</code> "native" or "lmcache"), and a KV connector interface; the connectors its docs list include an offloading connector (CPU, multi-tier), LMCache, NIXL and Mooncake. V1 has no swap path for preempted requests (lesson 8); CPU memory enters only as a cache tier.</li>
+<li><strong>LMCache</strong> extracts KV from vLLM and SGLang and stores it across CPU memory, local disk and remote storage, shared across queries and engines; it batches transfers in 256-token chunks, pipelines loading with compute layer by layer, and exposes a control API (pin, lookup, move, compress). Its paper reports up to 15× throughput with vLLM on multi-round question answering and document analysis, against vLLM without it.</li>
+<li><strong>SGLang HiCache</strong> extends lesson 9's radix tree into a "HiRadixTree" whose nodes may live in GPU memory, CPU memory or an external layer (disk, or remote backends such as 3FS and Mooncake), with layer-wise overlapped loading; the SGLang team's blog reports "up to 6× throughput improvement and up to 80% reduction in TTFT" on its own benchmarks.</li>
+<li><strong>Mooncake</strong>, the serving platform behind Moonshot AI's Kimi, separates prefill and decode clusters around a disaggregated KV cache pooled from the cluster's CPU DRAM, SSD and NIC resources, scheduled by a KV-centric global scheduler. Its FAST 2025 paper (best paper) reports 59%–498% more effective request capacity than its baselines.</li>
+<li><strong>NIXL</strong>, NVIDIA's transfer library, is the plumbing underneath several of these: one asynchronous API over HBM, DRAM, local or remote SSDs and distributed storage, with backends such as UCX, GPUDirect Storage and S3 chosen per transfer. vLLM's NIXL connector and LMCache can use it.</li>
+<li><strong>3FS</strong>, DeepSeek's distributed file system, lists KV caching for inference as a use case, "a cost-effective alternative to DRAM-based caching"; its README reports read throughput across all KV-cache clients (one 400 Gbps NIC each) peaking at 40 GiB/s.</li>
+</ul>
+
+<p>Each tier is another level of lesson 9's LRU: entries that fall out of HBM are written down a level instead of dropped, and a hit at a lower level is promoted back. The policy questions are the classic ones of a storage hierarchy (write-through or write-back, what to keep in DRAM versus on disk); HiCache's blog describes write-through policies, for example. What is specific to KV is the arithmetic of section 2: a lower level is worth reading as long as its bandwidth exceeds BW*, which for most models it does by a wide margin.</p>
+
+<h2>4 · Route to the cache, not just to a free GPU</h2>
+
+<p>A service runs many replicas of the engine, each with its own HBM cache. A load balancer that sends each request to a random replica, or round-robin, ignores where its prefix is. If a prefix is cached on one replica out of <span class="math">R</span>, a random choice finds it with probability <span class="math">1/R</span>: with eight replicas, 12.5% of the hits the fleet could have had. The alternative, caching every popular prefix on every replica, multiplies the cache memory by <span class="math">R</span>.</p>
+
+<p><strong>Cache-aware routing</strong> keeps an index of which replica holds which prefix and scores each candidate by how many of the request's tokens it would hit, tempered by how busy it is. The load term is not optional: routing purely by overlap sends every request for a hot prefix to one replica, which then queues while the others idle, the same straggler problem as an overloaded expert in a mixture of experts. The implementations:</p>
+<ul>
+<li><strong>SGLang's cache-aware load balancer</strong> (v0.4, Dec 2024) predicts prefix hit rates across data-parallel workers; on a workload with several long prefix groups the hit rate rose from 20% to 75%, with "up to 1.9x throughput increase".</li>
+<li><strong>NVIDIA Dynamo's</strong> router (announced March 2025) "hashes incoming requests and stores them in a Radix Tree" and "computes an overlap score" to choose a worker: lesson 9's two data structures, combined, one level up. Dynamo also manages offload of older KV to cheaper tiers.</li>
+<li><strong>llm-d</strong>, a Kubernetes-native stack above vLLM and SGLang, combines prefix-cache- and load-aware routing with tiered offloading and "precise global indexing of the KV cache state". Its README reports, as partner results, 3× output throughput and 2× faster time to first token for prefix-cache-aware routing against round-robin (Llama 3.1 70B on four MI300X), and 13.9× throughput with hierarchical offloading at 250 concurrent users against GPU-only caching on four H100s.</li>
+<li><strong>Mooncake's</strong> global scheduler ("Conductor") is KVCache-centric: its decisions are made around where the cache is in the shared pool, with throughput under latency targets as the goal.</li>
+</ul>
+
+<p>All of these report gains against their own baselines on their own workloads; none is a general constant. The mechanism is the general part: a router that knows the cache turns <span class="math">R</span> separate caches back into one, and a shared lower tier makes even a mis-routed request a cross-machine hit instead of a recompute.</p>
+
+<h2>5 · What tiering asks of the engine</h2>
+
+<p>The engine's job changes in three small ways. The cache index (lesson 9's hash table or tree) must record a location for each entry, not just presence. The scheduler must treat a request whose prefix is being fetched as not yet runnable, and schedule something else while the transfer runs, otherwise a 215 ms load becomes a 215 ms stall for the whole batch. And the transfers must be asynchronous and large, which is what the connector and transfer-library layers (vLLM's KV connectors, NIXL, LMCache's chunked transfers) exist to provide. The same machinery ships caches between a prefill pool and a decode pool, which is how lesson 15 will use it.</p>
+
+<h2>Where this points next</h2>
+
+<p>The memory questions now have answers. The cache per token is small (lessons 2–3), allocated without waste (4), read at full bandwidth (5), shared between requests (9) and kept far beyond HBM (this lesson); the batch is rebuilt every step under one token budget (6–7) and shrinks gracefully when memory runs out (8). With the memory questions settled, the step loop itself shows overhead: thousands of small kernel launches and Python on the critical path. A decode step of a small model on an H100 is a few milliseconds of GPU work, and vLLM's V1 rewrite got up to 1.7× more throughput mainly by cutting the CPU work around that step, with the GPU kernels "almost identical". Lesson 11 takes the CPU off the critical path.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Moving a prefix's cache costs <span class="math">b · L / BW</span>; rebuilding it costs <span class="math">(2N · L + a · L²) / (e · F)</span>. The break-even link is <strong>about 1 GB/s for Llama-3.1-70B</strong>, about 4 GB/s for Llama-3.1-8B at short prefixes and well under 1 GB/s for DeepSeek-V3's latent cache, and it falls as prefixes grow. PCIe (about 64 GB/s) and RDMA NICs (about 50 GB/s) beat it many times over, so KV becomes a <strong>tiered store</strong> (HBM, CPU memory, SSD, remote pools) moved in large, layer-pipelined chunks, and replicas are chosen by <strong>cache overlap tempered by load</strong> instead of round-robin.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Derive the bandwidth above which loading a cached prefix beats recomputing it. <em>(§2 — BW* = b·e·F / (2N + a·L): cache bytes per token times achieved FLOP/s over FLOPs per token.)</em></li>
+<li>Why does tensor parallelism not change that break-even? <em>(§2 — with grouped-query attention each GPU recomputes 1/n of the FLOPs and holds 1/n of the KV heads, so both sides scale by 1/n.)</em></li>
+<li>Why do GQA and MLA make offloading more attractive, not just HBM cheaper? <em>(§2 — they shrink bytes per token without shrinking the 2N FLOPs per token, so bytes per FLOP of recompute falls: 2.3 µB for Llama-3.1-70B, 0.95 µB for DeepSeek-V3.)</em></li>
+<li>A 32K-token conversation on Llama-3.1-70B: rebuild it on eight H100s or load it from host memory? <em>(§2 — about 1.5 s of recompute at 50% efficiency vs about 21 ms over eight PCIe Gen5 links.)</em></li>
+<li>If links are so much faster than recompute, why did swapping to CPU lose in the PagedAttention paper? <em>(§2 — small blocks meant many small PCIe transfers; offload tiers move large chunks, such as LMCache's 256 tokens, and overlap them with compute.)</em></li>
+<li>With eight replicas and round-robin routing, what fraction of possible prefix hits do you get, and what are the two fixes? <em>(§4 — about 1/8; replicate the prefix everywhere (8× memory) or route by cache overlap, tempered by load.)</em></li>
+<li>Why must a cache-aware router include a load term? <em>(§4 — pure overlap routing sends a hot prefix's traffic to one replica, which becomes the straggler while others idle.)</em></li>
+<li>What must an engine's scheduler do differently when prefixes can live off-GPU? <em>(§5 — record locations in the index, treat requests whose prefix is in flight as not yet runnable, and keep transfers asynchronous and large.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Tiered KV systems: <a href="https://arxiv.org/abs/2510.09665">LMCache</a> (<a href="https://github.com/LMCache/LMCache">code</a>); <a href="https://www.usenix.org/conference/fast25/presentation/qin">Mooncake: A KVCache-centric Disaggregated Architecture</a> (FAST 2025; <a href="https://arxiv.org/abs/2407.00079">arXiv</a>); <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2025-09-10-sglang-hicache.md">SGLang HiCache</a>; <a href="https://github.com/ai-dynamo/nixl">NIXL</a>; <a href="https://github.com/deepseek-ai/3FS">3FS</a>. Routing: <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-12-04-sglang-v0-4.md">SGLang v0.4</a>; <a href="https://developer.nvidia.com/blog/introducing-nvidia-dynamo-a-low-latency-distributed-inference-framework-for-scaling-reasoning-ai-models/">Introducing NVIDIA Dynamo</a> and <a href="https://github.com/ai-dynamo/dynamo">its README</a>; <a href="https://github.com/llm-d/llm-d">llm-d</a>. vLLM: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py">config/cache.py (v0.34.0)</a> and <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/disagg_prefill.md">KV connectors</a>. On-disk cache hits: <a href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md">DeepSeek-V3/R1 Inference System Overview</a>. Swap overhead with small blocks: <a href="https://arxiv.org/abs/2309.06180">PagedAttention</a>. Hardware: <a href="https://www.nvidia.com/en-us/data-center/h100/">H100 datasheet</a>. Model shapes: <a href="https://arxiv.org/abs/2407.21783">Llama 3</a>, <a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2 (MLA)</a>, <a href="https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json">DeepSeek-V3 config</a>.
+</div>
+
+<footer class="lesson-nav"><a href="09_prefix_caching.html"><span class="dir">Previous</span><span class="ttl">09 · Prefix caching</span></a><a class="next" href="11_the_step_loop.html"><span class="dir">Next</span><span class="ttl">11 · The step loop</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w10-canvas');
+  if (!cv) return;
+/*SIM*/
+var MODELS10 = {
+  '8b':  { name: 'Llama-3.1-8B',  kv: 131072, lin: 2 * 8e9,  attn: 2 * 32 * 4096 },
+  '70b': { name: 'Llama-3.1-70B', kv: 327680, lin: 2 * 70e9, attn: 2 * 80 * 8192 },
+  'v3':  { name: 'DeepSeek-V3',   kv: 70272,  lin: 2 * 37e9, attn: 61 * 128 * (192 + 128) }
+};
+function flops10(m, L) { return m.lin * L + m.attn * L * L; }
+function recompute10(m, L, eff) { return flops10(m, L) / (eff * 989e12); }
+function load10(m, L, bw) { return m.kv * L / bw; }
+function breakeven10(m, L, eff) { return m.kv * L / recompute10(m, L, eff); }
+var LENS10 = [512, 1024, 2048, 4096, 8192, 32768, 65536, 131072, 262144];
+var BWS10 = [0.25, 0.5, 1, 2, 4, 8, 16, 32, 64, 128, 256];
+/*ENDSIM*/
+  var TIERS = [['host DRAM, PCIe Gen5 64 GB/s', 64e9], ['remote, one NDR NIC 50 GB/s', 50e9], ['local NVMe, assumed 5 GB/s', 5e9]];
+  function $(id) { return document.getElementById(id); }
+  function css(n, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(n) : ''; return (v && v.trim()) || fb; }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 360;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); return { g: g, w: w, h: h };
+  }
+  function ft(s) { return s >= 1 ? s.toFixed(2) + ' s' : s >= 1e-3 ? (s * 1e3).toFixed(s >= 0.1 ? 0 : 1) + ' ms' : (s * 1e6).toFixed(0) + ' µs'; }
+  function fb(b) { return b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(0) + ' MB'; }
+  function draw(m, L, eff, bw) {
+    var C = fit(), g = C.g, w = C.w, h = C.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), acc2 = css('--accent-2', '#d97706');
+    g.clearRect(0, 0, w, h);
+    var Lp = 58, R = 16, T = 14, PW = w - Lp - R, PH = h - T - 44;
+    var x0 = Math.log10(512), x1 = Math.log10(262144), y0 = -5, y1 = 3;
+    function X(l) { return Lp + (Math.log10(l) - x0) / (x1 - x0) * PW; }
+    function Y(t) { var v = Math.max(y0, Math.min(y1, Math.log10(t))); return T + PH - (v - y0) / (y1 - y0) * PH; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(Lp, T); g.lineTo(Lp, T + PH); g.lineTo(Lp + PW, T + PH); g.stroke();
+    g.font = '11px sans-serif'; g.fillStyle = mute; g.textAlign = 'right';
+    [[1e-5, '10 µs'], [1e-4, '0.1 ms'], [1e-3, '1 ms'], [1e-2, '10 ms'], [0.1, '0.1 s'], [1, '1 s'], [10, '10 s'], [100, '100 s'], [1000, '1000 s']].forEach(function (p) { g.fillText(p[1], Lp - 6, Y(p[0]) + 4); });
+    g.textAlign = 'center';
+    LENS10.forEach(function (l) { g.fillText(l >= 1024 ? (l / 1024) + 'K' : String(l), X(l), T + PH + 14); });
+    g.fillText('prefix length (tokens)', Lp + PW / 2, T + PH + 30);
+    function curve(fn, color, width, dash) {
+      g.strokeStyle = color; g.lineWidth = width; g.setLineDash(dash || []); g.beginPath();
+      for (var i = 0; i <= 60; i++) { var l = Math.pow(10, x0 + (x1 - x0) * i / 60), y = Y(fn(l)); if (i) g.lineTo(X(l), y); else g.moveTo(X(l), y); }
+      g.stroke(); g.setLineDash([]);
+    }
+    curve(function (l) { return recompute10(m, l, eff); }, ink, 3);
+    var tierCol = [acc, acc2, mute];
+    TIERS.forEach(function (t, i) { curve(function (l) { return load10(m, l, t[1]); }, tierCol[i], 1.5); });
+    curve(function (l) { return load10(m, l, bw); }, acc, 2, [6, 4]);
+    g.textAlign = 'left'; g.fillStyle = ink; g.fillText('recompute', X(600), Y(recompute10(m, 600, eff)) - 8);
+    TIERS.forEach(function (t, i) { g.fillStyle = tierCol[i]; g.fillText(t[0], Lp + 8, T + 12 + 14 * i); });
+    g.fillStyle = acc; g.fillText('- - your link, ' + (bw / 1e9) + ' GB/s', Lp + 8, T + 12 + 14 * 3);
+    g.fillStyle = ink; g.beginPath(); g.arc(X(L), Y(recompute10(m, L, eff)), 5, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = acc; g.beginPath(); g.arc(X(L), Y(load10(m, L, bw)), 5, 0, 2 * Math.PI); g.fill();
+    g.strokeStyle = mute; g.setLineDash([2, 3]); g.beginPath(); g.moveTo(X(L), T); g.lineTo(X(L), T + PH); g.stroke(); g.setLineDash([]);
+  }
+  function update() {
+    var L = LENS10[+$('w10-l').value], m = MODELS10[$('w10-m').value], eff = +$('w10-e').value / 100, bw = BWS10[+$('w10-bw').value] * 1e9;
+    var tc = recompute10(m, L, eff), tm = load10(m, L, bw);
+    $('w10-l-v').textContent = L.toLocaleString('en-US');
+    $('w10-e-v').textContent = Math.round(eff * 100) + '%';
+    $('w10-bw-v').textContent = String(bw / 1e9);
+    $('w10-kv').textContent = fb(m.kv * L);
+    $('w10-tc').textContent = ft(tc);
+    $('w10-tm').textContent = ft(tm);
+    $('w10-r').textContent = (tc / tm >= 10 ? (tc / tm).toFixed(0) : (tc / tm).toFixed(2)) + '×';
+    $('w10-be').textContent = (breakeven10(m, L, eff) / 1e9).toFixed(2) + ' GB/s';
+    $('w10-at').textContent = Math.round(m.attn * L * L / flops10(m, L) * 100) + '%';
+    draw(m, L, eff, bw);
+  }
+  ['w10-l', 'w10-e', 'w10-bw'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w10-m').addEventListener('change', update);
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

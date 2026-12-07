@@ -1,0 +1,12 @@
+'use strict';
+const path = require('path');
+const { loadPage } = require('../../verify/../dom_probe.js');
+const f = path.resolve(__dirname, '../../../../all_lessons/synthetic_vision_new/04_same_scene_other_pixels.html');
+const t0 = Date.now();
+const page = loadPage(f, { dpr: 2, console: { log() {}, warn() {}, error() {} } });
+console.log('problems', page.problems.length, page.problems.slice(0, 3));
+const ids = ['w04-s-v', 'w04-n-v', 'w04-exam', 'w04-own', 'w04-logs', 'w04-share', 'w04-examall', 'w04-ownall', 'w04-strip', 'w04-est'];
+console.log(ids.map((i) => i + '=' + page.text(i)).join(' | '));
+page.set('w04-s', 5); page.set('w04-src', 'logs'); page.set('w04-n', 4); page.set('w04-scene', 5);
+console.log(ids.map((i) => i + '=' + page.text(i)).join(' | '));
+console.log('problems', page.problems.length, 'ms', Date.now() - t0);

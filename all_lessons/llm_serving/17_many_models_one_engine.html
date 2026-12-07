@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 17: serving many fine-tuned variants of one model. Keep one copy of the base weights, keep each variant as a LoRA adapter, batch requests for different adapters together with segmented kernels, and page adapters in and out of GPU memory like cache blocks.">
+<title>17 · Many models, one engine | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">17 · Many models, one engine</span><span class="step-pill">lesson 17 / 19</span></div></header>
+<main>
+
+<h1>Many models, one engine</h1>
+<p class="subtitle">A company fine-tunes one base model for a hundred customers. Served as a hundred models, that is a hundred copies of the weights, a hundred cache pools and a hundred half-empty batches. If each variant is a LoRA adapter, the base weights can be shared: one engine holds one base, keeps adapters of a few hundred megabytes beside it, batches requests for different adapters in the same step with a segmented kernel, and pages adapters between CPU and GPU memory as the traffic changes.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Every saving in this track came from sharing: one weight read shared by a whole batch (lesson 6), one prefix shared by many requests (lesson 9), one expert shared by the cluster's tokens (lesson 16). Fine-tuned variants threaten to undo all of it, because each variant is a different set of weights and requests for different weights cannot share a matrix multiply. Low-rank adaptation restores the sharing. It writes the variant as the base plus a small correction, <span class="math">W + B·A</span>, so the expensive part, <span class="math">x·W</span>, is the same for every request and can be batched across all of them, while the cheap part, the correction, is computed per request. The engineering is in making that cheap part actually cheap: one kernel launch for a batch that mixes many adapters, adapter weights read once per step rather than once per request, and adapter memory managed like the KV cache.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 16</b>Serving many fine-tuned variants of one model would multiply every cost above by the number of variants.</span>
+  <span class="this"><b>This step</b>Serve LoRA adapters on a shared base: batch requests for different adapters together with segmented kernels and page adapters in and out like cache blocks.</span>
+  <span><b>Forces 18</b>Every remaining bottleneck is bytes; storing weights in fewer bits attacks all of them at once.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Price N variants served as N models. (2) Write LoRA and count an adapter's bytes for a real model, correcting the usual estimate. (3) Show why merging the adapter into the weights, the textbook deployment, fails when requests for different adapters share a batch. (4) Compute the unmerged correction for a mixed batch with one kernel, and count what it reads: per row (gather) or per adapter (segmented). (5) Manage adapter memory: a pool shared with the KV cache, a CPU tier, swaps priced in milliseconds, prefetch, and what the engines expose. (6) The limits.
+</div>
+
+<h2>1 · N variants served as N models</h2>
+
+<p>Take Llama-3.1-70B: 80 layers, hidden size 8,192, 64 query heads and 8 KV heads of dimension 128, feed-forward width 28,672. In BF16 its weights are about 140 GB. One H100 holds 80 GB, so one copy needs at least two GPUs, and two GPUs leave about 20 GB for the KV cache before activations.</p>
+
+<p>Now ten customers each want their own fine-tune. Served as ten full models, that is 1.4 TB of weights and at least 20 GPUs, each pair with only ~20 GB of cache. Memory is the obvious cost; the less obvious one is the batch. Lesson 6's whole argument was that a decode step reads every weight once and shares that read with every token in the batch. Split the traffic ten ways and each replica's batch is a tenth as large, so each weight read is shared by a tenth as many tokens: bytes per generated token rise tenfold at the same load. Every per-token cost in lessons 6–16 is divided by the batch, and the batch has just been divided by the number of variants. That is the sense in which variants "multiply every cost above".</p>
+
+<p>The way out has to make the variants share the base weights in memory <em>and</em> in the matrix multiply. Full fine-tunes cannot: every weight differs. A fine-tune that changes the weights only by a small, structured amount can.</p>
+
+<h2>2 · LoRA, and what an adapter weighs</h2>
+
+<p>Low-rank adaptation (Hu et al., 2021) freezes a pretrained matrix <span class="math">W<sub>0</sub></span> (output size <span class="math">d<sub>out</sub></span>, input size <span class="math">d<sub>in</sub></span>) and learns only a low-rank update:</p>
+
+<p class="math block">W = W<sub>0</sub> + (α/r) · B · A,   B is d<sub>out</sub> × r,   A is r × d<sub>in</sub>,   r ≪ min(d<sub>in</sub>, d<sub>out</sub>)</p>
+
+<p>A starts random and B starts at zero, so training begins from the base model exactly; α is a constant that the paper sets once and does not tune. The forward pass is <span class="math">h = W<sub>0</sub>x + (α/r)·B(Ax)</span>. An adapted matrix stores <span class="math">r · (d<sub>in</sub> + d<sub>out</sub>)</span> new numbers instead of <span class="math">d<sub>in</sub> · d<sub>out</sub></span>.</p>
+
+<p>Count a common configuration: rank 16 on the four attention projections of Llama-3.1-70B. The trap is grouped-query attention (lesson 3). Q and O map 8,192 → 8,192, but K and V map 8,192 → 8 × 128 = 1,024, because there are only 8 KV heads.</p>
+
+<table>
+<tr><th>matrix</th><th>shape (in → out)</th><th>adapter numbers, r = 16</th></tr>
+<tr><td>Q</td><td>8,192 → 8,192</td><td>16 × 16,384 = 262,144</td></tr>
+<tr><td>K</td><td>8,192 → 1,024</td><td>16 × 9,216 = 147,456</td></tr>
+<tr><td>V</td><td>8,192 → 1,024</td><td>147,456</td></tr>
+<tr><td>O</td><td>8,192 → 8,192</td><td>262,144</td></tr>
+<tr><td colspan="2">per layer · × 80 layers</td><td>819,200 · 65.5 M</td></tr>
+</table>
+
+<p>65.5 M numbers at two bytes each is <strong>about 131 MB</strong>, 0.094% of the 140 GB base. The often-quoted ~160–168 MB comes from treating K and V as full 8,192 × 8,192 matrices, which they are not in a GQA model. The same mistake inflates smaller models: Mistral-7B (also 8 KV heads) at rank 8 on Q/K/V/O is 13.6 MB, not 17 MB; Llama-3.1-8B at rank 16 is 27.3 MB. The MHA model LLaMA-1 7B really is 33.6 MB at rank 16, because its K and V are full width.</p>
+
+<p>Adapting every linear layer (adding the three feed-forward matrices, 8,192 ↔ 28,672) brings the 70B adapter to 414 MB at rank 16, and rank 64 on everything is 1,657 MB. These are the numbers the rest of the lesson needs: <strong>an adapter is hundreds of megabytes; the base is 140 GB.</strong> One thousand rank-16 attention adapters (131 GB) weigh about as much as one more copy of the base, and 30 GB of spare memory holds 228 of them.</p>
+
+<p>The arithmetic follows the bytes. The adapter adds <span class="math">2r(d<sub>in</sub> + d<sub>out</sub>)</span> FLOPs per token per matrix against <span class="math">2·d<sub>in</sub>·d<sub>out</sub></span> for the base matrix: for Q that is 0.39% extra, and across the whole model the same 0.094% as the parameter ratio. Whatever LoRA serving costs, it is not FLOPs.</p>
+
+<h2>3 · Why merging fails for many tenants</h2>
+
+<p>The LoRA paper's deployment advice is to merge: compute <span class="math">W = W<sub>0</sub> + BA</span> once and serve it like any model, with "no additional inference latency". To switch tasks, subtract <span class="math">BA</span> and add a different <span class="math">B′A′</span>. For one tenant at a time that is ideal. The paper names the catch itself: if A and B are absorbed into W, it is "not straightforward to batch inputs to different tasks" in one forward pass.</p>
+
+<p>Follow that through for a server whose batch mixes customers:</p>
+<ul>
+<li><strong>Merging per request</strong> rewrites the adapted matrices in HBM between requests. A batch with requests for five adapters cannot run as one step, because each matrix can only hold one merged version at a time.</li>
+<li><strong>Merging per batch</strong> (time-slicing: run adapter a's requests, then b's) shrinks every batch to one tenant's traffic. That is section 1's problem again, without the extra memory.</li>
+<li><strong>Merged copies side by side</strong> (one merged model per adapter) is section 1 exactly. The S-LoRA team built that baseline on vLLM ("vLLM-packed": one worker process per merged model on one GPU) and found it could hold fewer than 5 adapters in GPU memory.</li>
+</ul>
+
+<p>One thing merging is often blamed for is not merging's fault: it is said to "kill prefix caching". It is the adapter that does that, merged or not: if K and V projections (or any earlier layer) are adapted, the cached keys and values of a prompt under adapter <em>a</em> are simply not the keys and values under adapter <em>b</em>. vLLM's prefix cache therefore puts the LoRA ID into every block hash (lesson 9). Requests share cached prefixes only with requests for the same adapter.</p>
+
+<p>The alternative is to never merge. Keep <span class="math">W<sub>0</sub></span> shared and compute the two terms separately:</p>
+
+<p class="math block">y<sub>i</sub> = x<sub>i</sub> · W<sub>0</sub>  +  (α/r) · (x<sub>i</sub> · A<sub>a(i)</sub><sup>T</sup>) · B<sub>a(i)</sub><sup>T</sup>,   a(i) = the adapter of row i</p>
+
+<p>The first term is one ordinary GEMM over every row of the batch, whatever adapter each row uses: the base weights are read once per step and shared by everyone, which is all of lesson 6's sharing restored. The second term is the per-request correction. The S-LoRA paper states the trade in one line: computing it on the fly adds work, but because it is "substantially lower" than <span class="math">xW</span> and batching <span class="math">xW</span> across adapters saves so much, the savings "far exceed the additional overhead".</p>
+
+<h2>4 · One kernel for a mixed batch</h2>
+
+<p>The correction is two skinny multiplies per adapted matrix. Punica's names for them stuck: <strong>shrink</strong> (<span class="math">v = x·A<sup>T</sup></span>, from <span class="math">d<sub>in</sub></span> down to <span class="math">r</span>) and <strong>expand</strong> (<span class="math">v·B<sup>T</sup></span>, from <span class="math">r</span> back up to <span class="math">d<sub>out</sub></span>). The question is how to run them when row 1 wants adapter 3, row 2 wants adapter 7, and row 3 wants adapter 3 again.</p>
+
+<p><strong>Loop over adapters.</strong> Gather the rows of each adapter, run a small GEMM pair, scatter back. Correct, and each adapter's weights are read once, but with <span class="math">k</span> distinct adapters in the batch the step launches <span class="math">2k</span> kernels per adapted matrix: at <span class="math">k</span> = 4 on Q/K/V/O over 80 layers that is 2,560 tiny launches per step instead of 640, each too small to fill the GPU. (No launch overhead is quoted here, because it depends on the GPU, driver and graph capture; the point is the count, and that every small launch leaves most of the GPU idle.)</p>
+
+<p><strong>Gather per row (BGMV).</strong> One launch handles the whole batch: each row looks up its own adapter's A and B by index in a pool and multiplies. S-LoRA calls its decode version MBGMV, a "Multi-size Batched Gather Matrix-Vector" multiply that also allows different ranks in one batch, and its prefill version MBGMM. One launch per matrix regardless of how many adapters appear. The cost is that a row reads its adapter even if the row next to it just read the same one: in the worst case (ignoring the L2 cache) a batch of <span class="math">B</span> rows reads <span class="math">B</span> adapters' worth of bytes.</p>
+
+<p><strong>Segmented gather (SGMV).</strong> Punica's kernel, Segmented Gather Matrix-Vector multiplication, sorts the batch so rows of the same adapter are consecutive, and treats each run as a segment: the segment's A and B are loaded once and reused across its rows, as FlashAttention reuses a K/V tile across query rows (lesson 5). Punica's own roofline counts the kernel's bytes as <span class="math">[s<sub>n</sub>·(h<sub>i</sub> + h<sub>o</sub>) + n·h<sub>i</sub>·h<sub>o</sub>] × 2</span>, with <span class="math">s<sub>n</sub></span> rows and <span class="math">n</span> distinct adapters: activations once per row, adapter weights once per adapter. With <span class="math">k</span> distinct adapters, adapter traffic falls from <span class="math">B</span> to <span class="math">k</span> adapters' worth.</p>
+
+<p>Put numbers on it for the 70B model at rank 16 on Q/K/V/O, batch 64, four distinct adapters. The base read is 140 GB per step either way. Per-row gathering reads 64 × 131 MB = 8.39 GB of adapter weights per step, 6.0% on top of the base; segmenting reads 4 × 131 MB = 524 MB, 0.37%. With rank 64 on every linear layer the per-row figure grows to 106 GB, three quarters of the base read again, while segmenting reads 6.6 GB. That is why the segmented form matters more as adapters grow, and why both kernels exist: segmenting pays when many rows share few adapters, so segments are long; when nearly every row has its own adapter, the two read the same bytes. Punica's headline is that with SGMV, batching requests for <em>different</em> adapters costs about the same as batching requests for one; their system reports 12× higher throughput than the serving systems they compared against "while only adding 2ms latency per token".</p>
+
+<div class="widget" id="w17">
+  <div class="title">A batch that mixes adapters</div>
+  <div class="hint">The strip is one decode batch for Llama-3.1-70B; each cell is a request, coloured by its adapter. Slide the number of distinct adapters. Switch the kernel: the loop runs one small GEMM pair per adapter; per-row gather is one launch but every row reads its own adapter; segmented gather sorts the batch so each adapter is read once (brackets). The lower bars are bytes read per step (base weights are shared by all rows) and weights resident in HBM, compared with serving each adapter as a merged copy of the model. Worst-case per-row reads ignore L2 cache hits.</div>
+  <div class="controls">
+    <label class="inline">distinct adapters k <input type="range" id="w17-k" min="1" max="32" step="1" value="4"> <span class="val" id="w17-k-v">4</span></label>
+    <label class="inline">batch B <input type="range" id="w17-b" min="8" max="256" step="8" value="64"> <span class="val" id="w17-b-v">64</span></label>
+    <label class="inline">rank r <input type="range" id="w17-r" min="0" max="3" step="1" value="1"> <span class="val" id="w17-r-v">16</span></label>
+    <label class="inline">adapted <select id="w17-t"><option value="qkvo" selected>Q, K, V, O</option><option value="all">all linear layers</option></select></label>
+    <label class="inline">kernel <select id="w17-mode"><option value="loop">loop over adapters</option><option value="bgmv">per-row gather (BGMV)</option><option value="sgmv" selected>segmented gather (SGMV)</option></select></label>
+  </div>
+  <canvas id="w17-canvas" style="height:330px" aria-label="A batch strip coloured by adapter, with bars for bytes read per step and weights resident in GPU memory"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">one adapter</div><div class="v" id="w17-as">—</div></div>
+    <div class="metric"><div class="k">adapter bytes read per step</div><div class="v" id="w17-ab">—</div></div>
+    <div class="metric"><div class="k">on top of the base read</div><div class="v" id="w17-ov">—</div></div>
+    <div class="metric"><div class="k">LoRA launches per step</div><div class="v" id="w17-ln">—</div></div>
+    <div class="metric"><div class="k">HBM, shared base</div><div class="v" id="w17-hs">—</div></div>
+    <div class="metric"><div class="k">HBM, merged copies</div><div class="v" id="w17-hm">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// adapter size: r·(d_in + d_out) numbers per adapted matrix, BF16
+function adapterBytes(r, targets) {
+  var q = r * (D + D), kv = r * (D + KV), o = r * (D + D);   // KV = 8 heads × 128 = 1,024
+  var per = q + 2 * kv + o;
+  if (targets === 'all') per += 2 * r * (D + FFN) + r * (FFN + D);
+  return per * LAYERS * 2;
+}
+// what one decode step reads for the LoRA correction, and how many launches it takes
+var A = adapterBytes(r, targets), k = Math.min(kDistinct, B);
+var adapterRead = mode === 'bgmv' ? B * A      // every row gathers its own adapter
+                                  : k * A;     // loop and SGMV read each adapter once
+var launches = (mode === 'loop' ? 2 * k : 2) * MATRICES * LAYERS;  // shrink + expand
+var baseRead = 2 * PARAMS;                     // x·W0: one GEMM shared by all B rows
+var residentShared = baseRead + k * A;         // one base + k adapters
+var residentMerged = k * baseRead;             // k merged models</code></pre>
+  </details>
+</div>
+
+<p>At the default (k = 4, batch 64, rank 16, Q/K/V/O, segmented) the readouts say 524 MB of adapter reads per step, 0.37% on top of the base, 640 launches, and 141 GB resident against 560 GB for four merged copies. Switch to per-row gather: 8.39 GB and 6.0%. Switch to the loop: back to 524 MB, but 2,560 launches. Then slide k to 32 with segmented gather: adapter reads grow to 4.19 GB (3.0%), and the merged alternative would need 4.48 TB.</p>
+
+<h2>5 · Adapter memory: a pool, a CPU tier, and swaps</h2>
+
+<p>Hundreds of adapters do not all fit beside the base, and they do not all need to: only adapters with a request in the running batch must be on the GPU. That makes adapter memory look like the KV cache (lesson 4): sizes vary (ranks differ the way sequence lengths do), allocations come and go with requests, and a naive allocator fragments.</p>
+
+<p><strong>One pool for both.</strong> S-LoRA's "Unified Paging" puts adapter weights and KV cache in one paged pool. The observation is dimensional: a KV tensor for a request in one layer is <span class="math">(S, H)</span> for <span class="math">S</span> tokens, and a LoRA matrix is <span class="math">(R, H)</span> for rank <span class="math">R</span>; both have rows of length <span class="math">H</span>, the hidden size. So the page is one vector of <span class="math">H</span> elements: "a KV cache tensor with a sequence length of S uses up S pages, while a LoRA weight tensor of rank R takes up R pages." Adapters of any rank and caches of any length share one free list, and memory moves between them as the mix of traffic changes. (The paper's models are multi-head; with GQA, K and V rows are narrower than <span class="math">H</span>, but the idea carries.)</p>
+
+<p><strong>A CPU tier and swaps.</strong> All adapters live in host memory; the ones the running batch needs are copied to the GPU, and cold ones are evicted. The copy is cheap next to everything else in a step. A 131 MB adapter over PCIe Gen5 at its 64 GB/s per-direction peak takes about 2 ms (2.05 ms); the weights alone of a 70B decode step at TP = 4 take about 10.4 ms to read from four H100s' HBM. Punica measured the same order on PCIe Gen4: "around 50µs to load a layer and 2ms to load the entire model", against decode steps of around 30 ms in their setup, and loads it asynchronously while the batch keeps running. (A figure of "~100 ms per miss" that circulates is not a measurement and is not what the bandwidth says.)</p>
+
+<p><strong>Prefetch.</strong> A swap only hurts if a step has to wait for it. S-LoRA predicts the next batch's adapters from the waiting queue while the current batch decodes, and prefetches them, so most adapters are already in place when their requests are admitted. A request waiting a step or two for its adapter costs time-to-first-token, not everyone's inter-token latency.</p>
+
+<p><strong>Routing.</strong> Across replicas the same logic as KV-aware routing (lesson 10) applies: send a request where its adapter is warm. Punica goes further and consolidates traffic onto as few GPUs as possible, migrating requests between GPUs so lightly loaded ones can be freed, which only works because adapter loads take milliseconds.</p>
+
+<p>The production engines expose exactly these knobs. In vLLM (as of v0.34.0, Nov 2026) LoRA is enabled with <code>--enable-lora</code>; <code>max_loras</code> is the number of adapters allowed in one batch (default 1), <code>max_lora_rank</code> the largest rank the GPU slots are sized for (default 16), and <code>max_cpu_loras</code> the CPU-side cache (default: equal to <code>max_loras</code>); adapters can be loaded and unloaded at runtime through <code>/v1/load_lora_adapter</code> once <code>VLLM_ALLOW_RUNTIME_LORA_UPDATING</code> is set. The GPU path is a "Punica wrapper" around Triton <em>shrink</em> and <em>expand</em> kernels. In SGLang (v1.0.0, Dec 2026) the GPU pool holds <code>max_loras_per_batch</code> distinct adapters (default 8, with the base model counting as one), eviction is LRU by default, <code>max_loaded_loras</code> caps the CPU side, an option overlaps adapter loading with compute, and the default kernel backend is a chunked SGMV ("csgmv"). Note vLLM's default of one adapter per batch: multi-tenant serving is something to configure, not something that happens.</p>
+
+<h2>6 · What it costs and where it stops</h2>
+
+<p>The measured gains are against specific baselines and should be quoted that way. S-LoRA (on one A100 80GB) "can serve 2,000 adapters simultaneously" with small overhead for the added LoRA computation, while vLLM-packed holds fewer than 5; it reports up to 4× the throughput of vLLM-packed when serving a few adapters and up to 30× that of HuggingFace PEFT. Punica reports 12× over the serving systems it compared, at 2 ms extra per token.</p>
+
+<p>Four limits remain.</p>
+<ul>
+<li><strong>Rank heterogeneity.</strong> A batch with ranks 8 and 64 either pads every adapter to the largest rank (vLLM sizes slots by <code>max_lora_rank</code>) or uses a kernel that handles several ranks (S-LoRA's "multi-size" kernels). Padding wastes both memory and bandwidth.</li>
+<li><strong>The single-tenant case.</strong> A deployment that serves one adapter to everyone should merge it; the unmerged path is pure overhead there.</li>
+<li><strong>Prefix sharing is per adapter.</strong> A system prompt shared by every customer is cached once per adapter, not once (section 3).</li>
+<li><strong>Full fine-tunes.</strong> None of this applies to variants that changed every weight. They are separate models, priced as in section 1.</li>
+</ul>
+
+<h2>Where this points next</h2>
+
+<p>Look back at the readouts. With variants solved, what is left in a decode step is the same list the whole track has been working down: the base weights read every step (140 GB here), the KV cache read every step (lessons 2–4), the adapters read every step, the experts read by each GPU (lesson 16), the cache shipped between pools (lesson 15) or between tiers (lesson 10). The arithmetic beside them is small. Every remaining bottleneck is bytes; storing weights in fewer bits attacks all of them at once. Lesson 18 measures how few bits a weight can have, what the multiply has to do to use them, and where that pays.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Serving N fine-tunes as N models multiplies memory by N and divides every batch by N. LoRA writes a variant as <span class="math">W<sub>0</sub> + (α/r)·BA</span>; a rank-16 Q/K/V/O adapter for Llama-3.1-70B is <strong>about 131 MB</strong> (K and V are 1,024 wide under GQA), 0.094% of the base. Do not merge in a multi-tenant server: run <span class="math">x·W<sub>0</sub></span> once for the whole batch and the correction per row with one kernel. <strong>Segmented gather</strong> reads each adapter once per step (4 × 131 MB at batch 64) instead of once per row (64 × 131 MB). Keep adapters in a paged pool with the KV cache, a CPU tier behind it, swaps of about 2 ms, and prefetch from the queue.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does serving ten fine-tuned variants as ten models cost more than ten times the memory's worth? <em>(§1 — each replica's batch is a tenth as large, so each weight read is shared by a tenth as many tokens.)</em></li>
+<li>Size a rank-16 LoRA on Q, K, V, O for Llama-3.1-70B. Where does the common 160 MB estimate go wrong? <em>(§2 — 65.5 M numbers ≈ 131 MB in BF16; K and V are 8,192 → 1,024 under GQA, not square.)</em></li>
+<li>The LoRA paper says merged adapters add no inference latency. Why not merge in a multi-tenant server? <em>(§3 — a merged matrix holds one variant, so a batch can serve only one adapter; merging per batch or per copy brings back section 1.)</em></li>
+<li>Can two requests for different adapters share cached KV for the same system prompt? <em>(§3 — no if K/V or earlier layers are adapted; vLLM puts the LoRA ID in the block hash.)</em></li>
+<li>Compare a loop over adapters, BGMV and SGMV for a batch of 64 rows with 4 adapters. <em>(§4 — loop: 2k launches per matrix, each adapter read once; BGMV: one launch, 64 adapter reads; SGMV: one launch, 4 reads.)</em></li>
+<li>How does S-LoRA fit adapters and KV cache in one pool? <em>(§5 — pages of H elements: a length-S cache takes S pages, a rank-R adapter matrix R pages.)</em></li>
+<li>An adapter is not on the GPU when its request arrives. What does it cost, and how is it hidden? <em>(§5 — ~131 MB over PCIe ≈ 2 ms; copy asynchronously, prefetch from the waiting queue, route to warm replicas.)</em></li>
+<li>vLLM is started with <code>--enable-lora</code> and nothing else. Why might a mixed-tenant benchmark disappoint? <em>(§5 — max_loras defaults to 1 adapter per batch in v0.34.0; raise it, and max_lora_rank, to the traffic.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/2106.09685">Hu et al., LoRA: Low-Rank Adaptation of Large Language Models (2021)</a>; <a href="https://arxiv.org/abs/2311.03285">Sheng, Cao et al., S-LoRA: Serving Thousands of Concurrent LoRA Adapters (2023)</a>; <a href="https://arxiv.org/abs/2310.18547">Chen, Ye et al., Punica: Multi-Tenant LoRA Serving (2023)</a>. Engine settings: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/lora.py">vLLM v0.34.0 LoRAConfig</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/lora.md">vLLM LoRA docs</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/prefix_caching.md">vLLM prefix caching design (LoRA ID in the block hash)</a>, <a href="https://github.com/sgl-project/sglang/tree/v1.0.0/python/sglang/srt/arg_groups">SGLang v1.0.0 server arguments</a>. Model shapes: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>. H100 PCIe and HBM figures: <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100 datasheet</a>.
+</div>
+
+<footer class="lesson-nav"><a href="16_serving_moe.html"><span class="dir">Previous</span><span class="ttl">16 · Serving MoE</span></a><a class="next" href="18_fewer_bits.html"><span class="dir">Next</span><span class="ttl">18 · Fewer bits</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w17-canvas');
+  if (!cv) return;
+  var D = 8192, KV = 1024, FFN = 28672, LAYERS = 80, PARAMS = 70e9, RANKS = [8, 16, 32, 64];
+  function $(id) { return document.getElementById(id); }
+  function adapterBytes(r, targets) {
+    var q = r * (D + D), kv = r * (D + KV), o = r * (D + D);
+    var per = q + 2 * kv + o;
+    if (targets === 'all') per += 2 * r * (D + FFN) + r * (FFN + D);
+    return per * LAYERS * 2;
+  }
+  function rng(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  function batch(B, k) {
+    var ids = [], i, j, t, R = rng(17 + 31 * k + B);
+    for (i = 0; i < B; i++) ids.push(i % k);
+    for (i = B - 1; i > 0; i--) { j = Math.floor(R() * (i + 1)); t = ids[i]; ids[i] = ids[j]; ids[j] = t; }
+    return ids;
+  }
+  function fmtB(x) {
+    if (x >= 1e12) return (x / 1e12).toFixed(2) + ' TB';
+    if (x >= 1e9) return (x / 1e9).toFixed(x >= 1e11 ? 0 : 2) + ' GB';
+    return (x / 1e6).toFixed(x >= 1e8 ? 0 : 1) + ' MB';
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 330;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function state() {
+    var kSel = +$('w17-k').value, B = +$('w17-b').value, r = RANKS[+$('w17-r').value];
+    var targets = $('w17-t').value, mode = $('w17-mode').value;
+    var k = Math.min(kSel, B), A = adapterBytes(r, targets), M = targets === 'all' ? 7 : 4;
+    var adapterRead = mode === 'bgmv' ? B * A : k * A;
+    var launches = (mode === 'loop' ? 2 * k : 2) * M * LAYERS;
+    var base = 2 * PARAMS;
+    return { kSel: kSel, k: k, B: B, r: r, targets: targets, mode: mode, A: A, read: adapterRead, launches: launches,
+      base: base, shared: base + k * A, merged: k * base };
+  }
+  function draw(s) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#20202a'), mute = css('--text-mute', '#626273'), soft = css('--border', '#deddea'), acc = css('--accent', '#6d4aff');
+    g.clearRect(0, 0, w, h);
+    var ids = batch(s.B, s.k);
+    if (s.mode === 'sgmv') ids = ids.slice().sort(function (a, b) { return a - b; });
+    var L = 20, W = w - 40, cell = W / s.B, top = 26, ch = 26, i;
+    g.font = '12px sans-serif'; g.textAlign = 'left'; g.fillStyle = mute;
+    g.fillText('decode batch: ' + s.B + ' requests, ' + s.k + ' adapters' + (s.mode === 'sgmv' ? ' (sorted into segments)' : ' (arrival order)'), L, top - 8);
+    for (i = 0; i < s.B; i++) {
+      g.fillStyle = 'hsl(' + Math.round(360 * ids[i] / s.k) + ',62%,58%)';
+      g.fillRect(L + i * cell, top, Math.max(1, cell - (cell > 4 ? 1 : 0)), ch);
+    }
+    if (s.mode === 'sgmv') {
+      g.strokeStyle = ink; g.lineWidth = 1.2;
+      var st = 0;
+      for (i = 1; i <= s.B; i++) {
+        if (i === s.B || ids[i] !== ids[st]) {
+          var x0 = L + st * cell + 1, x1 = L + i * cell - 2, y0 = top + ch + 4;
+          g.beginPath(); g.moveTo(x0, y0); g.lineTo(x0, y0 + 5); g.lineTo(x1, y0 + 5); g.lineTo(x1, y0); g.stroke();
+          st = i;
+        }
+      }
+    }
+    // bars: bytes read per step (linear, shared scale = base + per-row worst case)
+    var by = top + ch + 40, bh = 22, scale = (s.base + s.B * s.A) * 1.02, PW = W - 150;
+    g.fillStyle = ink; g.fillText('bytes read per decode step', L, by - 8);
+    g.fillStyle = soft; g.fillRect(L + 150, by, PW, bh);
+    g.fillStyle = mute; g.globalAlpha = 0.55; g.fillRect(L + 150, by, PW * s.base / scale, bh); g.globalAlpha = 1;
+    g.fillStyle = acc; g.fillRect(L + 150 + PW * s.base / scale, by, Math.max(1, PW * s.read / scale), bh);
+    g.fillStyle = ink; g.fillText('base ' + fmtB(s.base), L, by + 15);
+    g.fillText('+ adapters ' + fmtB(s.read), L + 150 + Math.min(PW - 120, PW * (s.base + s.read) / scale + 6), by + bh + 16);
+    // bars: resident weights, log scale from 100 GB to 10 TB
+    var ry = by + bh + 50, lo = Math.log(1e11), hi = Math.log(1e13);
+    function lw(v) { return PW * Math.max(0, Math.min(1, (Math.log(v) - lo) / (hi - lo))); }
+    g.fillStyle = ink; g.fillText('weights resident in HBM (log scale, 100 GB to 10 TB)', L, ry - 8);
+    [['one base + ' + s.k + ' adapters', s.shared, acc], [s.k + ' merged copies', s.merged, css('--red', '#dc3f55')]].forEach(function (row, j) {
+      var y = ry + j * (bh + 8);
+      g.fillStyle = soft; g.fillRect(L + 150, y, PW, bh);
+      g.fillStyle = row[2]; g.fillRect(L + 150, y, Math.max(1, lw(row[1])), bh);
+      g.fillStyle = ink; g.fillText(row[0], L, y + 15);
+      g.fillStyle = ink; g.fillText(fmtB(row[1]), L + 150 + Math.min(PW - 70, lw(row[1]) + 6), y + 15);
+    });
+    g.fillStyle = mute; g.fillText('Llama-3.1-70B, BF16; one adapter = ' + fmtB(s.A) + ' (rank ' + s.r + ', ' + (s.targets === 'all' ? 'all linear layers' : 'Q, K, V, O') + ')', L, h - 8);
+  }
+  function update() {
+    var s = state();
+    $('w17-k-v').textContent = String(s.kSel);
+    $('w17-b-v').textContent = String(s.B);
+    $('w17-r-v').textContent = String(s.r);
+    $('w17-as').textContent = fmtB(s.A);
+    $('w17-ab').textContent = fmtB(s.read);
+    $('w17-ov').textContent = (100 * s.read / s.base).toFixed(s.read / s.base < 0.01 ? 2 : 1) + '%';
+    $('w17-ln').textContent = s.launches.toLocaleString('en-US');
+    $('w17-hs').textContent = fmtB(s.shared);
+    $('w17-hm').textContent = fmtB(s.merged);
+    draw(s);
+  }
+  ['w17-k', 'w17-b', 'w17-r', 'w17-t', 'w17-mode'].forEach(function (id) {
+    $(id).addEventListener('input', update);
+    $(id).addEventListener('change', update);
+  });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

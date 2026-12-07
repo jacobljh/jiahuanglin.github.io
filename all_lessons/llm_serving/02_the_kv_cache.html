@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 2: keep every layer's keys and values so decode does one token of weight work per step. The cache costs 2 · layers · KV heads · head dim · bytes per token, and that number, not the weights, decides how many requests fit.">
+<title>02 · The KV cache | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">02 · The KV cache</span><span class="step-pill">lesson 2 / 19</span></div></header>
+<main>
+
+<h1>The KV cache</h1>
+<p class="subtitle">The keys and values of a past token never change, so a server computes them once and keeps them. That turns each decode step back into one token's worth of weight work. The price is memory: 2 · layers · KV heads · head dim · bytes for every token of every request, which for a 70B model at 8,192 tokens of context is 2.68 GB per request.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>The KV cache is a trade of memory for arithmetic, and the trade is lopsided: without it, the step that produces token t redoes the work of t tokens; with it, the step does one token and reads a buffer. That buffer has an exact size, one short formula, and it is the number serving systems are built around. It decides how many requests fit next to the weights, and at any useful batch it is most of the bytes a decode step reads. Lessons 3 to 5 attack its size, its allocation and the kernel that reads it.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 01</b>Each decode step would recompute attention over the whole history unless the keys and values of past tokens are kept.</span>
+  <span class="this"><b>This step</b>Cache every layer's keys and values: decode becomes linear in context instead of quadratic, and the cache's size per token (2 · layers · KV heads · head dim · bytes) becomes the number that limits how many requests fit.</span>
+  <span><b>Forces 03</b>The cache per token is so large that it, not the weights, decides how many requests fit on a GPU.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Price decode without a cache. (2) Keep the keys and values and see what each step still does. (3) Derive the bytes per token and compute it for real models. (4) Multiply out to a request and to a GPU: how many requests fit. (5) Count the cache in the bytes every decode step reads, and see it overtake the weights. (6) Name the two consequences the rest of the track attacks.
+</div>
+
+<h2>1 · Decode without a cache</h2>
+
+<p>At each layer, attention for the token at position <span class="math">t</span> compares its query with the keys of every position up to <span class="math">t</span> and pools their values:</p>
+
+<p class="math block">attn<sub>t</sub> = softmax( q<sub>t</sub> · [k<sub>1</sub>, …, k<sub>t</sub>]<sup>T</sup> ÷ √d<sub>h</sub> ) · [v<sub>1</sub>; …; v<sub>t</sub>]</p>
+
+<p>Lesson 1 priced a decode step as if those keys and values were simply there. A model run as a pure function of its input has nowhere to keep them, so the step that produces the next token reruns every layer over every earlier token to rebuild them. The step that would carry one token carries the whole sequence.</p>
+
+<p>Take Llama-3.1-8B with a 1,000-token prompt and a 1,000-token answer. Without a cache, the step that produces answer token <span class="math">j</span> runs the model over <span class="math">999 + j</span> tokens, so the weight arithmetic of the whole answer is <span class="math">2N × 1,499,500</span>. With a cache it is <span class="math">2N × 1,999</span> (the prefill plus one token per later step): <strong>750 times less</strong>. The last step alone would be 1,999 tokens of work, about 32 ms of an H100's arithmetic at peak, against 4.8 ms to read the weights once. The work per step grows with the length of the sequence and the total grows with its square.</p>
+
+<h2>2 · Keep them: what a decode step still does</h2>
+
+<p>The fix rests on one property of causal attention: the key and value of position <span class="math">i</span> depend only on tokens <span class="math">1…i</span>. Nothing generated later changes them. So compute them once and keep them, per layer, per request:</p>
+
+<ul>
+<li><strong>Prefill</strong> computes keys and values for all <span class="math">P</span> prompt tokens in its one pass and writes them to the cache.</li>
+<li><strong>Each decode step</strong> runs the new token through the weights (one token of weight work), appends its key and value at every layer, and attends over the cached history.</li>
+</ul>
+
+<p>The weight FLOPs per step drop from <span class="math">2N · t</span> to <span class="math">2N</span>. What is left that grows with context is attention itself: lesson 1's <span class="math">4 · L · T · h · d<sub>h</sub></span> FLOPs per token, and, more importantly, the bytes of the cached keys and values it must read. Decode is now linear in context per step instead of quadratic, and the cache is incremental state, nothing more. The question becomes how big that state is.</p>
+
+<h2>3 · The one formula</h2>
+
+<p>Per layer, each token leaves one key vector and one value vector for each key-value head. Each is <span class="math">d<sub>h</sub></span> numbers of <span class="math">b</span> bytes. Multiply out:</p>
+
+<p class="math block">KV bytes per token = 2 · L · h<sub>kv</sub> · d<sub>h</sub> · b</p>
+
+<p>with 2 for keys and values, <span class="math">L</span> layers, <span class="math">h<sub>kv</sub></span> key-value heads, head dimension <span class="math">d<sub>h</sub></span> and <span class="math">b</span> = 2 bytes in BF16. The middle factor is the number of <em>key-value</em> heads, which in most current models is smaller than the number of query heads; lesson 3 is about why. Getting that factor wrong is the classic mistake: Llama-3.1-70B has 64 query heads, and plugging 64 in gives 2.5 MiB per token, eight times the truth.</p>
+
+<table>
+<tr><th>model</th><th>L</th><th>query heads</th><th>KV heads</th><th>d<sub>h</sub></th><th>KV per token (BF16)</th><th>× 8,192 tokens</th><th>× 131,072 tokens</th></tr>
+<tr><td>Llama-2-7B</td><td>32</td><td>32</td><td>32</td><td>128</td><td>512 KiB</td><td>4.29 GB</td><td>—</td></tr>
+<tr><td>Llama-3.1-8B</td><td>32</td><td>32</td><td>8</td><td>128</td><td>128 KiB</td><td>1.07 GB</td><td>17.2 GB</td></tr>
+<tr><td>Mistral-7B</td><td>32</td><td>32</td><td>8</td><td>128</td><td>128 KiB</td><td>1.07 GB</td><td>—</td></tr>
+<tr><td>Llama-3.1-70B</td><td>80</td><td>64</td><td>8</td><td>128</td><td>320 KiB</td><td>2.68 GB</td><td>42.9 GB</td></tr>
+<tr><td>Llama-3.1-405B</td><td>126</td><td>128</td><td>8</td><td>128</td><td>504 KiB</td><td>4.23 GB</td><td>67.6 GB</td></tr>
+</table>
+
+<p>(KiB = 1,024 bytes; GB = 10<sup>9</sup> bytes throughout. 320 KiB is 327,680 bytes. Mistral-7B-v0.1's config also sets a 4,096-token sliding window, which would cap what it must keep per layer; the row ignores it.) Two things stand out. The 70B model's cache per token is <em>smaller</em> than Llama-2-7B's, because it has 8 KV heads where the 7B has 32. And the numbers are large: <strong>one 8,192-token request on the 70B model holds 2.68 GB of cache (2.5 GiB)</strong>, not megabytes, and a full 131,072-token context holds 42.9 GB, more than a quarter of the model's own weights.</p>
+
+<h2>4 · Per request, per GPU: how many fit</h2>
+
+<p>Memory on a serving GPU holds three things: the weights, a working reserve for activations and the runtime, and the cache. The cache gets what is left, and the number of requests that fit is that remainder divided by the cache of one request. The table assumes a reserve of 6 GB per GPU, which is an assumption for illustration; real engines measure it at start-up.</p>
+
+<table>
+<tr><th>deployment</th><th>HBM</th><th>weights</th><th>left for the cache</th><th>tokens of cache</th><th>requests at 8,192</th></tr>
+<tr><td>Llama-3.1-8B, 1 × H100</td><td>80 GB</td><td>16 GB</td><td>58 GB</td><td>442,504</td><td>54</td></tr>
+<tr><td>Llama-3.1-70B, 8 × H100</td><td>640 GB</td><td>140 GB</td><td>452 GB</td><td>1,379,394</td><td>168</td></tr>
+<tr><td>Llama-3.1-70B, 2 × H100</td><td>160 GB</td><td>140 GB</td><td>20 GB before the reserve, 8 GB after</td><td>at most 61,035</td><td>at most 7</td></tr>
+</table>
+
+<p>The 8B model on one GPU holds 54 requests of 8,192 tokens, or 432 of 1,024: context length trades directly against concurrency. The 70B model on two GPUs fits its weights with almost nothing to spare, so it serves a handful of requests, which is why it is deployed on eight. On eight GPUs with tensor parallelism, each GPU holds one of the 8 KV heads, 40,960 bytes per token per GPU.</p>
+
+<p>Sharing makes the arithmetic sharper. A 2,500-token system prompt on the 70B model is 819 MB of cache. A hundred users who all send it, each holding a private copy, hold 81.9 GB of identical bytes: more than one H100. Lesson 4 makes sharing possible and lesson 9 makes it automatic.</p>
+
+<h2>5 · The cache in every decode step</h2>
+
+<p>The cache is not only stored; it is read. Every decode step attends over the full history of every request in the batch, so it streams the weights once and every request's cache once:</p>
+
+<p class="math block">bytes per decode step ≈ 2N + B · T · (KV bytes per token)</p>
+
+<p>for a batch of <span class="math">B</span> requests with <span class="math">T</span> tokens of context each. Lesson 1's lever, batching, only amortises the first term. The second grows with the batch, and it is all memory-bound: for each cached token, every query head that reads it does 4 · d<sub>h</sub> FLOPs (scores and weighted values) against 4 · d<sub>h</sub> bytes per KV head, so</p>
+
+<p class="math block">decode attention FLOPs per byte = h ÷ h<sub>kv</sub></p>
+
+<p>which is 1 for a model with as many KV heads as query heads, 4 for Llama-3.1-8B and 8 for Llama-3.1-70B: dozens to hundreds of times below the ridge of 295, at any batch size. Batching shares the weights; it cannot share a request's private history.</p>
+
+<p>Llama-3.1-8B at 8,192 tokens of context: one request reads 17.1 GB per step, of which the cache is 6%; the step takes 5.1 ms, 196 tokens per second. Fill the GPU with 54 such requests and each step reads 74 GB, of which <strong>78% is cache</strong>, 3.6 times the weights. The step takes 22.1 ms and yields about 2,445 tokens per second. The 70B model on eight GPUs with 168 requests at 8,192 tokens reads 591 GB per step, 76% of it cache, in about 22 ms, about 7,619 tokens per second. In both cases the cache, not the weights, is what the bandwidth is spent on.</p>
+
+<div class="widget" id="w02">
+  <div class="title">Where the HBM goes, and what each step reads</div>
+  <div class="hint">Slide the context length and the number of requests. The top bar is the deployment's HBM: weights, a 6 GB-per-GPU reserve (an assumption), and the cache; red means the cache does not fit. The bottom bar is what one decode step reads: the weights once, plus every request's cache. Step time is the memory-bound estimate at 3.35 TB/s per GPU (or the arithmetic, if that is longer).</div>
+  <div class="controls">
+    <label class="inline">context per request <input type="range" id="w02-ctx" min="0" max="8" step="1" value="4"> <span class="val" id="w02-ctx-v">8,192</span></label>
+    <label class="inline">requests <input type="range" id="w02-b" min="1" max="512" step="1" value="32"> <span class="val" id="w02-b-v">32</span></label>
+    <label class="inline">deployment <select id="w02-d">
+      <option value="l2-7b">Llama-2-7B · 1 × H100</option>
+      <option value="l31-8b" selected>Llama-3.1-8B · 1 × H100</option>
+      <option value="l31-70b-tp2">Llama-3.1-70B · 2 × H100</option>
+      <option value="l31-70b-tp8">Llama-3.1-70B · 8 × H100</option>
+    </select></label>
+  </div>
+  <canvas id="w02-canvas" style="height:300px" aria-label="Two stacked bars: HBM split into weights, reserve and KV cache; bytes read per decode step split into weights and cache"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">KV per token</div><div class="v" id="w02-pt">—</div></div>
+    <div class="metric"><div class="k">KV per request</div><div class="v" id="w02-pr">—</div></div>
+    <div class="metric"><div class="k">KV for all requests</div><div class="v" id="w02-tot">—</div></div>
+    <div class="metric"><div class="k">max requests here</div><div class="v" id="w02-max">—</div></div>
+    <div class="metric"><div class="k">fits?</div><div class="v" id="w02-fit">—</div></div>
+    <div class="metric"><div class="k">decode step</div><div class="v" id="w02-ms">—</div></div>
+    <div class="metric"><div class="k">tokens per second</div><div class="v" id="w02-tps">—</div></div>
+    <div class="metric"><div class="k">cache share of bytes read</div><div class="v" id="w02-sh">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// the one formula, then two uses of it: capacity and the per-step read
+var perToken = 2 * m.L * m.hkv * m.dh * 2;              // K and V, every layer, BF16
+var perReq   = perToken * ctx;                          // one request's cache
+var budget   = m.gpus * 80e9 - 2 * m.N - m.gpus * 6e9;  // HBM - weights - reserve
+var maxReq   = Math.floor(budget / perReq);             // how many fit
+var bytes    = 2 * m.N + B * perReq;                    // one decode step reads all of this
+var flops    = B * (2 * m.N + 4 * m.L * ctx * m.h * m.dh);   // weights + attention
+var t = Math.max(bytes / (m.gpus * 3.35e12), flops / (m.gpus * 989e12));
+var tokensPerSecond = B / t;</code></pre>
+  </details>
+</div>
+
+<p>With the defaults (Llama-3.1-8B, 8,192 tokens, 32 requests) the cache is 34.4 GB and fits. Push the requests to 54 and the top bar is full; 55 overflows. Slide the context down to 1,024 and the same GPU holds 432 requests. Switch to Llama-2-7B, which caches four times as much per token, and at 2,048 tokens it holds 55 requests. Switch to the 70B model on two GPUs and almost any setting overflows.</p>
+
+<h2>6 · Two consequences</h2>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">capacity</div><div class="v">Throughput is bounded by what fits</div><div class="s">Decode throughput grows with the batch, and the batch is capped by cache memory divided by cache per request. Fewer bytes per token (lesson 3) and less memory wasted around them (lesson 4) both raise the cap.</div></div>
+<div class="topic-card"><div class="k">bandwidth</div><div class="v">Each step reads the whole cache</div><div class="s">At a useful batch, most bytes a decode step reads are cache. Smaller caches (lesson 3), kernels that read them at full bandwidth (lesson 5) and fewer bits (lesson 18) all shorten the step.</div></div>
+</div>
+
+<p>Prefill is the mirror image: it writes <span class="math">P</span> tokens of cache in one compute-bound pass. Two phases with opposite bottlenecks sharing one GPU is the tension behind chunked prefill (lesson 7) and prefill–decode disaggregation (lesson 15). And how the cache is <em>allocated</em> matters as much as its size: an engine that reserves room for each request's maximum length before knowing its real length wastes most of this memory, which is lesson 4.</p>
+
+<h2>Where this points next</h2>
+
+<p>The formula has four factors and the table shows the cost of each: a 70B model's cache for one 131,072-token request is nearly a third of its weights, a full GPU of an 8B model is three-quarters cache, and the per-step read is dominated by it. Weights are paid once per GPU; cache is paid per token, per request, and so it is the term that grows when traffic grows. The cache per token is so large that it, not the weights, decides how many requests fit on a GPU. Lesson 3 goes after the factors in the formula one by one: fewer key-value heads, a compressed latent, and fewer bits.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Keys and values of past tokens never change, so cache them: decode does <strong>one token of weight work per step</strong> instead of rerunning the history (750 times less weight arithmetic for a 1,000-token answer to a 1,000-token prompt). The cache costs <strong>2 · L · h<sub>kv</sub> · d<sub>h</sub> · b bytes per token</strong>: 128 KiB for Llama-3.1-8B, 320 KiB for Llama-3.1-70B, so <strong>2.68 GB per 8,192-token request</strong> on the 70B. Cache memory sets how many requests fit (54 at 8k on one H100 for the 8B), and at that batch about three-quarters of every decode step's bytes are cache, read at h ÷ h<sub>kv</sub> FLOPs per byte.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why can keys and values be cached but queries cannot be reused? <em>(§2 — under causal attention a past token's K and V depend only on earlier tokens and never change; the query belongs to the new token.)</em></li>
+<li>Without a cache, how does the cost of generating T tokens grow? <em>(§1 — each step reruns the whole sequence: weight work per step grows with t, total with T²; for 1,000 + 1,000 tokens, 750× the cached cost.)</em></li>
+<li>Write the KV-cache size per token and compute it for Llama-3.1-70B. <em>(§3 — 2 · L · h<sub>kv</sub> · d<sub>h</sub> · b = 2 · 80 · 8 · 128 · 2 = 327,680 B = 320 KiB.)</em></li>
+<li>How much cache does one 8,192-token request on Llama-3.1-70B hold? <em>(§3 — about 2.68 GB (2.5 GiB); 42.9 GB at 131,072 tokens.)</em></li>
+<li>Why is Llama-3.1-70B's per-token cache smaller than Llama-2-7B's? <em>(§3 — 8 KV heads against 32: the factor is KV heads, not query heads or parameters.)</em></li>
+<li>How many 8k-token requests fit for Llama-3.1-8B on one H100? <em>(§4 — about 58 GB left after weights and a reserve, ÷ 1.07 GB ≈ 54.)</em></li>
+<li>Why does decode attention stay memory-bound however large the batch? <em>(§5 — each request reads its own cache; attention does h ÷ h<sub>kv</sub> FLOPs per byte, 8 for a 70B model, far below the ridge of 295.)</em></li>
+<li>At a full batch, what share of a decode step's bytes is cache? <em>(§5 — about 78% for the 8B with 54 requests at 8k: 58 GB of cache against 16 GB of weights.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Model shapes: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a> (Table 3) and the released Llama-3.1, Llama-2 and Mistral-7B configs on Hugging Face. Hardware rates: <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100 datasheet</a>. The cache as the object paging is built around: <a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> (Kwon et al., SOSP 2023).
+</div>
+
+<footer class="lesson-nav"><a href="01_the_workload.html"><span class="dir">Previous</span><span class="ttl">01 · The workload</span></a><a class="next" href="03_shrinking_the_cache.html"><span class="dir">Next</span><span class="ttl">03 · Shrinking the cache per token</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w02-canvas');
+  if (!cv) return;
+  var CTX = [512, 1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
+  var DEP = {
+    'l2-7b': { name: 'Llama-2-7B', N: 7e9, L: 32, h: 32, hkv: 32, dh: 128, gpus: 1 },
+    'l31-8b': { name: 'Llama-3.1-8B', N: 8e9, L: 32, h: 32, hkv: 8, dh: 128, gpus: 1 },
+    'l31-70b-tp2': { name: 'Llama-3.1-70B', N: 70e9, L: 80, h: 64, hkv: 8, dh: 128, gpus: 2 },
+    'l31-70b-tp8': { name: 'Llama-3.1-70B', N: 70e9, L: 80, h: 64, hkv: 8, dh: 128, gpus: 8 }
+  };
+  var RESERVE = 6e9, HBM = 80e9, BW = 3.35e12, PEAK = 989e12;
+  function $(id) { return document.getElementById(id); }
+  function gb(b) { return b >= 1e12 ? (b / 1e12).toFixed(2) + ' TB' : b >= 1e9 ? (b / 1e9).toFixed(2) + ' GB' : (b / 1e6).toFixed(0) + ' MB'; }
+  function calc() {
+    var m = DEP[$('w02-d').value] || DEP['l31-8b'], ctx = CTX[+$('w02-ctx').value], B = +$('w02-b').value;
+    var perToken = 2 * m.L * m.hkv * m.dh * 2, perReq = perToken * ctx, total = perReq * B;
+    var budget = m.gpus * HBM - 2 * m.N - m.gpus * RESERVE;
+    var maxReq = Math.max(0, Math.floor(budget / perReq));
+    var bytes = 2 * m.N + total, flops = B * (2 * m.N + 4 * m.L * ctx * m.h * m.dh);
+    var t = Math.max(bytes / (m.gpus * BW), flops / (m.gpus * PEAK));
+    return { m: m, ctx: ctx, B: B, perToken: perToken, perReq: perReq, total: total, budget: budget, maxReq: maxReq, bytes: bytes, t: t, share: total / bytes };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 300;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function bar(g, x, y, W, H, segs, cap) {
+    var tot = 0; segs.forEach(function (s) { tot += s[1]; });
+    var scale = W / Math.max(cap, tot), cx = x;
+    g.fillStyle = '#f1f2f7'; g.fillRect(x, y, W, H);
+    segs.forEach(function (s) {
+      var len = s[1] * scale, inside = Math.max(0, Math.min(len, x + cap * scale - cx));
+      g.fillStyle = s[2]; g.fillRect(cx, y, inside, H);
+      if (len > inside) { g.fillStyle = '#dc2626'; g.globalAlpha = 0.75; g.fillRect(cx + inside, y, len - inside, H); g.globalAlpha = 1; }
+      cx += len;
+    });
+    g.strokeStyle = '#1f2430'; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(x + cap * scale, y - 6); g.lineTo(x + cap * scale, y + H + 6); g.stroke(); g.setLineDash([]);
+  }
+  function draw(r) {
+    var c = fit(), g = c.g, w = c.w, ink = '#1f2430', mute = '#8a8f9c';
+    var cW = '#5b4fd6', cR = '#b4b8c7', cK = '#16a34a';
+    g.clearRect(0, 0, w, c.h);
+    var x = 16, W = w - 32, m = r.m, hbm = m.gpus * HBM;
+    g.font = '12px sans-serif'; g.textAlign = 'left'; g.fillStyle = ink;
+    g.fillText('HBM: ' + m.gpus + ' × 80 GB  (' + m.name + ', ' + r.B + ' requests × ' + r.ctx.toLocaleString('en-US') + ' tokens)', x, 20);
+    bar(g, x, 30, W, 48, [['weights', 2 * m.N, cW], ['reserve', m.gpus * RESERVE, cR], ['cache', r.total, cK]], hbm);
+    var used = 2 * m.N + m.gpus * RESERVE + r.total;
+    g.fillStyle = used > hbm ? '#dc2626' : mute;
+    g.fillText(used > hbm ? 'over by ' + gb(used - hbm) + ' — fits ' + r.maxReq + ' requests at this context' : (100 * used / hbm).toFixed(0) + '% of HBM in use', x, 96);
+    var lx = x;
+    [['weights ' + gb(2 * m.N), cW], ['reserve ' + gb(m.gpus * RESERVE), cR], ['cache ' + gb(r.total), cK]].forEach(function (l) {
+      g.fillStyle = l[1]; g.fillRect(lx, 106, 10, 10); g.fillStyle = ink; g.fillText(l[0], lx + 14, 115); lx += g.measureText(l[0]).width + 40;
+    });
+    g.fillStyle = ink; g.fillText('bytes read by one decode step: ' + gb(r.bytes), x, 160);
+    bar(g, x, 170, W, 48, [['weights', 2 * m.N, cW], ['cache', r.total, cK]], r.bytes);
+    g.fillStyle = mute;
+    g.fillText('cache = ' + (100 * r.share).toFixed(0) + '% of the bytes read;  step ≈ ' + (r.t * 1e3).toFixed(2) + ' ms over ' + m.gpus + ' × 3.35 TB/s', x, 238);
+    g.fillText('attention reads ' + (m.h / m.hkv) + ' FLOP per cached byte (h ÷ h_kv); the ridge is 295', x, 258);
+  }
+  function update() {
+    var r = calc();
+    $('w02-ctx-v').textContent = r.ctx.toLocaleString('en-US');
+    $('w02-b-v').textContent = String(r.B);
+    $('w02-pt').textContent = (r.perToken / 1024).toFixed(0) + ' KiB';
+    $('w02-pr').textContent = gb(r.perReq);
+    $('w02-tot').textContent = gb(r.total);
+    $('w02-max').textContent = r.maxReq.toLocaleString('en-US');
+    $('w02-fit').textContent = r.B <= r.maxReq ? 'yes' : 'no';
+    $('w02-ms').textContent = (r.t * 1e3).toFixed(2) + ' ms';
+    $('w02-tps').textContent = Math.round(r.B / r.t).toLocaleString('en-US');
+    $('w02-sh').textContent = (100 * r.share).toFixed(0) + '%';
+    draw(r);
+  }
+  ['w02-ctx', 'w02-b', 'w02-d'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

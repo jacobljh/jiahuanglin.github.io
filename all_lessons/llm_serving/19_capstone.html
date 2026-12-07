@@ -1,0 +1,342 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 19, the capstone: trace one request through vLLM V1 and SGLang, compare the two engines piece by piece and their kernel stacks, size a deployment from first principles down to GPUs, batch, latency and cost per million tokens, and debug a serving system by symptom.">
+<title>19 · Capstone: an engine, assembled | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">19 · Capstone</span><span class="step-pill">lesson 19 / 19</span></div></header>
+<main>
+
+<h1>Capstone: an engine, assembled</h1>
+<p class="subtitle">Eighteen lessons built a serving engine one forced step at a time. This one puts it together three ways: follow one request through vLLM and SGLang and name the lesson behind every stage; compare the two engines feature by feature and kernel by kernel, with each claim dated; and size a deployment on paper, from memory per GPU to the batch that fits, the step time, and the cost of a million tokens. It ends with the reverse direction: given a symptom, which lesson's lever to pull.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A serving engine is a small number of ideas, each forced by the one before: decode is memory-bound, so batch (lessons 1, 6); the cache decides the batch, so shrink it and page it (2–4); a long prefill stalls the batch, so share one token budget (7); memory runs out, so preempt by recompute (8); prefixes repeat, so cache and route them (9, 10); the CPU and one-token-per-read limit remain, so capture graphs and speculate (11, 12); formats, bigger models, separate phases, experts, variants and bits come after (13–18). vLLM and SGLang implement nearly all of it. They differ in defaults, in data structures (a hash per block versus a radix tree) and in what they were first built for, far more than in kernels. So the useful skill is not choosing a winner but reading any engine, or any benchmark, as a composition of these pieces, and predicting its bill from the numbers you now know how to compute.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 18</b>Every piece is in place: assemble an engine and check its bill.</span>
+  <span class="this"><b>This step</b>Trace one request through vLLM and SGLang, compare their designs piece by piece, and size a deployment: GPUs, batch, cache, latency and cost per million tokens.</span>
+  <span><b>Closes</b>the series</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Follow one request from HTTP to the last streamed token, in both engines. (2) Compare vLLM V1 and SGLang feature by feature, with versions and dates, and correct the comparisons that circulate. (3) Open the kernel stack underneath both. (4) Size a deployment end to end with a model you can rerun. (5) Benchmark two engines fairly. (6) Debug by symptom.
+</div>
+
+<h2>1 · One request, end to end</h2>
+
+<p>A chat request arrives: a 2,000-token prompt, 200 tokens to generate. Every stage it passes through is a lesson.</p>
+
+<table>
+<tr><th>stage</th><th>what happens</th><th>lesson</th><th>vLLM V1</th><th>SGLang</th></tr>
+<tr><td>API, tokenise</td><td>parse the OpenAI-style request, apply the chat template, turn text into token IDs</td><td>—</td><td>API server process</td><td>HTTP server and TokenizerManager (main process)</td></tr>
+<tr><td>route</td><td>pick a replica, ideally one that holds this prefix or adapter</td><td>10, 17</td><td>outside the engine (e.g. llm-d, Dynamo)</td><td>outside the engine (SGLang's router; cache-aware since v0.4)</td></tr>
+<tr><td>queue, admit</td><td>wait until blocks and token budget are free; find the cached prefix</td><td>4, 6, 9</td><td colspan="2" rowspan="3">scheduler: vLLM's EngineCore process; SGLang's Scheduler subprocess (one per tensor-parallel rank), each talking to the front end over ZMQ</td></tr>
+<tr><td>prefill</td><td>compute the uncached part of the prompt, in chunks inside the step's budget</td><td>1, 7</td></tr>
+<tr><td>decode steps</td><td>200 steps; each reads the weights and this request's cache once</td><td>2–6, 11, 12</td></tr>
+<tr><td>sample</td><td>temperature, penalties, top-k/top-p, grammar mask, draw a token</td><td>12, 13</td><td>GPU worker</td><td>model worker in the Scheduler process</td></tr>
+<tr><td>detokenise, stream</td><td>token IDs back to text, sent as server-sent events</td><td>—</td><td>API server process (overlapped with EngineCore)</td><td>DetokenizerManager subprocess, back through TokenizerManager</td></tr>
+<tr><td>finish</td><td>stop on EOS or length; free blocks (they stay hashable / in the tree for reuse)</td><td>4, 9</td><td colspan="2">same idea; freed cache stays reusable until evicted</td></tr>
+</table>
+
+<p>Two structural facts fall out of the table. First, both engines put the scheduler and model execution in a process of their own, away from HTTP, tokenisation and detokenisation: vLLM V1's EngineCore exists to keep "the scheduler and model executor" in an isolated loop while the API server overlaps the rest; SGLang's engine documents the same split into TokenizerManager, Scheduler and DetokenizerManager processes communicating over ZMQ. That is lesson 11's point made architectural: the GPU must never wait for Python. Second, the stages split into once-per-request (tokenise, route, admit, prefill) and once-per-token (step, sample, detokenise, stream). Anything on the per-token path is multiplied by 200 here, which is why a "small" sampling or detokenisation cost matters.</p>
+
+<p>Two latencies come straight out of it (lesson 1): <strong>time to first token ≈ queueing + prefill</strong>, and <strong>inter-token latency ≈ one step</strong>. Interactive chat suffers from the first, long generations from the second, and the dials that improve one (bigger batches, bigger budgets) usually worsen the other.</p>
+
+<h2>2 · vLLM and SGLang, piece by piece</h2>
+
+<p>Versions matter: defaults in both projects change every few releases. The comparison below is as of <strong>vLLM v0.34.0</strong> (tagged 16 Nov 2026), whose only engine is V1, and <strong>SGLang v1.0.0</strong> (4 Dec 2026), read from each project's source at those tags.</p>
+
+<table>
+<tr><th>piece</th><th>vLLM V1</th><th>SGLang</th></tr>
+<tr><td>KV memory (4)</td><td>paged blocks; default block size 64 tokens (16 through v0.32.0)</td><td>paged token pool; page size depends on the attention backend (FlashMLA forces 64)</td></tr>
+<tr><td>prefix cache (9)</td><td>on by default; a SHA-256 hash per full block, chained to its parent; LoRA IDs and cache salts in the hash; LRU</td><td>RadixAttention, on by default: a radix tree of token sequences over the pool; LRU</td></tr>
+<tr><td>admission order (9)</td><td>FCFS by default; priority optional</td><td>FCFS by default; longest-prefix-match and others opt-in (and LPM falls back to FCFS when more than 128 requests wait)</td></tr>
+<tr><td>prefill with decode (7)</td><td>one token budget per step, chunked prefill on by default, prefills and decodes in the same step</td><td>chunked prefill; putting prefill chunks and decodes in one batch is the opt-in <code>--enable-mixed-chunk</code></td></tr>
+<tr><td>out of memory (8)</td><td>preempt the newest running request, free its blocks, recompute later; no swap path</td><td>retract running decode requests back to the waiting queue</td></tr>
+<tr><td>CPU overhead (11)</td><td>EngineCore process, persistent batch, async scheduling, CUDA graphs (full for decode, piecewise for mixed)</td><td>overlap scheduler on by default ("overlaps the CPU scheduler with GPU model worker"), CUDA graphs</td></tr>
+<tr><td>speculation (12)</td><td>EAGLE, EAGLE-3, MTP, n-gram and others</td><td>EAGLE, EAGLE3, NEXTN (MTP), standalone draft, n-gram and others</td></tr>
+<tr><td>structured output (13)</td><td>backend "auto": picks among xgrammar, guidance and others per request</td><td>xgrammar by default; outlines and llguidance selectable</td></tr>
+<tr><td>KV beyond HBM (10)</td><td>KV offloading (native or LMCache), KV connectors</td><td>HiCache: hierarchical cache to host memory and storage backends (file, Mooncake, NIXL, 3FS and others); off by default</td></tr>
+<tr><td>disaggregation (15)</td><td>experimental; KV connectors (NIXL, LMCache, Mooncake, …); docs: it "DOES NOT improve throughput"</td><td><code>--disaggregation-mode prefill|decode</code>; transfer backend Mooncake by default, NIXL optional</td></tr>
+<tr><td>MoE and MLA (14, 16)</td><td>data-parallel attention with expert parallelism; DeepEP kernels; EPLB (<code>--enable-eplb</code>)</td><td>DP attention (since v0.4, Dec 2024); large-scale EP with DeepEP, DeepGEMM and EPLB (96 H100s, May 2025)</td></tr>
+<tr><td>LoRA (17)</td><td>Punica-style shrink/expand kernels; <code>max_loras</code> 1 by default</td><td>chunked-SGMV backend; 8 adapter slots per batch by default (the base model counts as one)</td></tr>
+<tr><td>attention kernels (5)</td><td>several backends chosen per GPU and model; FlashAttention 3 was integrated for mixed prefill/decode batches at V1's launch</td><td>FlashInfer, FA3, FA4, FlashMLA, TensorRT-LLM MLA/MHA, Triton and others, chosen per model and GPU</td></tr>
+</table>
+
+<p>Read across the rows and the engines are far closer than their reputations. Both page the cache, both cache prefixes by default, both default to FCFS admission, both speculate with EAGLE-family and MTP drafters, both use xgrammar, both offload KV and disaggregate through the same transfer libraries, both do DP attention plus wide EP for DeepSeek-style models. The durable differences are four.</p>
+<ul>
+<li><strong>Prefix granularity.</strong> vLLM matches whole blocks, from token 0, by hash: a hit is a block-aligned prefix (lesson 9). SGLang's radix tree matches token sequences and splits where prompts diverge; when the pool's page size is above one token (FlashMLA forces 64), reuse is bounded to whole pages too. Neither reuses a shared segment in the middle of a prompt at a different offset.</li>
+<li><strong>Mixing phases.</strong> vLLM's scheduler has no prefill phase at all, only tokens per request in a budget; SGLang mixes prefill chunks into decode batches only when asked.</li>
+<li><strong>Origins.</strong> SGLang began from programs of many calls: a frontend language (gen, select, fork, join, …) whose shared prefixes the runtime exploits. vLLM began from memory management for one call. The frontend is still SGLang's own.</li>
+<li><strong>Defaults for multi-tenancy.</strong> vLLM batches one LoRA adapter at a time unless told otherwise; SGLang up to eight adapter slots, the base model counting as one.</li>
+</ul>
+
+<div class="callout warn"><div class="label">Comparisons that circulate, corrected</div>
+"SGLang is 5× faster than vLLM": the SGLang paper reports "up to 6.4× higher throughput" against Guidance, vLLM and LMQL on its own multi-call benchmarks (A10G and A100 GPUs), with an older vLLM release because RadixAttention had partly been merged into newer vLLM. It is not a statement about single-call serving today. "vLLM V1 is 1.7× faster": against vLLM V0, from lower CPU overhead, with kernels "almost identical". "SGLang schedules by longest prefix by default": not as of v1.0.0; FCFS is the default. "vLLM's APC equals RadixAttention": they overlap on block-aligned prefixes from token 0; the tree is finer-grained. "Disaggregation raises throughput": vLLM's docs say it does not; DistServe measures goodput under latency targets (lesson 15).
+</div>
+
+<h2>3 · The kernel stack underneath</h2>
+
+<p>Below the schedulers the two engines draw on the same few kernel families, often the same libraries. Each row is a lesson's mechanism, with one number worth remembering about it.</p>
+
+<table>
+<tr><th>layer</th><th>what the kernel does</th><th>the number that matters</th><th>lesson</th></tr>
+<tr><td>attention, prefill</td><td>FlashAttention: tile Q, K, V through on-chip memory with an online softmax, never writing the T × T scores</td><td>naive attention writes and rereads 8·T² bytes of scores per head per layer in BF16: 512 MiB at T = 8,192</td><td>5</td></tr>
+<tr><td>attention, decode</td><td>one query row per request: split the keys across thread blocks (split-K, flash-decoding) and merge partial softmaxes</td><td>batch 1 on a 108-SM A100 would use "less than 1%" of the GPU unsplit</td><td>5</td></tr>
+<tr><td>paged reads</td><td>look up each block in the block table: block = t / block size, address = pool base + physical block · block bytes + offset</td><td>contiguous within a block, one indirection per block</td><td>4, 5</td></tr>
+<tr><td>block manager</td><td>allocate, free, share (reference count +1), copy-on-write before a shared block is written</td><td>reserving 4 requests of 800–5,500 tokens at a 32K maximum wastes 91.8% of the reservation</td><td>4</td></tr>
+<tr><td>MLA attention</td><td>attend over a compressed latent (FlashMLA and successors)</td><td>DeepSeek-V3: 70,272 B of cache per token</td><td>3</td></tr>
+<tr><td>dense GEMMs</td><td>cuBLAS / CUTLASS in BF16 and FP8; Marlin-style INT4 × FP16 with dequantisation in registers</td><td>intensity 2B / bytes per weight; ridge ≈ 295 on H100</td><td>1, 18</td></tr>
+<tr><td>MoE</td><td>route, permute tokens by expert, dispatch all-to-all, grouped GEMM (DeepGEMM), combine all-to-all, unpermute</td><td>DeepEP low-latency kernels for decode, normal kernels for prefill</td><td>16</td></tr>
+<tr><td>LoRA</td><td>shrink and expand over a mixed batch (SGMV / BGMV)</td><td>adapters read once per adapter, not once per row</td><td>17</td></tr>
+<tr><td>sampling</td><td>temperature, penalties, top-k, top-p, min-p, masks, then one draw, fused into one pass on the GPU</td><td>runs every token: a per-token cost multiplied by output length</td><td>12, 13</td></tr>
+<tr><td>communication</td><td>two all-reduces per layer under tensor parallelism, overlapped with compute where possible</td><td>2 × 80 = 160 all-reduces per step for a 70B model</td><td>14</td></tr>
+<tr><td>launch</td><td>CUDA graphs captured at fixed batch sizes, padded up to the nearest</td><td>vLLM v0.34.0's decode grid: every count up to 6, then coarser steps, 48 sizes up to 512 and at most 18% padded rows</td><td>11</td></tr>
+</table>
+
+<p>One more layer sits on top of these: the <strong>backend dispatcher</strong>. For each operation, a model's features (head dimension, KV dtype, page size, sliding window, MLA or not, quantisation format) and the GPU generation decide which kernel is <em>correct</em>, and only then which is fastest. The constraints are hard: SGLang switches the page size to 64 when FlashMLA is chosen, and TensorRT-LLM's MLA kernels accept only 32 or 64. A backend matrix is a list of constraints, not preferences; a fast kernel that is invalid for the model is a bug, and an engine that refuses a combination is protecting you from one. Both engines also expose their choices, so when a profile shows an unexpected kernel name, the dispatcher is the first suspect.</p>
+
+<h2>4 · Size a deployment</h2>
+
+<p>Everything needed to price a deployment has been derived somewhere in the track. Put it in one model, per replica of <span class="math">t</span> GPUs in tensor parallel:</p>
+<ul>
+<li><strong>Memory</strong> (lessons 2, 14, 18): weights per GPU = parameters × bits / 8 / t; the rest of 90% of HBM (an assumed usable fraction) is the KV pool; KV per token per GPU = the lesson-2 formula / t (halved in FP8). The batch that fits reserves each request's whole prompt plus output.</li>
+<li><strong>Step time</strong> (lessons 1, 6, 7): the step reads the weights once plus every running request's cache, and computes 2 FLOPs per parameter for every token in it: one decode token per request plus the prefill tokens of the requests that replace finishing ones. With <span class="math">B</span> requests each producing <span class="math">O</span> tokens, <span class="math">B/O</span> requests finish per step, so the step carries <span class="math">B · P · (1 − h) / O</span> prefill tokens for prompts of <span class="math">P</span> tokens with prefix-hit rate <span class="math">h</span>. The step takes the larger of bytes ÷ bandwidth and FLOPs ÷ peak, each derated by an achieved-efficiency assumption.</li>
+<li><strong>Cost</strong>: output tokens per second = B ÷ step time; cost per million output tokens = GPUs × price per GPU-hour ÷ 3,600 ÷ tokens per second × 10⁶. The price is an assumption: $2 per GPU-hour, the rate DeepSeek used for its own published estimates.</li>
+</ul>
+
+<p>The model ignores communication (lesson 14 says tensor-parallel all-reduces at decode are latency-dominated; measure them), attention arithmetic, queueing, and speculation. It is a first estimate, not a benchmark, and the efficiency slider is there because the true fraction of peak is something you measure.</p>
+
+<div class="widget" id="w19">
+  <div class="title">A deployment, priced</div>
+  <div class="hint">Workload: 2,000-token prompts, 200 output tokens. Slide the number of concurrent requests per replica. Left: one GPU's memory (weights, cache in use, free pool). Right: inter-token latency and cost per million output tokens against concurrency (log axis); the shaded region does not fit in memory. Assumptions, all adjustable or stated: 90% of HBM usable, the stated fraction of peak bandwidth and FLOPs achieved, $2 per GPU-hour, no communication cost. On H100, NVFP4 weights are dequantised for a BF16 multiply.</div>
+  <div class="controls">
+    <label class="inline">concurrent requests B <input type="range" id="w19-b" min="0" max="9" step="1" value="5"> <span class="val" id="w19-b-v">32</span></label>
+    <label class="inline">prefix hit rate <input type="range" id="w19-h" min="0" max="90" step="10" value="0"> <span class="val" id="w19-h-v">0%</span></label>
+    <label class="inline">achieved fraction of peak <input type="range" id="w19-e" min="20" max="90" step="5" value="50"> <span class="val" id="w19-e-v">50%</span></label>
+    <label class="inline">model <select id="w19-m"><option value="8b">Llama-3.1-8B</option><option value="70b" selected>Llama-3.1-70B</option></select></label>
+    <label class="inline">GPU <select id="w19-g"><option value="h100" selected>H100 SXM 80 GB</option><option value="gb200">GB200 (one GPU, 186 GB)</option></select></label>
+    <label class="inline">TP <select id="w19-t"><option value="1">1</option><option value="2">2</option><option value="4" selected>4</option><option value="8">8</option></select></label>
+    <label class="inline">weights <select id="w19-w"><option value="bf16">BF16</option><option value="fp8" selected>FP8</option><option value="int4">INT4 g128 (W4A16)</option><option value="nvfp4">NVFP4</option></select></label>
+    <label class="inline">KV <select id="w19-k"><option value="bf16">BF16</option><option value="fp8" selected>FP8</option></select></label>
+  </div>
+  <canvas id="w19-canvas" style="height:340px" aria-label="Per-GPU memory bar and curves of inter-token latency and cost per million tokens against concurrency"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">batch that fits</div><div class="v" id="w19-bmax">—</div></div>
+    <div class="metric"><div class="k">step (inter-token latency)</div><div class="v" id="w19-itl">—</div></div>
+    <div class="metric"><div class="k">bound by</div><div class="v" id="w19-bd">—</div></div>
+    <div class="metric"><div class="k">output tokens/s per GPU</div><div class="v" id="w19-tps">—</div></div>
+    <div class="metric"><div class="k">$ per M output tokens</div><div class="v" id="w19-cost">—</div></div>
+    <div class="metric"><div class="k">prefill of one prompt</div><div class="v" id="w19-ttft">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// one replica of t GPUs; P-token prompts, O output tokens, prefix-hit rate h, efficiency e
+var Wg   = PARAMS * bits / 8 / t;                    // weight bytes per GPU
+var pool = 0.9 * HBM - Wg;                           // what is left for the KV cache
+var kvt  = KV_PER_TOKEN * (kvFp8 ? 0.5 : 1) / t;     // cache bytes per token per GPU
+var Bmax = Math.floor(pool / kvt / (P + O));         // reserve whole prompt + output
+var B    = Math.min(Bwanted, Bmax);
+// one step: read weights + every running request's cache; compute decode + prefill tokens
+var bytes  = Wg + B * (P + O / 2) * kvt;
+var tokens = B + B * P * (1 - h) / O;                // B/O requests finish and are replaced each step
+var tMem = bytes / (BW * e), tCmp = 2 * PARAMS / t * tokens / (PEAK[math] * e);
+var step = Math.max(tMem, tCmp);                     // = inter-token latency
+var tokPerS = B / step;                              // output tokens/s per replica
+var dollarsPerM = t * PRICE_PER_GPU_HOUR / 3600 / tokPerS * 1e6;</code></pre>
+  </details>
+</div>
+
+<p>Work the default, remembering that every number below is this model's output under its stated assumptions: Llama-3.1-70B, FP8 weights and FP8 cache, four H100s in tensor parallel, 50% of peak, no prefix hits. Each GPU holds 17.5 GB of weights and has 54.5 GB of pool, enough for 604 concurrent requests at full length. At one request the step is 10.5 ms and memory-bound, and the cost is $23 per million output tokens: four GPUs spend every step reading 70 GB of weights for one token. At 32 requests the step is 12.5 ms, and the replica has just turned <em>compute</em>-bound: 643 output tokens per second per GPU, <strong>$0.86 per million output tokens</strong>. Go to 256 requests and the cost does not move, while the step grows to 99.6 ms.</p>
+
+<p>That knee is the most useful thing the model shows. The reason is the prompts: each output token brings ten prompt tokens with it (2,000 to 200), so once decode has filled the memory-bound step, the prefill work saturates the arithmetic, and more concurrency only lengthens every step. Past the knee, latency is the only thing that changes; the batch should be set by the inter-token latency target, not by memory. The levers that move the knee are the ones that cut prefill FLOPs. Set the prefix-hit rate to 50% and the batch to 64: the step is back to memory-bound at 13.7 ms and the cost falls to $0.48 (lesson 9). That is not quite half, because each output token still carries its own decode arithmetic: 1 + 10 × (1 − h) token-passes per output token, 6 instead of 11. Set the hits back to 0% and switch the weights and the cache to BF16 on the same four GPUs: at batch 64 the cost doubles to $1.73, because BF16 arithmetic runs at half FP8's rate. Keep BF16 and try TP = 2: the weights leave 2 GB per GPU and only five requests fit. Then a single GB200 (TP = 1) with NVFP4 weights and an FP8 cache, batch 64: 3,247 tokens per second on one GPU, $0.17 per million at the same assumed $2 per hour (a GB200 does not cost what an H100 does; change the price in your head).</p>
+
+<p>Check it against a published fleet. DeepSeek reported 24 hours of serving V3 and R1 (an MoE with 37 B active parameters) on an average of 226.75 nodes of eight H800s: 608 B input tokens (56.3% of them cache hits) and 168 B output tokens, at a cost of $87,072 per day at $2 per GPU-hour. That is $0.52 per million output tokens if every dollar is charged to output. The model's $0.48 for a dense 70B with 50% prefix hits is the same order, which is all a first estimate can promise; both deployments buy prefill down with cache hits. The mix differs, though. DeepSeek's own per-node rates (about 73.7k input tokens per second per prefill node, 14.8k output tokens per second per decode node) put roughly 96 of the 227 nodes on prefill and 131 on decode: an MoE that activates 37 B parameters pays about half a dense 70B's arithmetic per prompt token, so its fleet is not dominated by prefill the way the dense model is. (DeepSeek's "545%" margin is theoretical, priced at list rates; they state actual revenue is substantially lower.)</p>
+
+<h2>5 · Benchmark two engines fairly</h2>
+
+<p>Every comparison in section 2 says where the engines differ; only a benchmark on your workload says which difference matters. Seven rules:</p>
+<ol>
+<li><strong>Use your real prompts.</strong> A synthetic benchmark favours whoever wrote it. Hit rates, prompt and output lengths, and grammar use are the workload.</li>
+<li><strong>Warm up, then run long.</strong> Caches populate and speculative acceptance rates settle; measure minutes after warm-up, not the first requests.</li>
+<li><strong>Report throughput and tail latency together</strong> (TTFT and inter-token latency at p50 and p99). A throughput number without latency hides queueing; better, report goodput under your latency targets (lesson 15).</li>
+<li><strong>Match memory.</strong> The engines size their KV pools differently (vLLM v0.34.0 sizes from memory free after warm-up; SGLang from a static fraction). Unequal pools are unequal batches.</li>
+<li><strong>Match the KV dtype.</strong> FP8 cache on one side and BF16 on the other is a 2× capacity difference, not an architectural one.</li>
+<li><strong>Match the attention backend and quantisation.</strong> Both can run FlashInfer or FlashAttention kernels; name which.</li>
+<li><strong>Match the model version and the engine versions</strong>, and write them down: defaults move between releases.</li>
+</ol>
+
+<h2>6 · Debug by symptom</h2>
+
+<p>"Decode is slow" is not a diagnosis. Profile a step first (a timeline profiler such as Nsight Systems, or the engine's own traces and metrics), then ask which of three things the GPU is doing, which are the three terms of lesson 1's roofline plus the CPU: idle gaps between kernels (launch and scheduling overhead), HBM saturated (bytes), or tensor cores saturated (FLOPs). A separate branch covers time spent before the first token.</p>
+
+<table>
+<tr><th>symptom</th><th>first suspect</th><th>check</th><th>lever (lesson)</th></tr>
+<tr><td>inter-token latency far above bytes ÷ bandwidth</td><td>CPU between kernels</td><td>gaps in the GPU timeline; kernels per step</td><td>CUDA graphs, persistent batch, overlap scheduling (11)</td></tr>
+<tr><td>throughput flat at small batch though memory is free</td><td>launch-bound or under-batched</td><td>running batch size; padded graph sizes</td><td>raise concurrency limits; graphs (6, 11)</td></tr>
+<tr><td>one long prompt freezes everyone's tokens</td><td>unchunked prefill</td><td>step-time spikes when long prompts arrive</td><td>token budget and chunking (7); separate pools (15)</td></tr>
+<tr><td>TTFT high under load, low when idle</td><td>queueing and admission</td><td>queue depth, cache usage, preemption count</td><td>more replicas, routing (10), budget (7)</td></tr>
+<tr><td>TTFT high even when idle</td><td>prefill compute</td><td>prefix-hit rate; prompt length</td><td>prefix caching and cache-aware routing (9, 10); FP8 (18)</td></tr>
+<tr><td>cache full at modest concurrency</td><td>cache too large per token, or pool too small</td><td>KV bytes per token; pool size at start-up</td><td>GQA/MLA, FP8 KV (3); paging (4); TP or tiers (10, 14)</td></tr>
+<tr><td>throughput drops in bursts, requests restart</td><td>preemption thrash</td><td>preemption counters</td><td>fewer concurrent requests, more cache (8)</td></tr>
+<tr><td>prefix-hit rate far below expectation</td><td>per-request data at the start of the prompt; eviction</td><td>where timestamps, IDs or salts sit in the prompt</td><td>move variable data to the end; tier the cache (9, 10)</td></tr>
+<tr><td>quantised model no faster than BF16</td><td>dequantisation cost, wrong kernel, compute-bound batch</td><td>GEMM kernel names and shapes in the profile</td><td>matching kernel and group size; smaller batch or FP8 (18)</td></tr>
+<tr><td>MoE decode much slower than its active size suggests</td><td>all-to-all and expert imbalance</td><td>per-expert token counts; all-to-all time</td><td>wide EP, EPLB, overlap (16)</td></tr>
+<tr><td>speculation slows things down</td><td>low acceptance or a costly draft</td><td>measured acceptance rate α; draft cost c</td><td>fewer drafts, better drafter, off at large batch (12)</td></tr>
+<tr><td>structured output adds noticeable per-token time</td><td>mask computed per token on the CPU path</td><td>grammar backend; time per mask</td><td>precompiled masks, xgrammar (13)</td></tr>
+<tr><td>RL rollouts' log-probabilities differ from the trainer's</td><td>different kernels, precision or batch shapes in the two engines</td><td>score the same tokens in both and compare</td><td>align backends; correct for the mismatch (<a href="../moe/13_moe_meets_rl.html">MoE and RL</a>)</td></tr>
+<tr><td>streaming looks jerky though steps are regular</td><td>detokenisation or the network</td><td>time between flushed chunks vs step time</td><td>detokeniser off the critical path; flush policy</td></tr>
+</table>
+
+<p>Two habits make the table work. Predict before you change a knob: "raising the token budget should raise throughput and the p99 inter-token latency", then measure; a prediction that fails is the most informative result there is. And price every fix in the units of section 4: bytes per step, FLOPs per step, requests that fit. Every row's lever is one of the eighteen lessons, which is the point of having built them in order.</p>
+
+<p>Running this on a cluster (images, model weights into pods, GPU nodes and topology, autoscaling on queue depth, KV-aware routing gateways, observability) is the subject of the <a href="../kubernetes_genai/lessons/index.html">GenAI on Kubernetes track</a>, which starts where this one stops.</p>
+
+<h2>Where this points next</h2>
+
+<p>The chain is closed. It began with one fact, a model emits one token per forward pass, and every lesson since has been the bill for serving that fact to many users at once: memory for the cache, bandwidth for the weights, arithmetic for the prompts, and coordination for everything around them. The next step is not another lesson but a measurement: pick a model, a GPU and your traffic, write down what section 4 predicts, run both engines under section 5's rules, and explain every gap between the prediction and the profile with a row of section 6.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A request's life is admit → prefill → decode steps → sample → stream; TTFT ≈ queue + prefill and inter-token latency ≈ one step. <strong>vLLM V1 and SGLang share almost every mechanism</strong> (paged cache, default prefix caching, FCFS admission, chunked prefill, recompute-style preemption, xgrammar, EAGLE/MTP drafters, KV offloading, disaggregation connectors, DP attention with wide EP) and differ in prefix granularity (hash per block vs radix tree), phase mixing, origins and defaults. <strong>Size a deployment from first principles</strong>: weights per GPU, pool, batch that fits, step = max(bytes/bandwidth, FLOPs/peak). For Llama-3.1-70B in FP8 on four H100s with 10:1 prompt-to-output tokens, this first-estimate model (90% of HBM usable, 50% of peak, $2/GPU-hour, no communication cost) puts the knee at ~32 requests and the cost at about $0.86 per million output tokens; prefix hits are the cheapest way down. Debug by asking whether the GPU is idle, bandwidth-bound or compute-bound.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Trace a chat request through vLLM V1 and name the process that runs each stage. <em>(§1 — API server: HTTP, tokenise, detokenise, stream; EngineCore: schedule and execute; GPU workers run the model.)</em></li>
+<li>Why do both engines run the scheduler in a separate process from the HTTP server? <em>(§1 — so tokenisation, detokenisation and streaming overlap the step and the GPU never waits on Python.)</em></li>
+<li>Name three real differences between vLLM and SGLang as of late 2026, and three things people wrongly think differ. <em>(§2 — prefix granularity, phase mixing, LoRA/frontend defaults; both cache prefixes by default, both FCFS, both xgrammar.)</em></li>
+<li>"SGLang is 5× faster than vLLM." What would you ask before believing it? <em>(§2, §5 — which workload, which versions, which baseline: the paper's 6.4× was multi-call benchmarks against an older vLLM.)</em></li>
+<li>How does a serving engine pick an attention kernel, and why can it refuse a configuration? <em>(§3 — head dim, KV dtype, page size, MLA, GPU decide correctness first; e.g. FlashMLA requires 64-token pages.)</em></li>
+<li>Size Llama-3.1-70B in FP8 on four H100s for 2,000-in / 200-out chat. Where is the knee, and why? <em>(§4 — the model puts it at ~32 requests: prefill FLOPs (10 prompt tokens per output token) saturate compute; beyond it only latency grows; ~$0.86/M output tokens under its assumptions of $2/GPU-h, 50% of peak, 90% usable HBM, no communication.)</em></li>
+<li>Which single workload property most cuts the cost per token in that deployment? <em>(§4 — the prefix-hit rate: 50% hits halve the prefill FLOPs and cut the cost from $0.86 to about $0.48, not quite half, since decode arithmetic remains.)</em></li>
+<li>Inter-token latency is twice what bytes ÷ bandwidth predicts. Walk the diagnosis. <em>(§6 — profile: CPU gaps → graphs/overlap; HBM saturated → bytes; tensor cores busy → batch or prefill load; then check preemption and speculation.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+vLLM: <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-01-27-v1-alpha-release.md">vLLM V1 announcement (Jan 2025)</a>; <a href="https://github.com/vllm-project/vllm/releases/tag/v0.34.0">v0.34.0 release notes</a>; source at that tag: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py">cache</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/scheduler.py">scheduler</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/structured_outputs.py">structured outputs</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/speculative.py">speculative</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/disagg_prefill.md">disaggregated prefill</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/serving/data_parallel_deployment.md">data-parallel</a> and <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/serving/expert_parallel_deployment.md">expert-parallel deployment</a>. SGLang: <a href="https://arxiv.org/abs/2312.07104">Zheng et al., SGLang (NeurIPS 2024)</a>; <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-12-04-sglang-v0-4.md">SGLang v0.4</a>; <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2025-05-05-large-scale-ep.md">large-scale EP</a>; <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2025-09-10-sglang-hicache.md">HiCache</a>; source at v1.0.0: <a href="https://github.com/sgl-project/sglang/tree/v1.0.0/python/sglang/srt/arg_groups">server arguments</a>, <a href="https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/entrypoints/engine.py">engine process layout</a>, <a href="https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/managers/schedule_batch.py">decode retraction</a>. Kernels: <a href="https://arxiv.org/abs/2205.14135">FlashAttention</a>, <a href="https://crfm.stanford.edu/2023/10/12/flashdecoding.html">Flash-Decoding</a>, <a href="https://arxiv.org/abs/2501.01005">FlashInfer</a>, <a href="https://github.com/deepseek-ai/FlashMLA">FlashMLA</a>, <a href="https://github.com/deepseek-ai/DeepEP">DeepEP</a>, <a href="https://github.com/deepseek-ai/DeepGEMM">DeepGEMM</a>. Fleet numbers: <a href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md">DeepSeek-V3/R1 Inference System Overview</a>. Hardware: <a href="https://www.nvidia.com/en-us/data-center/h100/">H100</a>, <a href="https://www.nvidia.com/en-us/data-center/gb200-nvl72/">GB200 NVL72</a>. Deployment on clusters: <a href="../kubernetes_genai/lessons/index.html">GenAI on Kubernetes</a>.
+</div>
+
+<footer class="lesson-nav"><a href="18_fewer_bits.html"><span class="dir">Previous</span><span class="ttl">18 · Fewer bits</span></a><a class="next" href="index.html"><span class="dir">Next</span><span class="ttl">Series index</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w19-canvas');
+  if (!cv) return;
+  function $(id) { return document.getElementById(id); }
+  var P = 2000, O = 200, PRICE = 2, USABLE = 0.9;
+  var MODELS = { '8b': { name: 'Llama-3.1-8B', N: 8e9, kv: 131072 }, '70b': { name: 'Llama-3.1-70B', N: 70e9, kv: 327680 } };
+  var GPUS = {
+    h100: { mem: 80e9, bw: 3.35e12, bf16: 989e12, fp8: 1979e12, fp4: 0 },
+    gb200: { mem: 186e9, bw: 8e12, bf16: 2.5e15, fp8: 5e15, fp4: 10e15 }
+  };
+  var WF = { bf16: { bits: 16, math: 'bf16' }, fp8: { bits: 8, math: 'fp8' }, int4: { bits: 4.125, math: 'bf16' }, nvfp4: { bits: 4.5, math: 'fp4' } };
+  function size(o, Bwant) {
+    var m = MODELS[o.model], g = GPUS[o.gpu], w = WF[o.w], t = o.tp, e = o.eff, h = o.hit;
+    var math = (w.math === 'fp4' && g.fp4 === 0) ? 'bf16' : w.math, peak = g[math];
+    var Wg = m.N * w.bits / 8 / t, pool = USABLE * g.mem - Wg, kvt = m.kv * (o.kv === 'fp8' ? 0.5 : 1) / t;
+    var Bmax = pool > 0 ? Math.floor(pool / kvt / (P + O)) : 0, B = Math.min(Bwant, Bmax);
+    var r = { Wg: Wg, pool: pool, kvt: kvt, Bmax: Bmax, B: B, fits: B >= 1, mem: g.mem };
+    if (!r.fits) return r;
+    var bytes = Wg + B * (P + O / 2) * kvt, tm = bytes / (g.bw * e);
+    var tokens = B + B * P * (1 - h) / O, tc = 2 * m.N / t * tokens / (peak * e), ts = Math.max(tm, tc);
+    r.used = B * (P + O / 2) * kvt; r.tm = tm; r.tc = tc; r.ts = ts; r.tps = B / ts;
+    r.cost = t * PRICE / 3600 / r.tps * 1e6; r.pre = 2 * m.N / t * P * (1 - h) / (peak * e);
+    r.bound = tm >= tc ? 'memory' : 'compute';
+    return r;
+  }
+  function opts() {
+    return { model: $('w19-m').value, gpu: $('w19-g').value, w: $('w19-w').value, kv: $('w19-k').value, tp: +$('w19-t').value,
+      eff: +$('w19-e').value / 100, hit: +$('w19-h').value / 100 };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 340;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function ms(x) { return (x * 1e3).toFixed(x < 0.1 ? 1 : 0) + ' ms'; }
+  function money(x) { return '$' + (x >= 10 ? x.toFixed(0) : x.toFixed(2)); }
+  function draw(o, Bwant, r) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#20202a'), mute = css('--text-mute', '#626273'), soft = css('--border', '#deddea'), acc = css('--accent', '#6d4aff');
+    var amber = css('--amber', '#d97706'), red = css('--red', '#dc3f55'), green = css('--green', '#15935a');
+    g.clearRect(0, 0, w, h); g.font = '12px sans-serif';
+    // left: one GPU's memory
+    var MX = 20, MW = 54, MT = 30, MH = h - 74, scale = MH / r.mem;
+    g.fillStyle = ink; g.textAlign = 'left'; g.fillText('one GPU', MX, 16);
+    g.fillStyle = soft; g.fillRect(MX, MT, MW, MH);
+    var y = MT + MH, wh = Math.min(r.Wg, r.mem) * scale;
+    g.fillStyle = mute; g.fillRect(MX, y - wh, MW, wh); y -= wh;
+    if (r.fits) { var uh = r.used * scale; g.fillStyle = acc; g.fillRect(MX, y - uh, MW, uh); y -= uh; }
+    g.strokeStyle = red; g.setLineDash([3, 3]); g.beginPath(); g.moveTo(MX - 4, MT + MH * (1 - USABLE)); g.lineTo(MX + MW + 4, MT + MH * (1 - USABLE)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = mute; g.fillText('weights ' + (r.Wg / 1e9).toFixed(1) + ' GB', MX, MT + MH + 16);
+    g.fillStyle = acc; g.fillText('cache ' + (r.fits ? (r.used / 1e9).toFixed(1) : '0') + ' GB', MX, MT + MH + 30);
+    g.fillStyle = mute; g.fillText('pool ' + Math.max(0, r.pool / 1e9).toFixed(1) + ' GB', MX, MT + MH + 44);
+    // right: ITL and cost vs B
+    var RX = MX + MW + 120, RW = w - RX - 60, RT = 30, RH = h - 74;
+    function X(b) { return RX + RW * Math.log2(b) / 9; }
+    var pts = [], i, b, s, maxItl = 0, minC = 1e9, maxC = 0;
+    for (i = 0; i <= 90; i++) {
+      b = Math.pow(2, i / 10); s = size(o, b);
+      if (s.fits && b <= s.Bmax) { pts.push([b, s.ts, s.cost]); maxItl = Math.max(maxItl, s.ts); minC = Math.min(minC, s.cost); maxC = Math.max(maxC, s.cost); }
+    }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(RX, RT); g.lineTo(RX, RT + RH); g.lineTo(RX + RW, RT + RH); g.lineTo(RX + RW, RT); g.stroke();
+    if (r.Bmax < 512) { var xb = X(Math.max(1, r.Bmax)); g.fillStyle = red; g.globalAlpha = 0.12; g.fillRect(xb, RT, RX + RW - xb, RH); g.globalAlpha = 1; g.fillStyle = red; g.textAlign = 'left'; g.fillText('does not fit', Math.min(xb + 4, RX + RW - 70), RT + 14); }
+    g.fillStyle = mute; g.textAlign = 'center';
+    [1, 4, 16, 64, 256, 512].forEach(function (v) { g.fillText(String(v), X(v), RT + RH + 14); });
+    g.fillText('concurrent requests per replica', RX + RW / 2, RT + RH + 30);
+    if (pts.length) {
+      var itlTop = maxItl * 1.1, lc0 = Math.log10(minC) - 0.1, lc1 = Math.log10(maxC) + 0.1;
+      function YI(v) { return RT + RH - RH * v / itlTop; }
+      function YC(v) { return RT + RH - RH * (Math.log10(v) - lc0) / Math.max(0.2, lc1 - lc0); }
+      g.strokeStyle = amber; g.lineWidth = 2; g.beginPath(); pts.forEach(function (p, k) { if (k === 0) g.moveTo(X(p[0]), YI(p[1])); else g.lineTo(X(p[0]), YI(p[1])); }); g.stroke();
+      g.strokeStyle = green; g.beginPath(); pts.forEach(function (p, k) { if (k === 0) g.moveTo(X(p[0]), YC(p[2])); else g.lineTo(X(p[0]), YC(p[2])); }); g.stroke();
+      g.textAlign = 'right'; g.fillStyle = amber; g.fillText(ms(itlTop), RX - 4, RT + 10); g.fillText('0', RX - 4, RT + RH);
+      g.textAlign = 'left'; g.fillStyle = green; g.fillText(money(Math.pow(10, lc1)), RX + RW + 4, RT + 10); g.fillText(money(Math.pow(10, lc0)), RX + RW + 4, RT + RH);
+      g.fillStyle = amber; g.fillText('inter-token latency', RX + 6, RT + 14);
+      g.fillStyle = green; g.fillText('$ per M output tokens (log)', RX + 6, RT + 28);
+      if (r.fits) {
+        g.strokeStyle = ink; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(X(r.B), RT); g.lineTo(X(r.B), RT + RH); g.stroke(); g.setLineDash([]);
+        g.fillStyle = amber; g.beginPath(); g.arc(X(r.B), YI(r.ts), 4.5, 0, 2 * Math.PI); g.fill();
+        g.fillStyle = green; g.beginPath(); g.arc(X(r.B), YC(r.cost), 4.5, 0, 2 * Math.PI); g.fill();
+      }
+    } else { g.fillStyle = red; g.textAlign = 'left'; g.fillText('the weights do not leave room for one request', RX + 8, RT + RH / 2); }
+    g.fillStyle = mute; g.textAlign = 'left'; g.fillText(MODELS[o.model].name + ', ' + o.tp + ' × ' + (o.gpu === 'h100' ? 'H100' : 'GB200') + ', 2,000 in / 200 out', RX, 16);
+  }
+  function update() {
+    var o = opts(), Bwant = Math.pow(2, +$('w19-b').value), r = size(o, Bwant);
+    $('w19-b-v').textContent = String(Bwant);
+    $('w19-h-v').textContent = Math.round(o.hit * 100) + '%';
+    $('w19-e-v').textContent = Math.round(o.eff * 100) + '%';
+    $('w19-bmax').textContent = r.Bmax.toLocaleString('en-US') + (Bwant > r.Bmax ? ' (capped)' : '');
+    if (r.fits) {
+      $('w19-itl').textContent = ms(r.ts);
+      $('w19-bd').textContent = r.bound;
+      $('w19-tps').textContent = Math.round(r.tps / o.tp).toLocaleString('en-US');
+      $('w19-cost').textContent = money(r.cost);
+      $('w19-ttft').textContent = ms(r.pre);
+    } else {
+      ['w19-itl', 'w19-bd', 'w19-tps', 'w19-cost', 'w19-ttft'].forEach(function (id) { $(id).textContent = 'does not fit'; });
+    }
+    draw(o, Bwant, r);
+  }
+  ['w19-b', 'w19-h', 'w19-e', 'w19-m', 'w19-g', 'w19-t', 'w19-w', 'w19-k'].forEach(function (id) {
+    $(id).addEventListener('input', update);
+    $(id).addEventListener('change', update);
+  });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,318 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 5: attention at prefill is compute-heavy and at decode reads the whole cache for one query row. FlashAttention tiles the prefill so scores never touch HBM; split-K (flash-decoding) spreads one long decode across the GPU; both read pages through the block table.">
+<title>05 · Attention kernels for serving | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">05 · Attention kernels for serving</span><span class="step-pill">lesson 5 / 19</span></div></header>
+<main>
+
+<h1>Attention kernels for serving</h1>
+<p class="subtitle">Attention is one operation with two shapes. At prefill a long block of queries meets a long block of keys, and the danger is writing the T × T score matrix to memory. At decode one query row meets the whole cache, and the danger is leaving most of the GPU idle while that cache streams in. FlashAttention answers the first by never storing the scores; split-K decoding answers the second by cutting the keys across thread blocks. Both read the cache through the block table from lesson 4.</p>
+<!-- dup-banner --><div class="dup-banner" style="margin:14px 0 18px;padding:10px 14px;border-left:3px solid #8a8f98;background:rgba(127,127,127,.08);border-radius:4px;font-size:14px;line-height:1.55"><strong>Same topic elsewhere in the library.</strong> <a href="../modern_gpu/lessons/11_flash_attention_algorithm.html">Modern GPU · 11 FlashAttention-4, the algorithm</a> <em>(full version)</em> · <a href="../modern_gpu/lessons/12_flash_attention_choreography.html">Modern GPU · 12 FlashAttention-4, the choreography</a> · <a href="../triton_kernels/lessons/12_flash_attention.html">Triton · 12 Write FlashAttention in Triton</a> · <a href="../gpu_kernels/29_flash_attention_backward.html">GPU kernels · 29 FlashAttention backward</a> · <a href="../cs336/lessons/07_kernels.html">CS336 · 07 Kernels — fusion and FlashAttention</a></div><!-- /dup-banner -->
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A kernel is a schedule for moving bytes. The math of attention is fixed, softmax(QK<sup>T</sup>/√d)·V, and every kernel in this lesson computes exactly that tensor, to rounding. What changes is which bytes cross between HBM and the chip, how often, and how many of the GPU's 132 streaming multiprocessors (SMs) are pulling them at once. At prefill the bytes to avoid are the scores. At decode the bytes cannot be avoided (the cache must be read), so the only lever is to read them at full bandwidth, and that needs enough parallel work to keep every SM busy.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 04</b>Attention now has to read keys and values scattered across blocks, at decode, without losing bandwidth.</span>
+  <span class="this"><b>This step</b>Tile attention so scores never touch HBM (FlashAttention) and split long contexts across thread blocks at decode (split-K / flash-decoding), reading pages through the block table.</span>
+  <span><b>Forces 06</b>A fast kernel is wasted if the GPU runs one request at a time; requests arrive and finish at different moments.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Put attention next to the other kernels of a layer and measure its arithmetic intensity at prefill and at decode. (2) Count the bytes naive attention moves, and see where they come from. (3) Derive the online softmax and the FlashAttention tile loop. (4) Show why that loop starves the GPU at decode, and fix it with split-K. (5) Read the tiles through a block table, and handle a batch of unequal lengths without padding. (6) Name the kernels engines ship, and what no kernel can fix.
+</div>
+
+<h2>1 · One operation, two shapes</h2>
+
+<p>A Llama-style decoder layer is a short chain of kernels: RMSNorm, the QKV projection, RoPE, attention, the output projection, a residual add, RMSNorm, the MLP's gate and up projections, SwiGLU, the down projection, another residual add. For one decode step with <span class="math">B</span> running requests, write <span class="math">D</span> for the model width, <span class="math">H</span> query heads and <span class="math">K</span> KV heads of dimension <span class="math">d</span>, <span class="math">F</span> for the MLP width and <span class="math">T</span> for the context so far (BF16, 2 bytes per value):</p>
+
+<table>
+<tr><th>kernel</th><th>bytes read per decode step</th><th>FLOPs</th><th>FLOP per byte</th></tr>
+<tr><td>QKV projection</td><td><span class="math">2·D·(D + 2Kd)</span> of weights</td><td><span class="math">2·B·D·(D + 2Kd)</span></td><td>≈ B</td></tr>
+<tr><td>attention</td><td><span class="math">B · 2·K·T·d · 2</span> of cache</td><td><span class="math">B · 4·H·T·d</span></td><td><span class="math">H/K</span>, whatever B is</td></tr>
+<tr><td>output projection</td><td><span class="math">2·D·D</span></td><td><span class="math">2·B·D·D</span></td><td>≈ B</td></tr>
+<tr><td>MLP (gate, up, down)</td><td><span class="math">3 · 2·D·F</span></td><td><span class="math">3 · 2·B·D·F</span></td><td>≈ B</td></tr>
+<tr><td>norms, RoPE, residuals, sampling</td><td>activations only</td><td>a few per element</td><td>tiny: launch-bound</td></tr>
+</table>
+
+<p>Read the last column. Every weight matrix is shared by the whole batch, so its intensity is about <span class="math">B</span> FLOPs per byte and grows as the batch grows; on an H100 (about 989 dense BF16 TFLOPS over 3.35 TB/s, a ridge near 295 FLOP per byte) those GEMMs become compute-bound somewhere around a batch of 300. Attention is different. Each request reads <em>its own</em> cache, so batching shares nothing: per cached token per layer the kernel reads <span class="math">2·K·d</span> values and does <span class="math">4·H·d</span> FLOPs, the <span class="math">H/K</span> FLOPs per byte derived in <a href="02_the_kv_cache.html">lesson 2</a> (4 for Llama-3.1-8B, 8 for the 70B, 16 with an FP8 cache), fixed by the architecture whatever <span class="math">B</span> is. <a href="03_shrinking_the_cache.html">Lesson 3</a> found the one exception: MLA's 128 heads all read one 576-value latent, about 242 FLOPs per byte.</p>
+
+<p>What this lesson takes from those numbers is what they ask of a kernel. A GQA decode kernel, at 4 to 16 FLOPs per byte against a ridge of 295, is <strong>bandwidth-bound at any batch size</strong>: its time is the cache bytes divided by the bandwidth it actually achieves, so it is judged by how close it gets to 3.35 TB/s, and nothing else. An MLA decode kernel sits near the ridge, so it must reach the bandwidth limit and keep the tensor cores busy at once; DeepSeek's 2025 FlashMLA release quoted both a memory-bound figure (3000 GB/s) and a compute-bound one (580 TFLOPS) on the H800 for that reason.</p>
+
+<p>Prefill is the mirror image. With a <span class="math">T</span>-token prompt, causal attention does about <span class="math">2·H·d·T²</span> FLOPs per layer over <span class="math">4·T·d·(H + K)</span> bytes of Q, K, V and O, an intensity of <span class="math">H·T / (2(H + K))</span>: about 1,820 at <span class="math">T</span> = 4,096 with Llama-3.1-70B's heads. Prefill attention is compute-bound, if the kernel does not drown it in extra traffic. Section 2 is about that extra traffic.</p>
+
+<p>Put numbers on one decode step. Llama-3.1-70B's weights, counted from the config shapes (1.711 GB per layer, plus embedding and output matrices), are about 141 GB. At tensor parallelism 8 each GPU holds about 17.6 GB of weights and one KV head per layer, so lesson 2's 327,680 cache bytes per token become 40,960 per GPU. With 32 requests at 4,096 tokens each GPU reads 5.37 GB of cache per step: 23.0 GB in all, 6.87 ms at full bandwidth, an upper bound of about 146 steps per second, or 4,659 tokens per second for the 8-GPU replica. The cache is 23% of those bytes here; at 32k tokens it would be most of them.</p>
+
+<h2>2 · Naive attention writes what it does not need</h2>
+
+<p>The textbook kernel sequence is three steps, each its own launch:</p>
+<p class="math block">S = Q·K<sup>T</sup>/√d  →  P = softmax(S)  →  O = P·V</p>
+<p>For one layer of a 32-head model with head dimension 128 at <span class="math">T</span> = 8,192 and batch 1, <span class="math">S</span> and <span class="math">P</span> each have 32 · 8,192² entries: 4.29 GB per tensor in 16-bit. Each is written to HBM by one kernel and read back by the next. Count the traffic:</p>
+
+<table>
+<tr><th>bytes per layer (16-bit, B = 1)</th><th>naive</th><th>tiled (each tensor crosses HBM once)</th></tr>
+<tr><td>Q, K, V read and O written: <span class="math">4·h·T·d·2</span></td><td>0.268 GB</td><td>0.268 GB</td></tr>
+<tr><td>S and P, each written and read: <span class="math">2 · 2·h·T²·2</span></td><td>17.18 GB</td><td>0</td></tr>
+<tr><td>total</td><td>17.45 GB (5.2 ms at 3.35 TB/s)</td><td>0.268 GB (0.08 ms)</td></tr>
+</table>
+
+<p>A 65× difference in bytes, for the same output. The quadratic term (<span class="math">8hT²</span> bytes) beats the linear one (<span class="math">8hTd</span>) once <span class="math">T &gt; d</span> = 128, and the ratio naive ÷ tiled is <span class="math">1 + T/d</span>: only 3× at 256 tokens (25.2 MB against 8.4 MB), 9× at 1,024, 65× at 8,192. Short prompts gain little from tiling; long ones gain almost everything. Memory matters as much as time: a 4.29 GB scratch tensor per layer per request is not something a server can hold for many requests at once.</p>
+
+<h2>3 · Online softmax: never hold a whole row</h2>
+
+<p>Look at one output row: <span class="math">O<sub>i</sub> = Σ<sub>j</sub> softmax(S<sub>i,:</sub>)<sub>j</sub> · V<sub>j</sub></span>. From the full row of scores the kernel needs only two things, the softmax denominator and a weighted sum of values, and both can be built a chunk at a time. Keep, per query row, a running maximum <span class="math">m</span>, a running denominator <span class="math">ℓ = Σ exp(s − m)</span> and an unnormalised output <span class="math">O′</span>. When a new chunk of scores arrives with maximum <span class="math">m<sub>2</sub></span>:</p>
+
+<p class="math block">m<sub>new</sub> = max(m, m<sub>2</sub>)   α = exp(m − m<sub>new</sub>)<br>ℓ ← α·ℓ + Σ<sub>j ∈ chunk</sub> exp(s<sub>j</sub> − m<sub>new</sub>)<br>O′ ← α·O′ + Σ<sub>j ∈ chunk</sub> exp(s<sub>j</sub> − m<sub>new</sub>)·V<sub>j</sub></p>
+
+<p>The rescale <span class="math">α</span> is the identity <span class="math">exp(x − m) = exp(x − m<sub>new</sub>) · exp(m<sub>new</sub> − m)</span> applied to everything accumulated so far, so nothing is approximated: after the last chunk, <span class="math">O′/ℓ</span> is the exact softmax-weighted sum, to floating-point rounding. Subtracting the running maximum also keeps every exponential at most 1, which is why the trick is numerically safe.</p>
+
+<p>FlashAttention turns this into a tile loop. The outer loop walks blocks of query rows (one block per thread block, in parallel across heads and batch); the inner loop streams blocks of K and V through on-chip SRAM (up to 228 KB of shared memory per SM on an H100):</p>
+
+<pre><code>for each Q-block (in parallel):          # one thread block each
+    m, l, O' = -inf, 0, 0                  # live in registers / SRAM
+    for each (K, V)-block:                 # stream the keys
+        S  = Q_blk @ K_blk^T / sqrt(d)     # tile of scores, on chip only
+        m2 = max(m, rowmax(S));  a = exp(m - m2)
+        P  = exp(S - m2)
+        l  = a*l + rowsum(P)
+        O' = a*O' + P @ V_blk
+        m  = m2
+    O[Q-block] = O' / l                    # one division, one write to HBM</code></pre>
+
+<p>Nothing <span class="math">T × T</span> ever exists in memory. Two honest caveats about the byte table above. First, K and V are re-read once per query block, not once in total; the FlashAttention paper counts this and bounds HBM accesses by Θ(N²d²M⁻¹) for SRAM size M, against Ω(Nd + N²) for standard attention. One head's K and V at 8k tokens is 4.2 MB, small next to the H100's 50 MB L2 cache, so many of those re-reads can be served from L2. Second, prefill is compute-bound once the scores are gone, so the wall-clock gain is smaller than the byte ratio: FlashAttention-2's paper describes the original as "2-4× compared to optimized baselines".</p>
+
+<p>The versions differ in how well they keep the tensor cores fed, not in the math. FlashAttention (2022) introduced the tiling and reported attention up to 7.6× faster than PyTorch on GPT-2. FlashAttention-2 (2023) cut non-matmul FLOPs and parallelised a single head across thread blocks, about 2× faster again and 50–73% of peak on an A100. FlashAttention-3 (2024) used Hopper's asynchronous copies and warp specialisation: 1.5–2.0× over FlashAttention-2 on an H100, up to 740 TFLOPS in FP16 (75% of peak) and close to 1.2 PFLOPS in FP8.</p>
+
+<p>One confusion to clear before going on: PagedAttention and FlashAttention are different papers solving different problems. Paging decides <em>where</em> in HBM the cache lives; tiling decides <em>how</em> the attention kernel moves it. They compose, and every serving engine runs both.</p>
+
+<table>
+<tr><th></th><th>PagedAttention (lesson 4)</th><th>FlashAttention (this lesson)</th></tr>
+<tr><td>concern</td><td>where the KV lives in HBM</td><td>how the attention op reads and writes HBM</td></tr>
+<tr><td>changes</td><td>memory layout and allocation</td><td>the kernel's schedule</td></tr>
+<tr><td>numerics</td><td>identical to a contiguous cache</td><td>identical to naive attention, to rounding</td></tr>
+<tr><td>buys</td><td>fewer wasted cache bytes, so bigger batches</td><td>fewer HBM bytes moved per call</td></tr>
+</table>
+
+<h2>4 · Decode: one query row, so split the keys</h2>
+
+<p>At decode the query block is one row per request (a GQA group's query heads ride together, since they read the same KV head). FlashAttention parallelises over batch, heads and query blocks, so a decode call creates about <span class="math">B · K</span> thread blocks, one per request per KV head, and each one walks the request's entire context alone. The Flash-Decoding authors put the consequence bluntly: if the batch is smaller than the number of SMs (108 on the A100 they used), most of the GPU idles, and "with a batch size of 1, FlashAttention will use less than 1% of the GPU!"</p>
+
+<p>Take the worst case on an H100 (132 SMs on the SXM part): Llama-3.1-70B at tensor parallelism 8, so one KV head per GPU per layer, one request, 32,768 tokens of context. Each step reads 1.34 GB of cache per GPU, 0.40 ms at full bandwidth. One thread block per layer means one SM pulling bytes while 131 wait; if a single SM can draw about 1/132 of the bandwidth, the same bytes take about 52.9 ms. That is a toy (a real SM can draw more than its even share, and launch costs are ignored), but it shows the shape.</p>
+
+<p>The fix is to parallelise over the one dimension that is long: the keys. Flash-decoding, from the FlashAttention authors (October 2023), does it in three steps:</p>
+<ol>
+<li>Split the cached K and V into <span class="math">s</span> chunks along the sequence.</li>
+<li>Run the tile loop on each chunk in its own thread block, in parallel, writing a partial output <span class="math">O′<sub>c</sub></span> and its log-sum-exp (one scalar per row per chunk).</li>
+<li>Reduce: combine the partials with the same rescaling rule as section 3, weighting each chunk by <span class="math">exp(lse<sub>c</sub> − lse)</span>.</li>
+</ol>
+<p>Step 3 is the online softmax again, applied across thread blocks instead of across loop iterations, which is why the result is still exact. The reduction costs a little extra traffic (a 128-value partial per head per chunk), tiny next to the cache. The blog reports attention "up to 50x faster than FlashAttention" for very long sequences and up to 8× faster generation end to end on CodeLlama-34B, with attention time nearly flat up to 32k tokens. This is the "split-K" of GEMM language: when the output is small and the reduction dimension is long, split the reduction.</p>
+
+<p>Split-K matters most when <span class="math">B · K</span> is small: one long request, or a few, or a model sharded so far that each GPU holds one KV head. With 32 requests and 8 KV heads per GPU there are already 256 thread blocks and nothing to gain. The widget below lets you find where the line falls.</p>
+
+<h2>5 · Through the block table, and without padding</h2>
+
+<p>Paging changes only how a K/V tile is found. The kernel walks the request's <em>logical</em> blocks in order; for each one it reads the physical block id from the block table and loads that block into SRAM; then the tile update runs unchanged. FlashAttention does not care where a tile came from, and the block table does not care what is computed on it. The cost is an indirection and shorter contiguous runs (with 16-token blocks, one KV head's keys for one block are 16 · 128 · 2 = 4 KiB, still large enough to read at full speed); <a href="04_paged_attention.html">lesson 4</a> priced that indirection and traced the block size it pushes toward.</p>
+
+<p>A decode batch is also ragged: requests have different context lengths. A kernel that pads every request to the longest one wastes work in proportion to the spread. With contexts of 100, 400, 2,000 and 8,000 tokens, padding to 8,000 does useful work on 10,500 of 32,000 token slots, 32.8%. Serving kernels take the batch as one flat structure instead: FlashInfer (from a University of Washington and NVIDIA-led team, MLSys 2025) describes the paged and prefix-shared cache as a block-sparse matrix, addressed with CSR-style offsets (an <code>indptr</code> array saying where each request's page list starts, an <code>indices</code> array of page ids), so each request's work ends where its context ends. Its scheduler then balances that uneven work across SMs, which is split-K's job in another form, and does it with static shapes so the call can sit inside a CUDA graph.</p>
+
+<div class="widget" id="w05">
+  <div class="title">One decode step: what is read, and how much of the GPU reads it</div>
+  <div class="hint">Left: the HBM bytes one decode step must read, weights and cache, and the time that takes at 3.35 TB/s. Right: the H100's 132 SMs during the attention kernel; each lit square is busy. Start at Llama-3.1-70B, 32k tokens, batch 1 and switch split-K off: one square lights. Then raise the batch and watch the extra parallelism stop mattering.</div>
+  <div class="controls">
+    <label class="inline">context T <input type="range" id="w05-t" min="0" max="7" step="1" value="3"> <span class="val" id="w05-t-v">8192</span></label>
+    <label class="inline">batch B <input type="range" id="w05-b" min="0" max="8" step="1" value="4"> <span class="val" id="w05-b-v">16</span></label>
+    <label class="inline">model <select id="w05-m"><option value="8b" selected>Llama-3.1-8B, 1 GPU</option><option value="70b">Llama-3.1-70B, TP = 8 (one GPU)</option></select></label>
+    <label class="inline">attention kernel <select id="w05-s"><option value="split" selected>split-K (flash-decoding)</option><option value="none">one block per request per KV head</option></select></label>
+    <label class="inline">KV dtype <select id="w05-kvd"><option value="bf16" selected>BF16</option><option value="fp8">FP8</option></select></label>
+  </div>
+  <canvas id="w05-canvas" style="height:300px" aria-label="Stacked bar of weight and cache bytes per decode step, and a grid of 132 SMs showing how many are busy in the attention kernel"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">cache read per step</div><div class="v" id="w05-kv">—</div></div>
+    <div class="metric"><div class="k">weights read per step</div><div class="v" id="w05-wt">—</div></div>
+    <div class="metric"><div class="k">step at full bandwidth</div><div class="v" id="w05-step">—</div></div>
+    <div class="metric"><div class="k">attention FLOP per byte</div><div class="v" id="w05-int">—</div></div>
+    <div class="metric"><div class="k">SMs busy in attention</div><div class="v" id="w05-sm">—</div></div>
+    <div class="metric"><div class="k">attention time</div><div class="v" id="w05-att">—</div></div>
+    <div class="metric"><div class="k">split-K speedup here</div><div class="v" id="w05-x">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>var kvTok  = 2 * m.L * m.kvh * m.hd * kvb;          // cache bytes per token, this GPU
+var kvStep = B * T * kvTok;                          // every request reads all of its own cache
+var stepMs = (m.weights + kvStep) / BW * 1e3;        // decode floor: bytes / bandwidth
+var inten  = (4 * m.qh * m.hd) / (2 * m.kvh * m.hd * kvb);   // = H/K in BF16, independent of B
+function attn(s) {                                   // s = chunks of the context per (request, KV head)
+  var blocks = B * m.kvh * s;                        // thread blocks per layer
+  var waves  = Math.ceil(blocks / SMS);
+  var util   = blocks / (SMS * waves);               // share of SM-time doing work
+  var red    = s &gt; 1 ? m.L * B * m.qh * s * (m.hd + 1) * 4 * 2 : 0;   // partials out and back
+  return { s: s, blocks: blocks, util: util, ms: (kvStep / (BW * util) + red / BW) * 1e3 };
+}
+var none = attn(1), best = none;                     // split-K: try chunk counts, chunks of at least 256 tokens
+for (var s = 2; s &lt;= Math.min(256, Math.floor(T / 256)); s++) if (attn(s).ms &lt; best.ms) best = attn(s);</code></pre>
+  </details>
+</div>
+
+<p>At the default (Llama-3.1-8B, 16 requests at 8,192 tokens) the cache already outweighs the weights, 17.2 GB against 16.1 GB. Switch to the 70B model at 32,768 tokens and batch 1 with split-K off: attention takes about 52.9 ms on one SM, against 0.44 ms when split-K cuts the context into 128 chunks of 256 tokens, one per SM, plus the reduction. That 120× is a toy's ceiling; the Flash-Decoding blog measured up to 50× on real hardware. At batch 32 and 4,096 tokens the 70B model still has only 32 blocks per layer (one KV head per GPU), and split-K buys 3.9×; at batch 128 the gain is gone, and with the 8B model's 8 KV heads it is gone already at batch 32. Set the cache to FP8 and the attention bytes halve while its intensity doubles to 16: still far under the ridge, still bandwidth-bound, just with half the bytes.</p>
+
+<h2>6 · The kernels engines ship, and what they cannot fix</h2>
+
+<p>Serving engines do not pick "an attention kernel"; they route by phase and shape. The main families, dated where the date matters:</p>
+
+<table>
+<tr><th>kernel family</th><th>used for</th><th>what it adds</th></tr>
+<tr><td>FlashAttention-3</td><td>batches that mix prefill chunks and decodes (lesson 7): the vLLM V1 announcement (January 2025) named it for those; the backend actually chosen depends on GPU and features</td><td>Hopper asynchrony; paged KV; with an FP8 cache, queries are quantised to FP8 too</td></tr>
+<tr><td>FlashInfer</td><td>SGLang, vLLM, MLC-Engine</td><td>block-sparse paged and prefix-shared layouts, ragged batches, JIT-compiled variants, a load-balanced scheduler that works under CUDA graphs; MLA decode kernels</td></tr>
+<tr><td>FlashMLA</td><td>DeepSeek-style MLA decode</td><td>64-token pages; near the ridge (section 1). The September 2026 release dropped Hopper support, so its H800 numbers describe the 2025 release only.</td></tr>
+</table>
+
+<p>Read the choices as a chain of consequences, each a response to the bottleneck the previous one exposed. Attention dominates the bytes, so tile it and page the cache. Decode batches are ragged, so take offsets instead of padded tensors. Long contexts at small batch leave SMs idle, so split the keys. Quantised caches cut the bytes again, so the kernel must read FP8 directly. Once attention is fast, the small kernels around it (sampling, norms, RoPE, the grammar mask) and the CPU work of launching hundreds of kernels per step become visible on the timeline; fusing those and replaying the decode step as a CUDA graph is lesson 11, and applying a grammar mask is lesson 13.</p>
+
+<table>
+<tr><th>regime</th><th>bottleneck</th><th>the kernel's answer</th></tr>
+<tr><td>prefill, long prompt</td><td>score traffic, then tensor-core throughput</td><td>FlashAttention tiling: large win</td></tr>
+<tr><td>prefill, short prompt (T ≲ 256)</td><td>Q, K, V, O traffic and launch overhead</td><td>tiling is marginal</td></tr>
+<tr><td>decode, long context, small batch</td><td>idle SMs</td><td>split-K: large win</td></tr>
+<tr><td>decode, large batch</td><td>cache bandwidth</td><td>nothing in the kernel; only fewer bytes (lesson 3) or fewer reads</td></tr>
+</table>
+
+<p>The last row is the boundary of this lesson. A perfect decode kernel reads the cache at 3.35 TB/s and no faster. And the weights are read on every step regardless: 16 GB for Llama-3.1-8B, so a step can never be shorter than about 4.8 ms on one H100, whether it serves one request or a hundred.</p>
+
+<h2>Where this points next</h2>
+
+<p>That last fact is the bridge. With one request, a decode step reads 16 GB of weights to produce one token; with 64 requests, it reads the same 16 GB (plus their caches) to produce 64. The kernels in this lesson make each step as short as the bytes allow, but they cannot make a step serve more requests than are in it. Requests do not arrive together, and they do not finish together: one wants five tokens, another five hundred. A fast kernel is wasted if the GPU runs one request at a time; requests arrive and finish at different moments. Lesson 6 rebuilds the batch on every step so that each weight read is shared by as many requests as the cache can hold.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Decode attention reads every cached byte to do about <strong>H/K FLOPs per byte</strong> (4 for Llama-3.1-8B, 8 for the 70B), far under the H100's ridge of about 295, so it is <strong>bandwidth-bound at any batch</strong>; MLA's shared latent (about 242) is the exception. At prefill, naive attention writes and rereads the T × T scores: <strong>17.45 GB against 0.27 GB</strong> per layer at 8k tokens. FlashAttention's online softmax keeps scores on chip, exactly. At decode, one query row per request leaves SMs idle; <strong>split-K</strong> cuts the keys across thread blocks and merges with the same rescaling rule. Both read pages through the block table and take ragged batches without padding.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does batching raise the arithmetic intensity of the MLP GEMMs but not of decode attention? <em>(§1 — weights are shared by the batch; each request reads its own cache, so attention's intensity stays at H/K.)</em></li>
+<li>Derive the online-softmax update and say why it is exact. <em>(§3 — rescale old ℓ and O′ by exp(m − m<sub>new</sub>); it is the identity exp(x − m) = exp(x − m<sub>new</sub>)·exp(m<sub>new</sub> − m).)</em></li>
+<li>How many bytes does naive attention move for one 32-head layer at 8k tokens, and how many does a tiled kernel need? <em>(§2 — about 17.45 GB against 0.27 GB, 65×; the ratio is 1 + T/d, so the gap opens once T &gt; d.)</em></li>
+<li>Why can FlashAttention use less than 1% of a GPU at decode, and what fixes it? <em>(§4 — one thread block per request per KV head; split the context into chunks, compute partials with their log-sum-exp, reduce.)</em></li>
+<li>Llama-3.1-70B at tensor parallelism 8, 32 requests at 4,096 tokens: what bounds the decode rate? <em>(§1 — each GPU reads 17.6 GB of weights and 5.37 GB of cache per step, 6.87 ms at 3.35 TB/s: at most about 146 steps per second.)</em></li>
+<li>PagedAttention and FlashAttention: which changes the memory layout and which the kernel schedule, and do they conflict? <em>(§3, §5 — paging is layout, tiling is schedule; the kernel reads each tile through the block table.)</em></li>
+<li>Why did DeepSeek quote FlashMLA in both GB/s and TFLOPS? <em>(§1 — at about 242 FLOP per byte MLA decode sits near the ridge, so the kernel has to reach both limits; a GQA decode kernel is judged on bandwidth alone.)</em></li>
+<li>When does split-K stop paying? <em>(§4, widget — once batch × KV heads per GPU already fills the 132 SMs: for Llama-3.1-8B at batch 32 there are 256 blocks and nothing to gain; at TP 8 the 70B still gains 3.9× at batch 32.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/2205.14135">FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness</a> (Dao et al., 2022); <a href="https://arxiv.org/abs/2307.08691">FlashAttention-2</a> (Dao, 2023); <a href="https://arxiv.org/abs/2407.08608">FlashAttention-3</a> (Shah et al., 2024); <a href="https://crfm.stanford.edu/2023/10/12/flashdecoding.html">Flash-Decoding for long-context inference</a> (Stanford CRFM, 2023); <a href="https://arxiv.org/abs/2501.01005">FlashInfer: Efficient and Customizable Attention Engine for LLM Inference Serving</a> (MLSys 2025); <a href="https://github.com/deepseek-ai/FlashMLA">FlashMLA</a> and <a href="https://github.com/deepseek-ai/open-infra-index">DeepSeek open-infra index</a>; <a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2</a> (MLA); <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-01-27-v1-alpha-release.md">vLLM V1 announcement</a>; <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/quantization/quantized_kvcache.md">vLLM quantized KV cache docs</a>; <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>; <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a>, <a href="https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/">Hopper architecture in depth</a> and the <a href="https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html">Hopper tuning guide</a>.
+</div>
+
+<footer class="lesson-nav"><a href="04_paged_attention.html"><span class="dir">Previous</span><span class="ttl">04 · Paged attention</span></a><a class="next" href="06_continuous_batching.html"><span class="dir">Next</span><span class="ttl">06 · Continuous batching</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w05-canvas');
+  if (!cv) return;
+  var BW = 3.35e12, SMS = 132, RIDGE = 295;
+  var TS = [1024, 2048, 4096, 8192, 16384, 32768, 65536, 131072];
+  var BS = [1, 2, 4, 8, 16, 32, 64, 128, 256];
+  // weights from config shapes: per-layer 2D(D+2Kd) + 2D^2 + 6DF bytes, plus embedding and output matrices (vocab 128,256)
+  function wbytes(L, D, F, K, hd) { return L * (2 * D * (D + 2 * K * hd) + 2 * D * D + 6 * D * F) + 2 * 128256 * D * 2; }
+  var MODELS = {
+    '8b':  { L: 32, qh: 32, kvh: 8, hd: 128, weights: wbytes(32, 4096, 14336, 8, 128), gpus: 1 },
+    '70b': { L: 80, qh: 8,  kvh: 1, hd: 128, weights: wbytes(80, 8192, 28672, 8, 128) / 8, gpus: 8 }
+  };
+  function $(id) { return document.getElementById(id); }
+  function gb(x) { return (x / 1e9).toFixed(x < 1e10 ? 2 : 1) + ' GB'; }
+  function ms(x) { return x < 1 ? x.toFixed(2) + ' ms' : x.toFixed(1) + ' ms'; }
+  function model() {
+    var m = MODELS[$('w05-m').value] || MODELS['8b'];
+    var T = TS[+$('w05-t').value], B = BS[+$('w05-b').value], kvb = $('w05-kvd').value === 'fp8' ? 1 : 2;
+    var kvTok = 2 * m.L * m.kvh * m.hd * kvb, kvStep = B * T * kvTok;
+    var stepMs = (m.weights + kvStep) / BW * 1e3;
+    var inten = (4 * m.qh * m.hd) / (2 * m.kvh * m.hd * kvb);
+    function attn(s) {
+      var blocks = B * m.kvh * s, waves = Math.ceil(blocks / SMS), util = blocks / (SMS * waves);
+      var red = s > 1 ? m.L * B * m.qh * s * (m.hd + 1) * 4 * 2 : 0;
+      return { s: s, blocks: blocks, waves: waves, util: util, ms: (kvStep / (BW * util) + red / BW) * 1e3 };
+    }
+    var none = attn(1), sp = none, smax = Math.min(256, Math.max(1, Math.floor(T / 256)));
+    for (var s = 2; s <= smax; s++) { var a = attn(s); if (a.ms < sp.ms) sp = a; }
+    var cur = $('w05-s').value === 'none' ? none : sp;
+    return { m: m, T: T, B: B, kvb: kvb, kvStep: kvStep, stepMs: stepMs, inten: inten, none: none, sp: sp, cur: cur,
+             tps: B / stepMs * 1e3 * 1 };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 680, h = cv.clientHeight || 300;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(n, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(n) : ''; return (v && v.trim()) || fb; }
+  function draw(r) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), warm = '#d97706';
+    g.clearRect(0, 0, w, h);
+    g.font = '12px sans-serif'; g.textAlign = 'left';
+    // left: bytes per step
+    var LW = w * 0.5, L0 = 14, top = 24, barH = 34;
+    g.fillStyle = ink; g.fillText('HBM bytes per decode step (this GPU)', L0, 14);
+    var tot = r.m.weights + r.kvStep, scale = (LW - 40) / Math.max(tot, 1);
+    var wW = r.m.weights * scale, kW = r.kvStep * scale;
+    g.fillStyle = acc; g.fillRect(L0, top + 10, wW, barH);
+    g.fillStyle = warm; g.fillRect(L0 + wW, top + 10, kW, barH);
+    g.fillStyle = mute;
+    g.fillText('weights ' + gb(r.m.weights), L0, top + barH + 26);
+    g.fillText('cache ' + gb(r.kvStep), L0, top + barH + 42);
+    g.fillStyle = ink;
+    g.fillText('step ≥ ' + ms(r.stepMs) + ' at 3.35 TB/s', L0, top + barH + 64);
+    g.fillText(Math.round(r.tps).toLocaleString('en-US') + ' tokens/s ceiling for the replica', L0, top + barH + 80);
+    // intensity gauge (log scale 1..1000)
+    var gy = top + barH + 112, gx0 = L0, gw = LW - 40;
+    function lx(v) { return gx0 + Math.log(v) / Math.log(1000) * gw; }
+    g.strokeStyle = mute; g.beginPath(); g.moveTo(gx0, gy); g.lineTo(gx0 + gw, gy); g.stroke();
+    [1, 10, 100, 1000].forEach(function (v) { g.fillStyle = mute; g.fillRect(lx(v) - 0.5, gy - 4, 1, 8); g.fillText(String(v), lx(v) - 6, gy + 18); });
+    g.strokeStyle = '#dc2626'; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(lx(RIDGE), gy - 16); g.lineTo(lx(RIDGE), gy + 6); g.stroke(); g.setLineDash([]);
+    g.fillStyle = '#dc2626'; g.fillText('ridge ≈ 295', lx(RIDGE) - 70, gy - 20);
+    g.fillStyle = warm; g.beginPath(); g.arc(lx(r.inten), gy, 6, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = ink; g.fillText('attention: ' + r.inten.toFixed(0) + ' FLOP/byte', gx0, gy + 36);
+    // right: SM grid
+    var R0 = LW + 20, cols = 12, rows = 11, cell = Math.min((w - R0 - 14) / cols, (h - 90) / rows);
+    g.fillStyle = ink; g.fillText('132 SMs during attention (first wave)', R0, 14);
+    var busy = Math.min(SMS, r.cur.blocks);
+    for (var i = 0; i < SMS; i++) {
+      var cx = R0 + (i % cols) * cell, cy = top + Math.floor(i / cols) * cell;
+      g.fillStyle = i < busy ? acc : css('--bg-soft', '#e8ebf0');
+      g.fillRect(cx + 1, cy + 1, cell - 2, cell - 2);
+    }
+    var by = top + rows * cell + 18;
+    g.fillStyle = mute;
+    g.fillText(r.cur.blocks.toLocaleString('en-US') + ' blocks/layer · ' + r.cur.waves + ' wave' + (r.cur.waves > 1 ? 's' : '') + ' · ' + (100 * r.cur.util).toFixed(0) + '% busy', R0, by);
+    g.fillStyle = ink;
+    g.fillText('attention ' + ms(r.cur.ms) + (r.cur.s > 1 ? ' (' + r.cur.s + ' chunks each)' : ''), R0, by + 18);
+  }
+  function update() {
+    var r = model();
+    $('w05-t-v').textContent = String(r.T);
+    $('w05-b-v').textContent = String(r.B);
+    $('w05-kv').textContent = gb(r.kvStep);
+    $('w05-wt').textContent = gb(r.m.weights);
+    $('w05-step').textContent = ms(r.stepMs);
+    $('w05-int').textContent = r.inten.toFixed(0) + ' (ridge 295)';
+    $('w05-sm').textContent = Math.min(SMS, r.cur.blocks) + ' of 132';
+    $('w05-att').textContent = ms(r.cur.ms);
+    $('w05-x').textContent = (r.none.ms / r.sp.ms).toFixed(1) + '×';
+    draw(r);
+  }
+  ['w05-t', 'w05-b', 'w05-m', 'w05-s', 'w05-kvd'].forEach(function (id) {
+    $(id).addEventListener('input', update);
+    $(id).addEventListener('change', update);
+  });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

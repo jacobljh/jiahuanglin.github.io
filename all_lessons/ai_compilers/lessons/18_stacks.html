@@ -66,7 +66,60 @@
   <div class="stage"><span class="s-name">codegen</span><span class="s-body"><strong>Triton</strong> (GPU) / C++/OpenMP (CPU); autotune configs; cache (09–10)</span></div>
 </div>
 
-<p>The defining bet is <strong>JIT</strong>: nothing compiles until the function runs on real tensors, so Dynamo gets exact dtypes and shapes for free and can <em>graph-break back to eager</em> on anything it can't trace — the program never fails to run, it only fails to fully optimize. That is the Python-native niche: you keep arbitrary Python in the loop and lose only the unoptimizable slices. The cost is the flip side of the same coin — first-call latency (seconds to minutes under <code>max-autotune</code>), recompiles on shape changes (lesson 11), and a speedup that silently erodes if a stray <code>print</code> or numpy call inserts a graph break. Inductor's deliberate choice to emit <strong>Triton rather than raw CUDA</strong> (lesson 09) trades a few points of peak for portability and a tiny codegen surface. For serving, the same stack has an AOT escape hatch — <code>torch.export</code> → <strong>AOTInductor</strong> emits a Python-free <code>.so</code>, and <code>mode="reduce-overhead"</code> wraps the launch sequence in a CUDA graph — both squarely <a href="16_runtime.html">lesson 16</a>'s runtime concerns. The full mechanics of Dynamo/AOTAutograd/Inductor and how to read graph breaks live in <a href="../../gpu_kernels/23_torch_compile.html">gpu_kernels · 23 torch.compile</a>; functionalization and the fwd/bwd partitioner are <a href="12_autodiff.html">lesson 12</a>, the fusion grouping it does is <a href="05_fusion.html">lesson 05</a>.</p>
+<p>The defining bet is <strong>JIT</strong>: nothing compiles until the function runs on real tensors, so Dynamo gets exact dtypes and shapes for free and can <em>graph-break back to eager</em> on anything it can't trace — the program never fails to run, it only fails to fully optimize. That is the Python-native niche: you keep arbitrary Python in the loop and lose only the unoptimizable slices. The cost is the flip side of the same coin — first-call latency (seconds to minutes under <code>max-autotune</code>), recompiles on shape changes (lesson 11), and a speedup that silently erodes if a stray <code>print</code> or numpy call inserts a graph break. Inductor's deliberate choice to emit <strong>Triton rather than raw CUDA</strong> (lesson 09) trades a few points of peak for portability and a tiny codegen surface. For serving, the same stack has an AOT escape hatch — <code>torch.export</code> → <strong>AOTInductor</strong> emits a Python-free <code>.so</code>, and <code>mode="reduce-overhead"</code> wraps the launch sequence in a CUDA graph — both squarely <a href="16_runtime.html">lesson 16</a>'s runtime concerns. Capture and graph breaks are <a href="02_capture.html">lesson 02</a>, recompiles are <a href="11_dynamic_shapes.html">lesson 11</a>, reading the logs is <a href="17_debugging.html">lesson 17</a>; functionalization and the fwd/bwd partitioner are <a href="12_autodiff.html">lesson 12</a>, the fusion grouping it does is <a href="05_fusion.html">lesson 05</a>.</p>
+
+<h3 id="torch-compile-practice">torch.compile in practice</h3>
+
+<p>The pipeline above is what runs; this is how you drive it. One call wraps a model, and the first calls compile while later ones replay:</p>
+
+<pre><code>model = torch.compile(model)        # mode="default": Dynamo → AOTAutograd → Inductor
+for batch in loader:
+    loss = loss_fn(model(batch["x"]), batch["y"])   # first call(s): compile; then cached
+    loss.backward()                                  # the backward graph is compiled too
+    opt.step(); opt.zero_grad()</code></pre>
+
+<table class="trade-table">
+  <thead><tr><th>Mode</th><th>What it adds</th><th>Use it when</th></tr></thead>
+  <tbody>
+    <tr><td><code>"default"</code></td><td>Capture, fusion, memory planning, Triton codegen</td><td>First try, training and inference</td></tr>
+    <tr><td><code>"reduce-overhead"</code></td><td>Default plus CUDA-graph capture of the compiled region (<a href="16_runtime.html#cuda-graphs">lesson 16 §4</a>)</td><td>Launch-bound work: small-batch decode, many small kernels, stable shapes</td></tr>
+    <tr><td><code>"max-autotune"</code></td><td>Benchmarks Triton GEMM/conv templates against the vendor library and more kernel configs (lesson 10); also enables CUDA graphs</td><td>Long runs that can pay minutes of compile time</td></tr>
+    <tr><td><code>"max-autotune-no-cudagraphs"</code></td><td>The autotuning without the CUDA graphs</td><td>Shapes too varied to capture, or code that breaks CUDA-graph rules</td></tr>
+  </tbody>
+</table>
+
+<p><strong>What gets fused, and what doesn't.</strong> Pointwise chains (residual add, activation, scale) become one Triton kernel; pointwise plus a reduction (a norm, a softmax) usually does too. Matmuls stay calls into cuBLAS unless <code>max-autotune</code> picks a Triton template, with pointwise epilogues fused after them where Inductor can. Attention through <code>scaled_dot_product_attention</code> is routed to a FlashAttention-style backend, not regenerated. A custom op registered with <code>torch.library.custom_op</code> is opaque: nothing fuses across it (<a href="14_op_coverage.html">lesson 14</a>). An op Inductor has no lowering for runs as an ATen <em>fallback</em> kernel: no graph break and still correct, but every fusion stops at its edges — <code>TORCH_LOGS="output_code"</code> shows the generated module, fallbacks included.</p>
+
+<p><strong>The three ways a compile win disappears.</strong> Graph breaks cut the region into small graphs and bring the Python tax back (lesson 02). Recompiles fire on every new shape, dtype or guard failure, up to <code>torch._dynamo.config.recompile_limit</code> (default 8 per frame; older releases call it <code>cache_size_limit</code>), after which that frame runs eager (lesson 11). Fallbacks, above, quietly un-fuse. Under <code>reduce-overhead</code> a fourth appears: each distinct shape records its own CUDA graph, so unbucketed shapes mean a stream of new recordings and the memory each one pins.</p>
+
+<p><strong>Compile cost and the cache.</strong> The first call for each new shape compiles synchronously — seconds, minutes under <code>max-autotune</code>. Inductor keeps compiled artifacts on disk (by default in the system temp directory under <code>torchinductor_&lt;user&gt;</code>; <code>TORCHINDUCTOR_CACHE_DIR</code> moves it), so a restart reloads rather than recompiles. A latency-sensitive service still warms up on representative shapes before taking traffic, because a cold cache after a rolling restart or a version bump means the first requests pay the compile.</p>
+
+<p><strong>Verify the win; don't assume it.</strong> Three checks: the outputs match eager at a dtype-appropriate tolerance; the profiler shows fewer kernels per step, not just a different wall clock; and the timing is steady-state, with the compile iterations thrown away:</p>
+
+<pre><code>def bench(fn, iters=100):
+    for _ in range(10): fn()                    # warmup, including the compile
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(iters): fn()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t0) / iters * 1e3   # ms per call
+
+eager_ms    = bench(lambda: model(x))
+compiled    = torch.compile(model)
+compiled_ms = bench(lambda: compiled(x))</code></pre>
+
+<p>A speedup of about 1.0× usually means one of: many recompiles (<code>TORCH_LOGS="recompiles"</code>), many graph breaks (<code>TORCH_LOGS="graph_breaks"</code> or <code>torch._dynamo.explain</code>), or a model whose time was already in library GEMMs and attention, where there was little left to fuse (lesson 17 walks the full triage).</p>
+
+<table class="trade-table">
+  <thead><tr><th>Situation</th><th>Reach for</th><th>Why</th></tr></thead>
+  <tbody>
+    <tr><td>Long pointwise chain (norm + residual + activation)</td><td><code>torch.compile</code></td><td>Inductor fuses this pattern for free</td></tr>
+    <tr><td>Many small kernels, stable shapes</td><td><code>torch.compile</code>, <code>reduce-overhead</code></td><td>CUDA graphs remove the launch tax</td></tr>
+    <tr><td>A novel layer PyTorch has no op for</td><td>Hand-written Triton, registered as a custom op</td><td>Inductor cannot fuse what it cannot see (<a href="../../triton_kernels/lessons/index.html">Triton track</a>)</td></tr>
+    <tr><td>Fusion across a matmul at FlashAttention quality; tight numerics in a backward</td><td>Hand-written Triton or CUDA with an explicit <code>autograd.Function</code></td><td>You control tiling and numerics (<a href="../../gpu_kernels/25_backward_as_kernel_chain.html">gpu_kernels 25–28</a>)</td></tr>
+    <tr><td>Very dynamic shapes</td><td>Eager, or compile with dynamic dims marked</td><td>Recompile cost can swamp the win</td></tr>
+  </tbody>
+</table>
 
 <h2>3 · XLA / HLO — AOT, whole-program</h2>
 
@@ -123,6 +176,8 @@
 </div>
 
 <p>TensorRT is the most specialized row and it makes the abstraction↔specialization trade (the motif from lessons 03–09) maximally extreme: it gives up <em>everything</em> portable — no training, no other vendor, a closed engine you can't introspect — to buy peak inference speed on the exact GPU you built for. Its "autotuning" (the <em>tactic selection</em> in the build phase) is lesson 10 in spirit but draws from a library of NVIDIA's own hand-written kernels rather than generating Triton, which is why it often beats open compilers on peak but only on NVIDIA. Two passes are distinctively its own emphasis: aggressive layer/tensor fusion tuned for NVIDIA's kernels, and <strong>precision calibration</strong> — folding INT8/FP8 quantization into the build with a calibration dataset (exactly <a href="15_quantization.html">lesson 15</a>'s PTQ, made vendor-native), which the general-purpose compilers treat more cautiously. Its serialized <strong>engine</strong> plus an <em>execution context</em> that owns the buffers and dispatches the layers is its <a href="16_runtime.html">lesson-16</a> runtime, baked into one artifact. The engine is shape-specialized (it bakes in optimization profiles for shape ranges — lesson 11's bucketing made vendor-native). Verdict: when the job is "lowest-latency inference of a frozen model on NVIDIA," it is usually the fastest; for anything else (training, portability, openness) it is the wrong tool by design.</p>
+
+<p>For LLMs the row grows a serving layer: <strong>TensorRT-LLM</strong> builds transformer-specific engines straight from Hugging Face-style checkpoints (no ONNX step) and wraps them in the machinery a decode server needs — attention kernels for multi-head, grouped-query and multi-query attention, a paged KV cache, in-flight (continuous) batching, FP8/INT8/INT4 quantization paths, and speculative decoding. Recent releases also offer a PyTorch-based backend next to the engine path. Its place in the stack is the same as TensorRT's: the most NVIDIA-specific, least portable, and usually fastest option for a frozen model; the open alternatives are the serving engines of <a href="../../llm_serving/index.html">vLLM · lessons</a>.</p>
 
 <h2>7 · The Rosetta table</h2>
 

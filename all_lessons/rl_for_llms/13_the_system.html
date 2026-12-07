@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="RL for LLMs lesson 13: the parts of an RL post-training system (rollout engine, reward workers, reference and trainer, weight sync, controller), the record they fill in, and where to put them on GPUs: colocated and time-shared, or split into pools.">
+<title>13 · The system | RL for LLMs, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">RL for LLMs</a><span class="crumb">/</span><span class="crumb">13 · The system</span><span class="step-pill">lesson 13 / 20</span></div></header>
+<main>
+
+<h1>The system</h1>
+<p class="subtitle">Twelve lessons settled what to compute: sample groups of answers, score them, turn the scores into advantages, take a clipped step. Running it needs a generation engine that samples like a server, a training engine that steps like a pretraining job, and a way to keep one set of weights in both. This lesson names the parts, the record they pass along, and the first systems decision: whether the two engines share GPUs and take turns, or live in separate pools.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>An RL system is a loop over five roles (rollout engine, reward workers, reference and trainer, weight sync, controller) that fill in one record per sampled answer. The roles have opposite hardware shapes: generation is forward-only and limited by memory; training is forward-and-backward and limited by arithmetic. The placement choice follows from one inequality: if the loop is synchronous and work scales with GPUs, sharing all GPUs and taking turns never leaves a GPU idle, while splitting into pools always does. That is why verl, Kimi and GLM-4.5's reasoning RL colocate, and why splitting only pays once generation and training are allowed to overlap.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 12</b>The algorithm is settled; running it means a generation engine and a training engine sharing one set of weights.</span>
+  <span class="this"><b>This step</b>Lay out the parts (rollout engine, reward workers, reference and trainer, weight sync, controller) and place them on GPUs: colocated and time-shared, or split into pools.</span>
+  <span><b>Forces 14</b>Rollout takes most of the wall-clock, and its cost is the cost of serving: memory, batching and the long tail.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Write the controller's loop in seven calls. (2) Follow the record each part fills in, and the one field that must not be recomputed at the wrong time. (3) Compare the two engines and see why they cannot be the same program. (4) Open up weight sync. (5) Place the parts on eight GPUs, colocated or split, using measured step-time shares, and derive why a synchronous split always idles. (6) Shard inside each pool and choose a layout.
+</div>
+
+<h2>1 · The loop in seven calls</h2>
+
+<p>Every open framework (verl, OpenRLHF, NeMo RL, TRL, slime) runs the same loop at its core. They differ in where each call runs (which process, which GPUs) and how data moves between calls (Ray actors, NCCL collectives, shared memory), not in what the loop does. Written as one function:</p>
+
+<pre><code>def step(self):
+    trajs = self.rollout.generate(prompts, K)          # 1 sample K answers per prompt, keep each token's log-prob
+    self.rewards.score(trajs)                          # 2 verifier, unit tests or reward model fill traj.reward
+    self.reference.score(trajs)                        # 3 frozen model fills ref_logp (if the recipe keeps a KL term)
+    self.algorithm.compute_advantages(groups(trajs))   # 4 group baseline, normalisation: fills traj.advantage
+    trajs = [t for t in trajs if not t.degenerate]     #   drop groups whose rewards are all equal
+    batch = collate(trajs)                             # 5 response-local tensors -> padded or packed batch
+    metrics = self.trainer.train_step(batch, self.algorithm.compute_loss)  # 6 forward, backward, optimizer step
+    self.syncer.sync(self.trainer, self.rollout)       # 7 push the new weights to the rollout engine
+    return metrics</code></pre>
+
+<p>The <strong>controller</strong> is the code that holds a reference to every role and calls them in order. In production it is a small driver that dispatches to Ray actors; in a single-process toy it is a class with a <code>step()</code> method. Same interface either way. What it never does is as important as what it does: it never touches parameters (trainer and syncer do), never computes a reward (reward workers), never sees a logit or log-probability (rollout, reference, trainer, algorithm), and never knows which algorithm or task is running. When something breaks, the fault is in one role's file, not smeared across the orchestrator. The outer loop adds only scheduling: stop after a wall-time or step budget, evaluate on a held-out set every N steps, checkpoint every M steps.</p>
+
+<p>The one decision the controller makes about data is the <strong>degenerate-group skip</strong>. If every answer in a group got the same reward, the group-relative advantage of every token is zero (lesson 3), and training on it adds only noise to Adam's moment estimates. The chance that a group of K is all-pass or all-fail at pass rate p is p<sup>K</sup> + (1 − p)<sup>K</sup>: negligible at p = 0.5 with K = 16 (about 3 × 10<sup>−5</sup>), but 18.5% at p = 0.9 and 44% at p = 0.95. Real systems filter at batch level and refill the batch (DAPO's dynamic sampling, <a href="05_fixing_grpo.html">lesson 5</a>); <a href="10_the_prompt_set.html">lesson 10</a> keeps such prompts out of the set in the first place.</p>
+
+<h2>2 · The record each part fills in</h2>
+
+<p>The roles communicate through one record per sampled answer. Reading the table top to bottom is reading the loop:</p>
+
+<table>
+<tr><th>field</th><th>filled by</th><th>shape</th></tr>
+<tr><td><code>prompt_ids</code>, <code>response_ids</code></td><td>rollout engine</td><td>token lists</td></tr>
+<tr><td><code>response_mask</code></td><td>rollout engine</td><td>1 for tokens the model wrote, 0 for padding and (in multi-turn episodes, lesson 18) tool output</td></tr>
+<tr><td><code>old_logp</code></td><td>the policy that sampled, before any update</td><td>one log-probability per response token</td></tr>
+<tr><td><code>reward</code></td><td>reward workers</td><td>one scalar per answer (lessons 7–8)</td></tr>
+<tr><td><code>ref_logp</code></td><td>reference model</td><td>one per token; absent when the recipe has no KL term</td></tr>
+<tr><td><code>advantage</code></td><td>algorithm</td><td>one per answer, broadcast to its tokens</td></tr>
+<tr><td><code>new_logp</code></td><td>trainer's forward pass</td><td>one per token; the only field gradients flow through</td></tr>
+</table>
+
+<p><strong>The algorithm is a plugin with two methods.</strong> <code>compute_advantages(groups)</code> writes the advantage field; <code>compute_loss(batch, new_logp)</code> returns a scalar. Everything that differs between REINFORCE, PPO, GRPO, RLOO, Dr. GRPO, DAPO, GSPO and CISPO lives behind those two calls (lessons 2–6): what the advantage is (raw reward, minus the group mean, divided by the group spread, leave-one-out) and how the loss uses it (plain A · log π, a clipped ratio, symmetric or asymmetric clip, token or sequence averaging). The rollout engine and the trainer never learn which one is running. The shared skeleton is short:</p>
+
+<pre><code>ratio  = exp(new_logp - batch.old_logp)                   # per token
+pg_tok = -min(ratio * A, clip(ratio, 1 - eps_lo, 1 + eps_hi) * A)   # the algorithm-specific line
+loss   = masked_mean(pg_tok, mask)                         # token-level averaging (lesson 5)
+if beta &gt; 0:                                               # many 2025 recipes drop it: DAPO, CISPO, GLM-4.5
+    loss += beta * masked_mean(kl_estimate(new_logp, ref_logp), mask)   # lesson 4</code></pre>
+
+<p><strong>Three forward passes over the same tokens.</strong> The rollout engine computes a log-probability for every token it samples (it needed the distribution to sample). The reference computes <code>ref_logp</code>, without gradients. The trainer computes <code>new_logp</code> with gradients. Three model copies running forward over nearly the same tokens is why RL post-training is expensive, and why systems work hard not to add a fourth: record at sampling time, batch the reference pass, share the trainer's forward across gradient-accumulation chunks.</p>
+
+<div class="callout bad"><div class="label">The field that must not be recomputed late</div>
+The PPO ratio's denominator must be the probability under the policy that <em>produced</em> the data. If <code>old_logp</code> is recomputed with the trainer's weights <em>after</em> it has taken an optimizer step, the ratio is π<sub>θ</sub>/π<sub>θ</sub> = 1 on every token: the clip never fires, the loss curve looks healthy, and the algorithm has silently become unclipped REINFORCE. Two safe choices exist. Keep the log-probabilities the sampler recorded, or recompute them with the trainer's weights <em>before</em> the first update of the batch, which many frameworks do so that the numerator and denominator come from the same kernels. Even then the samples came from the rollout engine, whose numerics differ from the trainer's; lesson 17 measures that gap. A related bug: sample from one distribution and score under another, most often because the sampling temperature is applied in one path and not the other. Sample from exactly the distribution you will score.
+</div>
+
+<h2>3 · Two engines with opposite shapes</h2>
+
+<p>Rollout and training both "run the Transformer", and that is where the resemblance ends:</p>
+
+<table>
+<tr><th></th><th>rollout engine</th><th>trainer</th></tr>
+<tr><td>work</td><td>forward only, one new token per sequence per step</td><td>forward and backward over whole sequences at once</td></tr>
+<tr><td>bound by</td><td>memory bandwidth: every step rereads the weights and each sequence's KV cache</td><td>arithmetic: big matrix multiplies</td></tr>
+<tr><td>memory goes to</td><td>weights (2 bytes per parameter in BF16) and the KV cache</td><td>weights, gradients, optimizer state (16 bytes per parameter for mixed-precision Adam, lesson 14) and activations</td></tr>
+<tr><td>parallelism that fits</td><td>tensor parallelism inside a replica, many replicas</td><td>FSDP / ZeRO-3, tensor, pipeline and sequence parallelism</td></tr>
+<tr><td>batch</td><td>hundreds of sequences in flight, each finishing at its own time</td><td>a fixed batch of known sequences, packed or padded</td></tr>
+<tr><td>precision</td><td>BF16, often FP8 or INT8 weights</td><td>BF16 compute with FP32 master weights and Adam moments</td></tr>
+<tr><td>built on</td><td>vLLM, SGLang</td><td>FSDP, DeepSpeed, Megatron</td></tr>
+</table>
+
+<p>One program cannot be good at both, which is why every framework pairs an inference engine with a training engine. The <strong>trainer</strong> is the smaller of the two in code and the larger in responsibility: it is the only place <code>backward()</code> is called. It runs one forward pass with gradients, hands the log-probabilities to the algorithm's loss, calls backward, clips the gradient norm (1.0 is a common value), and steps the optimizer. Because the loss arrives as a callable, the trainer is algorithm-agnostic, and every wrapper a production stack needs (mixed precision, FSDP, activation checkpointing) wraps one forward call instead of every place an algorithm might touch the model. When the batch does not fit in memory, the trainer accumulates gradients over micro-batches and steps once.</p>
+
+<p>Two optimizer settings recur and are worth understanding rather than copying. A second-moment decay of β<sub>2</sub> = 0.95 instead of 0.999 makes Adam forget a spiky gradient faster; InstructGPT and MiniMax-M1 both used it. Weight decay is a design choice: one argument for zero is that the KL anchor works on output distributions and cannot see a slow shrink of the parameters, but AdamW with its usual decay is common in published recipes (MiniMax-M1 uses AdamW), so treat neither as a rule.</p>
+
+<h2>4 · Weight sync: one set of weights in two engines</h2>
+
+<p>After the trainer steps, the two copies disagree. If the rollout engine samples the next batch without an update, it samples from last step's policy and the loop learns nothing new:</p>
+
+<pre><code>step 0:  rollout = trainer = pi_0          initial sync
+         sample, score, update             trainer -&gt; pi_1, rollout still pi_0
+sync:    rollout &lt;- trainer                rollout = trainer = pi_1
+step 1:  sample, score, update ...</code></pre>
+
+<p>In a single process the sync is a two-line parameter copy. In production the trainer's weights are sharded by FSDP or Megatron and the rollout engine wants them in its own tensor-parallel layout, possibly in fewer bits, so "sync" becomes five operations:</p>
+
+<ol>
+<li><strong>Gather</strong> each parameter from its training shards.</li>
+<li><strong>Cast</strong> to the rollout precision. slime, GLM-4.5's framework, trains in BF16 and quantises block-wise to FP8 online at every policy update.</li>
+<li><strong>Reshard</strong> into the rollout engine's tensor-parallel layout.</li>
+<li><strong>Transfer</strong>: a local copy when the engines share GPUs, a broadcast over NVLink or the network when they do not.</li>
+<li><strong>Invalidate</strong> anything the rollout engine cached under the old weights, such as prefix-cache entries; their keys and values were computed by a policy that no longer exists.</li>
+</ol>
+
+<p>The cost is set by bytes and links. A 70B model in BF16 is 140 GB: about 0.3 s over H100 NVLink at about 450 GB/s per direction, 2.8 s through one 50 GB/s InfiniBand NIC, 0.35 s if eight NICs share the load. The largest published anchor is Kimi K2: a distributed checkpoint engine broadcasts the full parameter set, each inference worker keeps only its shard, and a full update of the 1-trillion-parameter model finishes in under 30 seconds. At two bytes for each of its 1.04 trillion parameters that is about 2.1 TB, so at least 69 GB/s in aggregate.</p>
+
+<p>Sync bugs are dangerous because they look healthy. If new weights silently fail to arrive, the loss still goes down and the reward stays flat instead of crashing. The canary is the PPO clip fraction: in Cohere's RLHF runs the clip was active on average less than 5% of the time per batch, so a fraction that climbs well above that says the sampling policy is drifting from the trainer's. The structural fix is to stamp every trajectory with the version of the weights that produced it, so the trainer can always tell how old its data is (lesson 16 builds on exactly this tag). Making sync its own role, with one call <code>syncer.sync(trainer, rollout)</code>, is what lets the same controller drive an in-process copy, an RPC between Ray actors, or a multi-node broadcast without changing a line.</p>
+
+<h2>5 · Placement: share the GPUs or split them</h2>
+
+<p>The engines must live somewhere. Two answers are in production use.</p>
+
+<p><strong>Colocated, time-shared.</strong> Both engines live on the same GPUs and take turns: generate, then train, then generate with the new weights. HybridFlow, the design behind verl, does this with its 3D-HybridEngine, which reshards the actor between its training and generation layouts on the same GPUs with "zero memory redundancy". Kimi k1.5 runs Megatron training and vLLM inference side by side on the same nodes, with a checkpoint engine moving the weights; Kimi K2 keeps the colocated design. GLM-4.5 used colocated synchronous RL for its reasoning RL. The price is memory juggling: while one engine runs, the other must get out of the way. vLLM's sleep mode exists for this: level 1 offloads the weights to CPU memory and discards the KV cache; level 2 discards both, which vLLM's documentation suggests for an RLHF weight update. Sync, in exchange, becomes a local reshard.</p>
+
+<p><strong>Split into pools.</strong> A rollout pool runs the inference engine at its preferred layout; a trainer pool runs the training engine at its own; a communicator joins them for weight broadcasts and a buffer carries trajectories the other way. In HybridFlow's comparison OpenRLHF places models on separate devices in this way (it also offers a colocated hybrid engine); slime supports a disaggregated mode, and GLM-4.5 used it, asynchronously, for agentic software-engineering RL. Each engine gets hardware tuned for it and neither has to evict the other.</p>
+
+<p>Which is faster? Take G GPUs and suppose work scales perfectly with GPU count. Let a step need W<sub>R</sub> GPU-seconds of generation and W<sub>T</sub> of training. Colocated, all G GPUs do both in turn: step = (W<sub>R</sub> + W<sub>T</sub>)/G, and no GPU is ever idle. Split, with g GPUs generating and G − g training, a <em>synchronous</em> loop still runs the phases one after the other, because the next batch must be sampled from the weights this step produces:</p>
+
+<p class="math block">step<sub>split</sub> = W<sub>R</sub>/g + W<sub>T</sub>/(G − g)  ≥  (√W<sub>R</sub> + √W<sub>T</sub>)² / G  ≥  (W<sub>R</sub> + W<sub>T</sub>) / G = step<sub>colocated</sub></p>
+
+<p>The middle bound is the minimum over g (set the derivative to zero: g/(G − g) = √(W<sub>R</sub>/W<sub>T</sub>)). The inequality is strict whenever both phases have work: in a synchronous split, each pool waits while the other works. With Seer's measured shares of a synchronous step for Moonlight (84% rollout, 14% training, 2% weight update) on eight GPUs, the best split puts 6 GPUs on rollout and the step takes 170 units against the colocated loop's 100: only 58% of GPU-time is busy. The widget lets you try all g and the other two measured workloads.</p>
+
+<div class="widget" id="w13">
+  <div class="title">Eight GPUs, three placements</div>
+  <div class="hint">Each block is eight GPUs over two steps (lanes are GPUs, time runs right). Blue is generation, green is training, orange is the weight update, grey hatched is the switch between engines when they share GPUs, white is idle. The workloads are Seer's measured shares of a synchronous step; work is assumed to scale perfectly with GPU count, which favours no placement. The third block shows what a split could do if training were allowed to overlap generation, which needs older samples (lessons 15–16).</div>
+  <div class="controls">
+    <label class="inline">GPUs in the rollout pool <input type="range" id="w13-g" min="1" max="7" step="1" value="5"> <span class="val" id="w13-g-v">5</span></label>
+    <label class="inline">workload <select id="w13-w"><option value="moonlight" selected>Moonlight 84 / 14 / 2</option><option value="qwen72">Qwen2-VL-72B 63 / 31 / 6</option><option value="k2">Kimi K2 87 / 10 / 3</option></select></label>
+    <label class="inline">switch cost when colocated <input type="range" id="w13-s" min="0" max="20" step="1" value="5"> <span class="val" id="w13-s-v">5</span></label>
+  </div>
+  <canvas id="w13-canvas" style="height:360px" aria-label="Three GPU timelines for colocated, split synchronous and split overlapped placements"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">colocated step</div><div class="v" id="w13-c">—</div></div>
+    <div class="metric"><div class="k">split, synchronous</div><div class="v" id="w13-y">—</div></div>
+    <div class="metric"><div class="k">split, overlapped</div><div class="v" id="w13-o">—</div></div>
+    <div class="metric"><div class="k">GPU busy: colocated / split sync</div><div class="v" id="w13-u">—</div></div>
+    <div class="metric"><div class="k">best g, synchronous</div><div class="v" id="w13-b">—</div></div>
+    <div class="metric"><div class="k">best g, overlapped</div><div class="v" id="w13-bo">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// shares of one synchronous step on G GPUs (Seer): rollout r, training t, weight update u (sum 100)
+var G = 8;
+function colocated(p, sw)  { return p.r + p.t + p.u + sw; }          // all GPUs, phases in turn, plus engine switches
+function splitSync(p, g)   { return p.r * G / g + p.t * G / (G - g) + p.u; }   // pools take turns: next batch needs new weights
+function splitOverlap(p, g){ return Math.max(p.r * G / g, p.t * G / (G - g)) + p.u; }  // only if samples may be one version old
+function busy(p, step)     { return (p.r + p.t) / step; }            // useful GPU-time / total GPU-time
+// best pool size: try every g
+for (var g = 1, best = 1; g &lt; G; g++) if (splitSync(p, g) &lt; splitSync(p, best)) best = g;</code></pre>
+  </details>
+</div>
+
+<p>Read the three blocks at the defaults (Moonlight, g = 5, switch cost 5). Colocated takes 105 units with the switch included. The synchronous split takes 174: the five rollout GPUs work 134 units while the trainer pool idles, then the three trainer GPUs work 37 units while the rollout pool idles. Only 56% of GPU-time is busy, against 93% colocated. Even the overlapped split, which needs training on samples one version old, takes 136 at g = 5 and 114 at its best g, still slower than colocating. Switch to Qwen2-VL-72B, whose training share is larger: the overlapped split at g = 5 takes 107, so it beats colocation once switching costs more than about 7 units per step. That is the whole case for splitting, and it has four parts:</p>
+
+<ul>
+<li><strong>Overlap.</strong> A split only pays when generation and training run at the same time, which means training on samples from an older policy. Lessons 15 and 16 price that.</li>
+<li><strong>Switching and memory.</strong> Offloading weights and optimizer state, dropping and rebuilding the KV cache, and resharding cost time at every phase change, and both engines' memory must fit on the same GPUs (lesson 14 shows when it does not).</li>
+<li><strong>Different hardware or parallelism.</strong> The rollout pool can use cheaper inference GPUs or a layout the trainer cannot share.</li>
+<li><strong>Slow environments.</strong> When an episode waits on sandboxes or tools (lesson 18), a colocated loop leaves its trainer GPUs holding memory while nothing computes. GLM-4.5 split exactly there.</li>
+</ul>
+
+<p>Two old claims do not survive this. Colocation is not a setting for small models and demos: verl's design, Kimi's trillion-parameter K2 and GLM-4.5's reasoning RL all colocate. And splitting is not verl's default; verl's fully asynchronous and one-step-off trainers are recipes, kept since November 2026 in a separate verl-recipe repository. The published speed-up for going asynchronous is AReaL's: a training speed-up of up to 2.77× over synchronous systems, bought with the staleness lesson 16 manages.</p>
+
+<h2>6 · Inside each pool, and choosing a layout</h2>
+
+<p>Whatever the placement, each engine is itself parallel. In the trainer: <strong>data parallelism</strong> keeps a full copy per GPU and all-reduces gradients (memory per GPU unchanged); <strong>FSDP / ZeRO-3</strong> shards parameters, gradients and optimizer state across the data-parallel group and all-gathers each layer's weights when needed, so memory per GPU falls about as 1/N at the cost of extra collectives; <strong>tensor parallelism</strong> splits each matrix multiply across GPUs and adds collectives inside every layer; <strong>pipeline parallelism</strong> puts layers on different GPUs and pays a fill-and-drain bubble. Large training jobs combine them with sequence parallelism; <a href="../cs336/lessons/09_model_parallel.html">cs336 · 09</a> derives each. In the rollout engine, tensor parallelism inside a replica and many replicas side by side is the usual shape (the serving view is in <a href="../llm_serving/14_parallel_inference.html">LLM Serving · 14</a>).</p>
+
+<p>Above the pools sits the orchestration. One style is SPMD: one process per GPU, every rank running the same program and meeting at collectives, as in Megatron. It is tight and fast but rigid when different roles need different programs. The other is a central driver sending calls to Ray actors grouped into pools; OpenRLHF is built on Ray, and HybridFlow combines the two: a single controller expresses the dataflow between roles, while each role runs as multi-controller SPMD workers inside.</p>
+
+<table>
+<tr><th>situation</th><th>first choice</th><th>why</th></tr>
+<tr><td>reasoning RL with a fast verifier, weights and optimizer state fit on the cluster</td><td>colocated, synchronous</td><td>no idle pool, sync is a local reshard; the production choice of verl, Kimi and GLM-4.5's reasoning RL</td></tr>
+<tr><td>engine switching is expensive, or training and generation need different hardware</td><td>split pools, overlapped</td><td>overlap recovers the idle pool; needs bounded staleness (lesson 16)</td></tr>
+<tr><td>long agentic episodes waiting on environments</td><td>split, asynchronous</td><td>generation should never wait for training and training never for a slow episode; GLM-4.5's agentic RL</td></tr>
+<tr><td>evaluation only</td><td>inference engine alone</td><td>no trainer, no sync</td></tr>
+</table>
+
+<h2>Where this points next</h2>
+
+<p>The system now has parts, a record, a sync step and a placement. Seer's measurements of synchronous steps put generation at 84% of the step for Moonlight, 87% for Kimi K2 and 63% for Qwen2-VL-72B, and the OpenRLHF authors report inference "often" above 90% of RLHF runtime. Whatever the placement, generation is the term to attack, and a generation engine is a serving engine: its speed is set by how many sequences fit in memory at once, how well they are batched, and how long the slowest one takes. Rollout takes most of the wall-clock, and its cost is the cost of serving: memory, batching and the long tail. Lesson 14 prices each.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+An RL system is a <strong>seven-call loop</strong> over a rollout engine, reward workers, reference and trainer, weight sync and a controller that sees none of the numbers. The parts fill one record per answer; the sampling log-probabilities must come from the policy that sampled, before any update. The engines have <strong>opposite shapes</strong> (memory-bound generation, compute-bound training), so they are different programs that must share one set of weights. With a synchronous loop and perfect scaling, <strong>colocating never idles and splitting always does</strong>: W<sub>R</sub>/g + W<sub>T</sub>/(G − g) ≥ (W<sub>R</sub> + W<sub>T</sub>)/G. Splitting pays only with overlap, expensive switching, different hardware or slow environments.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Write the controller's loop. Which roles does it call, and what does it never see? <em>(§1 — generate, score, reference, advantages, filter, train, sync; it never touches parameters, logits, rewards or the algorithm's identity.)</em></li>
+<li>What goes wrong if <code>old_logp</code> is recomputed after the optimizer step? <em>(§2 — the ratio is 1 everywhere, the clip never fires, and PPO silently becomes unclipped REINFORCE.)</em></li>
+<li>Why does an RL system need two engines instead of one? <em>(§3 — generation is forward-only and memory-bound with a KV cache; training is forward-backward, compute-bound, with optimizer state; they want different parallelism, precision and batching.)</em></li>
+<li>List the steps of a production weight sync and the dominant cost for a 70B model. <em>(§4 — gather, cast, reshard, transfer, invalidate; moving 140 GB, about 2.8 s through one 50 GB/s NIC; Kimi K2 updates 1T parameters in under 30 s.)</em></li>
+<li>Prove that a synchronous split into pools is never faster than colocation under perfect scaling. <em>(§5 — W<sub>R</sub>/g + W<sub>T</sub>/(G − g) ≥ (√W<sub>R</sub> + √W<sub>T</sub>)²/G ≥ (W<sub>R</sub> + W<sub>T</sub>)/G.)</em></li>
+<li>Is colocation only for small models? Give production counterexamples. <em>(§5 — verl's 3D-HybridEngine, Kimi k1.5 and the 1T-parameter K2, GLM-4.5's reasoning RL.)</em></li>
+<li>When does splitting into pools pay? <em>(§5 — when generation and training overlap on older samples, switching is expensive, the engines need different hardware, or episodes wait on environments.)</em></li>
+<li>A run's loss falls but reward stays flat and the clip fraction climbs past 5%. What do you check first? <em>(§4 — whether weight sync is delivering new weights; compare the version stamped on trajectories with the trainer's.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Step-time shares: <a href="https://arxiv.org/abs/2511.14617">Qin et al., Seer: Online Context Learning for Fast Synchronous LLM Reinforcement Learning</a>; <a href="https://arxiv.org/abs/2405.11143">Hu et al., OpenRLHF</a>. Colocation and the hybrid controller: <a href="https://arxiv.org/abs/2409.19256">Sheng et al., HybridFlow</a> and <a href="https://github.com/volcengine/verl">verl</a>; <a href="https://arxiv.org/abs/2501.12599">Kimi k1.5</a>; <a href="https://arxiv.org/abs/2507.20534">Kimi K2 §3.3</a>; <a href="https://arxiv.org/abs/2508.06471">GLM-4.5</a> and <a href="https://github.com/THUDM/slime">slime</a>; <a href="https://docs.vllm.ai/en/latest/features/sleep_mode.html">vLLM sleep mode</a>. Async speed-up: <a href="https://arxiv.org/abs/2505.24298">Fu et al., AReaL</a>. Clip fraction: <a href="https://arxiv.org/abs/2402.14740">Ahmadian et al., Back to Basics</a>. Optimizer settings: <a href="https://arxiv.org/abs/2203.02155">InstructGPT</a>, <a href="https://arxiv.org/abs/2506.13585">MiniMax-M1</a>. NeMo-Aligner is superseded by <a href="https://github.com/NVIDIA-NeMo/RL">NeMo RL</a> (<a href="https://github.com/NVIDIA/NeMo-Aligner">NeMo-Aligner README</a>). The classical background: <a href="../reinforcement_learning/lessons/index.html">Classical RL</a>.
+</div>
+
+<footer class="lesson-nav"><a href="12_length_and_budgets.html"><span class="dir">Previous</span><span class="ttl">12 · Length and budgets</span></a><a class="next" href="14_rollout_cost.html"><span class="dir">Next</span><span class="ttl">14 · Rollout cost</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w13-canvas');
+  if (!cv) return;
+  var G = 8;
+  var PRESETS = { moonlight: { r: 84, t: 14, u: 2, name: 'Moonlight' }, qwen72: { r: 63, t: 31, u: 6, name: 'Qwen2-VL-72B' }, k2: { r: 87, t: 10, u: 3, name: 'Kimi K2' } };
+  function $(id) { return document.getElementById(id); }
+  function colocated(p, sw) { return p.r + p.t + p.u + sw; }
+  function splitSync(p, g) { return p.r * G / g + p.t * G / (G - g) + p.u; }
+  function splitOverlap(p, g) { return Math.max(p.r * G / g, p.t * G / (G - g)) + p.u; }
+  function busy(p, step) { return (p.r + p.t) / step; }
+  function bestG(p, f) { var b = 1; for (var g = 1; g < G; g++) if (f(p, g) < f(p, b)) b = g; return b; }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 360;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function draw(p, gR, sw) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), line = css('--border', '#ccc');
+    var cR = '#2a6fdb', cT = '#1f9d55', cU = '#d97706';
+    g.clearRect(0, 0, w, h);
+    var L = 118, R = 12, top = 8, blockH = (h - 40) / 3 - 10;
+    var co = colocated(p, sw), sy = splitSync(p, gR), ov = splitOverlap(p, gR);
+    var tmax = 2 * Math.max(co, sy, ov), X = function (t) { return L + t / tmax * (w - L - R); };
+    function lane(y0, k, n) { return y0 + k * blockH / G; }
+    function seg(y0, g0, n, t0, t1, col, hatch) {
+      var y = lane(y0, g0), hh = n * blockH / G - 1;
+      if (t1 <= t0) return;
+      g.fillStyle = col; g.globalAlpha = hatch ? 0.35 : 0.85; g.fillRect(X(t0), y, X(t1) - X(t0), hh); g.globalAlpha = 1;
+    }
+    function frame(y0, label, sub, total) {
+      g.strokeStyle = line; g.lineWidth = 1; g.strokeRect(L, y0, X(total) - L, blockH);
+      for (var k = 1; k < G; k++) { g.beginPath(); g.moveTo(L, lane(y0, k)); g.lineTo(X(total), lane(y0, k)); g.stroke(); }
+      g.fillStyle = ink; g.font = '12px sans-serif'; g.textAlign = 'right'; g.fillText(label, L - 8, y0 + blockH / 2 - 2);
+      g.fillStyle = mute; g.font = '11px sans-serif'; g.fillText(sub, L - 8, y0 + blockH / 2 + 13);
+    }
+    // block 1: colocated
+    var y1 = top, t = 0, s;
+    frame(y1, 'colocated', co.toFixed(0) + ' / step', 2 * co);
+    for (s = 0; s < 2; s++) {
+      seg(y1, 0, G, t, t + p.r, cR); t += p.r;
+      seg(y1, 0, G, t, t + sw / 2, mute, true); t += sw / 2;
+      seg(y1, 0, G, t, t + p.t, cT); t += p.t;
+      seg(y1, 0, G, t, t + p.u, cU); t += p.u;
+      seg(y1, 0, G, t, t + sw / 2, mute, true); t += sw / 2;
+    }
+    // block 2: split synchronous
+    var y2 = top + blockH + 18, a = p.r * G / gR, b = p.t * G / (G - gR);
+    frame(y2, 'split, synchronous', sy.toFixed(0) + ' / step', 2 * sy);
+    t = 0;
+    for (s = 0; s < 2; s++) {
+      seg(y2, 0, gR, t, t + a, cR); t += a;
+      seg(y2, gR, G - gR, t, t + b, cT); t += b;
+      seg(y2, 0, G, t, t + p.u, cU); t += p.u;
+    }
+    // block 3: split overlapped (needs older samples)
+    var y3 = top + 2 * (blockH + 18), per = ov;
+    frame(y3, 'split, overlapped', ov.toFixed(0) + ' / step', 2 * ov);
+    for (s = 0; s < 2; s++) {
+      t = s * per;
+      seg(y3, 0, gR, t, t + a, cR);
+      seg(y3, gR, G - gR, t, t + b, cT);
+      seg(y3, 0, G, t + per - p.u, t + per, cU);
+    }
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'left';
+    g.fillText('time →  (blue generate · green train · orange weight update · grey switch · white idle)', L, h - 6);
+  }
+  function update() {
+    var p = PRESETS[$('w13-w').value] || PRESETS.moonlight, gR = +$('w13-g').value, sw = +$('w13-s').value;
+    $('w13-g-v').textContent = String(gR); $('w13-s-v').textContent = String(sw);
+    var co = colocated(p, sw), sy = splitSync(p, gR), ov = splitOverlap(p, gR);
+    $('w13-c').textContent = co.toFixed(0);
+    $('w13-y').textContent = sy.toFixed(0) + ' (' + (sy / co).toFixed(2) + '×)';
+    $('w13-o').textContent = ov.toFixed(0) + ' (' + (ov / co).toFixed(2) + '×)';
+    $('w13-u').textContent = Math.round(100 * busy(p, co)) + '% / ' + Math.round(100 * busy(p, sy)) + '%';
+    var bs = bestG(p, splitSync), bo = bestG(p, splitOverlap);
+    $('w13-b').textContent = 'g = ' + bs + ': ' + splitSync(p, bs).toFixed(0);
+    $('w13-bo').textContent = 'g = ' + bo + ': ' + splitOverlap(p, bo).toFixed(0);
+    draw(p, gR, sw);
+  }
+  ['w13-g', 'w13-s'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w13-w').addEventListener('change', update);
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

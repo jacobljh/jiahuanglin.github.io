@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>25 · The backward pass as a kernel chain</title><link rel="stylesheet" href="../reinforcement_learning/lessons/style.css"><style>main{overflow-wrap:break-word}table{table-layout:fixed}th,td{overflow-wrap:anywhere}input[type="range"]{max-width:min(200px,44vw)}label.inline{flex-wrap:wrap;max-width:100%}</style></head>
-<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">25 · backward as a kernel chain</span><span class="step-pill">lesson 25 / 33</span></div></header><main>
+<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">25 · backward as a kernel chain</span><span class="step-pill">lesson 16 / 24</span></div></header><main>
 
 <h1>The backward pass as a kernel chain</h1>
-<p class="subtitle">Parts I–III taught the forward pass: the GEMMs, the attention, the fused norms that turn tokens into logits. Training runs that chain <em>backwards</em>. This lesson is the hinge: what a backward pass actually is at the kernel level, why it costs ~2× the forward in FLOPs but is bottlenecked by <strong>memory</strong>, and what every op must stash on the way forward so its gradient kernel can run on the way back.</p>
+<p class="subtitle">Parts I–III taught the forward pass: the GEMMs, the attention, the fused norms that turn tokens into logits. Training runs that chain <em>backwards</em>. This lesson is the hinge: what a backward pass actually is at the kernel level, why it costs ~2× the forward in FLOPs but is bottlenecked by <strong>memory</strong>, and what every op must stash on the way forward so its gradient kernel can run on the way back. The second half writes the first backward kernel in Triton and wires it into autograd, so every later lesson in this Part can show its kernel as code.</p>
 
 <div class="callout">
   <div class="label">Where this sits</div>
-  Part II showed you a forward pass as "a sequence of GEMMs and an attention." Part III gave you the optimization loop (profile → Triton → compile). Part IV — this lesson and the five after it — is the other half of every model that learns: the <strong>backward pass</strong>. Each lesson here is the gradient kernel of a forward op you already know. Lesson 26 is matmul's; 27 is the loss; 28 is the norms; 29 is FlashAttention's; 30 is the optimizer that consumes every gradient.
+  Part II showed you a forward pass as "a sequence of GEMMs and an attention." Part III gave you the measurement loop (dispatch, fused-kernel anatomy, profiling), and the <a href="../triton_kernels/lessons/index.html">Triton track</a> gave you forward kernels in Triton. Part IV — this lesson and the five after it — is the other half of every model that learns: the <strong>backward pass</strong>. Each lesson here is the gradient kernel of a forward op you already know, derived first and then written in Triton. Lesson 26 is matmul's; 27 is the loss; 28 is the norms; 29 is FlashAttention's; 30 is the optimizer that consumes every gradient.
 </div>
 
 <h2>The question this lesson answers</h2>
@@ -97,7 +97,7 @@
 <ol>
   <li><strong>Layouts transpose.</strong> <code>dX = dY·Wᵀ</code> and <code>dW = Xᵀ·dY</code> touch transposed operands. The coalescing trap from lesson 04 and the tiling from lesson 05 reappear — a backward kernel that ignores the transpose tanks its bandwidth. Lesson 26.</li>
   <li><strong>Gradients accumulate, so backward has extra reductions.</strong> A weight used by every token gets a gradient summed over all B·T rows; a bias gradient is a column reduction. These are lesson 07 reductions, and doing them with cross-block atomics breaks determinism (lesson 30).</li>
-  <li><strong>Accumulate gradients in fp32.</strong> A bf16 grad accumulator loses the low bits exactly when many small contributions sum — the same trap as the RMSNorm sum-of-squares in lesson 19. Every backward reduction upcasts.</li>
+  <li><strong>Accumulate gradients in fp32.</strong> A bf16 grad accumulator loses the low bits exactly when many small contributions sum — the same trap as the RMSNorm sum-of-squares in lesson 19. Worked: sum <span class="math">B·T = 32,768</span> contributions of size <span class="math">~10⁻³</span>. bf16 keeps 8 significant bits (7 stored), so once the running sum passes ~1 its spacing is <span class="math">2⁻⁷ ≈ 0.008</span> and each new <span class="math">10⁻³</span> rounds away; fp32 (24 bits) keeps about seven decimal digits and the sum comes out right. Every backward reduction upcasts.</li>
 </ol>
 
 <h2>Interactive · the training-step budget</h2>
@@ -111,8 +111,147 @@
 <label class="inline">recompute blocks <input id="tb-rc" type="checkbox"></label>
 </div><canvas id="tb-canvas" class="dist-canvas" height="240"></canvas><p class="hint" id="tb-note"></p></div>
 
+<h2>Writing it in Triton: two kernels, one autograd node</h2>
+<p>The map above is the concept. Now the mechanics every later lesson in this Part relies on: how a hand-written backward kernel becomes part of <code>loss.backward()</code>. A forward kernel reads <span class="math">x</span> and writes <span class="math">y = f(x)</span>. Its backward is a <em>different</em> kernel: it reads the upstream gradient <span class="math">dy</span> plus whatever the forward saved, and writes the vjp <span class="math">dx = (∂y/∂x)ᵀ · dy</span>. The two kernels share no code; they share <em>saved tensors</em>. The glue that makes autograd see them as one differentiable node is <code>torch.autograd.Function</code> (Triton lesson <a href="../triton_kernels/lessons/14_production.html">14</a> showed its skeleton; here is a complete instance).</p>
+
+<svg viewBox="0 0 860 240" class="diagram" role="img" aria-label="Forward kernel produces y and saves tensors into ctx; backward kernel consumes dy plus saved tensors to produce dx and dw">
+  <defs><marker id="b25" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M0,0 L10,5 L0,10 Z" fill="var(--text-dim)"/></marker></defs>
+  <text x="20" y="22" font-size="12" font-weight="700" fill="var(--text-mute)">FORWARD — compute y, stash what backward will need</text>
+  <g font-size="11" fill="var(--text-mute)">
+    <rect class="node-bg" x="20"  y="34" width="120" height="44" rx="6"/><text x="80"  y="54" text-anchor="middle" font-weight="700" fill="var(--text)">x, w</text><text x="80" y="70" text-anchor="middle">inputs</text>
+    <rect class="node-bg" x="200" y="34" width="150" height="44" rx="6"/><text x="275" y="54" text-anchor="middle" font-weight="700" fill="var(--text)">fwd kernel</text><text x="275" y="70" text-anchor="middle">y = f(x, w)</text>
+    <rect class="node-bg" x="410" y="34" width="120" height="44" rx="6"/><text x="470" y="54" text-anchor="middle" font-weight="700" fill="var(--text)">y</text><text x="470" y="70" text-anchor="middle">output</text>
+    <rect class="node-bg" x="600" y="34" width="240" height="44" rx="6"/><text x="720" y="54" text-anchor="middle" font-weight="700" fill="var(--text)">ctx.save_for_backward(x, w, …)</text><text x="720" y="70" text-anchor="middle">lives in HBM until backward</text>
+  </g>
+  <path class="edge" d="M140 56 L200 56" marker-end="url(#b25)"/>
+  <path class="edge" d="M350 56 L410 56" marker-end="url(#b25)"/>
+  <path class="edge" d="M350 70 L600 70" marker-end="url(#b25)" stroke-dasharray="4 3"/>
+  <text x="20" y="138" font-size="12" font-weight="700" fill="var(--text-mute)">BACKWARD — separate kernel, reads dy + saved tensors</text>
+  <g font-size="11" fill="var(--text-mute)">
+    <rect class="node-bg" x="20"  y="150" width="120" height="44" rx="6"/><text x="80"  y="170" text-anchor="middle" font-weight="700" fill="var(--text)">dy</text><text x="80" y="186" text-anchor="middle">from downstream</text>
+    <rect class="node-bg" x="200" y="150" width="150" height="44" rx="6"/><text x="275" y="170" text-anchor="middle" font-weight="700" fill="var(--text)">bwd kernel</text><text x="275" y="186" text-anchor="middle">dx, dw = vjp</text>
+    <rect class="node-bg" x="410" y="150" width="200" height="44" rx="6"/><text x="510" y="170" text-anchor="middle" font-weight="700" fill="var(--text)">dx, dw</text><text x="510" y="186" text-anchor="middle">to upstream / optimizer</text>
+  </g>
+  <path class="edge" d="M140 172 L200 172" marker-end="url(#b25)"/>
+  <path class="edge" d="M350 172 L410 172" marker-end="url(#b25)"/>
+  <path class="edge" d="M720 78 L300 150" marker-end="url(#b25)" stroke-dasharray="4 3"/>
+  <text x="560" y="120" font-size="10" fill="var(--text-mute)">saved tensors flow forward → backward</text>
+</svg>
+
+<h3>A complete example: fused scaled-SiLU, end to end</h3>
+<p>Take <span class="math">y = w · silu(x) = w · x · sigmoid(x)</span>, elementwise, where <span class="math">w</span> is one learnable scalar (a per-tensor gate). It is small enough to read in one screen and exercises every part of the contract: a tensor input <span class="math">x</span>, a parameter <span class="math">w</span> whose gradient is a <em>reduction</em>, and a non-differentiable flag. With <span class="math">s = sigmoid(x)</span>:</p>
+<div class="math block">∂y/∂x = w · (s + silu(x)·(1 − s))
+∂L/∂x = dy · ∂y/∂x
+∂L/∂w = Σ over all elements of (dy · silu(x))</div>
+<p>The asymmetry is already the one this Part keeps meeting: <span class="math">dx</span> is elementwise (same shape as <span class="math">x</span>), but <span class="math">dw</span> is a <strong>reduction over every element</strong> — fact 2 above in its smallest form.</p>
+
+<pre><code>import torch, triton, triton.language as tl
+
+# ---- forward kernel: y = w * silu(x) ----
+@triton.jit
+def silu_fwd_kernel(x_ptr, w_ptr, y_ptr, n, BLOCK: tl.constexpr):
+    pid  = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs &lt; n
+    x = tl.load(x_ptr + offs, mask=mask).to(tl.float32)   # compute in fp32
+    w = tl.load(w_ptr)                                    # scalar, broadcast
+    s = tl.sigmoid(x)
+    y = w * x * s
+    tl.store(y_ptr + offs, y.to(tl.float16), mask=mask)
+
+# ---- backward kernel: dx (elementwise) + partial dw (per-block reduction) ----
+@triton.jit
+def silu_bwd_kernel(dy_ptr, x_ptr, w_ptr, dx_ptr, dw_ptr, n, BLOCK: tl.constexpr):
+    pid  = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs &lt; n
+    dy = tl.load(dy_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    x  = tl.load(x_ptr  + offs, mask=mask, other=0.0).to(tl.float32)
+    w  = tl.load(w_ptr)
+    s    = tl.sigmoid(x)                                  # recomputed, not saved
+    silu = x * s
+    dx   = dy * (w * (s + silu * (1.0 - s)))
+    tl.store(dx_ptr + offs, dx.to(tl.float16), mask=mask)
+    # dw = sum(dy * silu): reduce this block, then add the partial into one fp32 cell
+    tl.atomic_add(dw_ptr, tl.sum(dy * silu, axis=0))
+
+def silu_forward(x, w):
+    y = torch.empty_like(x)
+    n = x.numel()
+    silu_fwd_kernel[(triton.cdiv(n, 1024),)](x, w, y, n, BLOCK=1024)
+    return y
+
+def silu_backward(dy, x, w):
+    dx = torch.empty_like(x)
+    dw = torch.zeros(1, device=x.device, dtype=torch.float32)   # fp32 accumulator, zeroed
+    n = x.numel()
+    silu_bwd_kernel[(triton.cdiv(n, 1024),)](dy, x, w, dx, dw, n, BLOCK=1024)
+    return dx, dw.to(w.dtype)
+
+# ---- the autograd.Function: glues the two kernels into one node ----
+class ScaledSiLU(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x, w, inplace=False):
+        x = x.contiguous()                  # guard non-contiguous input (trap 3)
+        y = silu_forward(x, w)
+        ctx.save_for_backward(x, w)         # the backward kernel loads x and w
+        return y
+
+    @staticmethod
+    def backward(ctx, dy):
+        x, w = ctx.saved_tensors
+        dy = dy.contiguous()                # dy can arrive strided (trap 3)
+        dx, dw = silu_backward(dy, x, w)
+        return dx, dw, None                 # one gradient per forward input, in order
+
+scaled_silu = ScaledSiLU.apply             # use this inside an nn.Module</code></pre>
+
+<p>Read the <code>backward</code> return line carefully — it is the line everyone gets wrong. <code>forward</code> takes <span class="math">(x, w, inplace)</span>, so <code>backward</code> returns gradients in that order: <code>dx</code> for <code>x</code>, <code>dw</code> for <code>w</code>, and <code>None</code> for the non-differentiable bool. Return the wrong count or order and autograd raises an "incorrect number of gradients" or shape error that points nowhere useful.</p>
+
+<div class="callout ok">
+  <div class="label">Always gradcheck</div>
+  Before trusting a hand-written backward, run <code>torch.autograd.gradcheck(scaled_silu, (x64, w64))</code> on fp64 inputs with <code>requires_grad=True</code>. Finite differences catch a wrong sign or a missing factor that a wall-clock test never will. The kernels above store fp16 outputs for speed, so for gradcheck run an fp64 path or relax <code>atol</code>.
+</div>
+
+<h3>Save vs recompute, at the Triton level</h3>
+<p>The save-vs-recompute table above becomes a concrete choice between what you pass to <code>ctx.save_for_backward</code> and what you rebuild with a few <code>tl</code> ops inside the backward kernel. The example saved <span class="math">x</span> and recomputed <span class="math">s = sigmoid(x)</span> and <span class="math">silu = x·s</span> — a handful of flops per element — instead of keeping a second fp16 tensor alive in HBM for the whole step. The general rule: recompute anything cheap to derive from a tensor you already hold (activation derivatives, one-scalar-per-row statistics such as a norm's rstd or the softmax <span class="math">m, ℓ</span>), keep the seed rather than a dropout mask, and save only what has no cheaper source (a matmul's <span class="math">X</span> and <span class="math">W</span>).</p>
+<p>The crossover is a single ratio. Saving a feature costs an HBM round trip (write on the forward, read on the backward: 4 bytes per bf16 element); recomputing it costs some number of flops per element. Both scale with the tensor's size, so size cancels. Elementwise recompute (a sigmoid, an <code>rstd</code>, an <code>exp</code>) runs on the ordinary CUDA cores, not the tensor cores, so the compute side of the ratio is the non-tensor fp32 peak: on an H100 SXM (3.35 TB/s HBM, 67 TFLOP/s fp32 per NVIDIA's datasheet) recompute wins until it costs more than about <span class="math">4 × 67 / 3.35 ≈ 80</span> flops per element — still well above what an activation, a norm statistic, or a softmax needs. (When the recompute is itself a matmul, as in gradient checkpointing, it runs on the tensor cores and the line moves an order of magnitude further out.) The widget at the end of this section lets you drag the recompute cost across that line.</p>
+
+<h3>The backward grid is not the forward grid</h3>
+<p>The forward launched one program per <code>BLOCK</code> of elements. The backward launched the same 1-D grid for <span class="math">dx</span>, but <span class="math">dw</span> is a reduction over all <span class="math">n</span> elements to one scalar, handled with <code>tl.atomic_add</code> from every block into a zeroed fp32 cell. For a scalar that is fine. For a <em>vector</em> parameter the choice gets real — RMSNorm's <span class="math">dγ ∈ ℝ<sup>d</sup></span> receives a length-<span class="math">d</span> partial from each of the <span class="math">B·T</span> rows:</p>
+<table><thead><tr><th>Backward grid for a vector dw</th><th>Shape</th><th>Trade-off</th></tr></thead><tbody>
+<tr><td>One program per row, <code>atomic_add</code> into <code>dw[d]</code></td><td>grid = (B·T,)</td><td>Simple; but B·T atomics contend on the same d cells, and the float-add order changes run to run → not bitwise reproducible.</td></tr>
+<tr><td>Partials to a <code>[num_blocks, d]</code> workspace, then reduce</td><td>grid = (num_blocks,), then a reduction over the block axis</td><td>Deterministic and contention-free; costs one small extra tensor and a second pass. Lesson 28 writes this kernel.</td></tr>
+</tbody></table>
+<p>So the rule of thumb: <span class="math">dx</span> mirrors the forward grid (one program per row or block); <span class="math">dw</span> gets its own grid sized to the reduction. Forward is one map; backward is usually a map plus a reduce — which is why the backward is the harder kernel.</p>
+
+<h3>Who does the "+=": the kernel or autograd</h3>
+<p>Gradients are sums, at two levels, and it matters which code owns each. <strong>Inside one backward call</strong>, many programs contribute to the same <span class="math">dw</span> entry — that sum is yours to write (the <code>atomic_add</code> above, or a two-pass reduction), into a buffer you zeroed. <strong>Across uses and micro-batches</strong>, a weight used twice in the graph, or a second gradient-accumulation micro-batch, also adds into <code>w.grad</code> — but under <code>torch.autograd.Function</code> that sum belongs to the autograd engine: your <code>backward</code> returns a fresh gradient and the engine adds it into <code>.grad</code>. Adding into <code>.grad</code> yourself would count it twice. The exception is a kernel that deliberately writes straight into a persistent fp32 gradient buffer to skip that extra add (fused gradient accumulation, as Megatron-LM does for weight-gradient GEMMs); such a kernel must read-modify-write, never plain-store. Lesson 26 shows the matmul version.</p>
+
+<div class="callout warn">
+  <div class="label">Worked memory number (H100, 3.35 TB/s HBM)</div>
+  The SiLU backward reads <code>dy</code> and <code>x</code> and writes <code>dx</code>: 3 × 2 bytes = 6 bytes of HBM traffic per element. For <span class="math">n = 2³⁰ ≈ 1.07×10⁹</span> elements that is ~6.4 GB, so the floor is 6.4 / 3,350 ≈ <strong>1.9 ms</strong>. At ~15 flops per element (~16 GFLOP in total) the math takes ~0.24 ms even at the 67 TFLOP/s fp32 CUDA-core peak, so the kernel is firmly <strong>memory-bound</strong>; the <code>dw</code> atomics add one write per block. Optimize it for bytes, not math.
+</div>
+
+<h3>The four traps</h3>
+<table><thead><tr><th>Trap</th><th>Symptom</th><th>Fix</th></tr></thead><tbody>
+<tr><td><strong>Forgot to save what backward needs</strong></td><td>Error on <code>ctx.saved_tensors</code>, or recomputing from a tensor that was already freed</td><td>Save every tensor the backward kernel loads. If the forward drops <span class="math">x</span>, the backward cannot recompute <span class="math">sigmoid(x)</span>.</td></tr>
+<tr><td><strong>Wrong order or count of returned grads</strong></td><td>"returned an incorrect number of gradients", or a shape mismatch</td><td>One value per <code>forward</code> input, in the same order.</td></tr>
+<tr><td><strong>Non-contiguous <code>dy</code></strong></td><td>Garbage gradients; <code>dy</code> arrives transposed or strided from an upstream view</td><td><code>dy = dy.contiguous()</code>, or pass real strides into the kernel and index with them.</td></tr>
+<tr><td><strong>Missing <code>None</code> for non-differentiable args</strong></td><td>Error on the <code>inplace</code> / <code>eps</code> / flag slot</td><td>Return <code>None</code> in that slot; autograd needs a placeholder for every input.</td></tr>
+</tbody></table>
+
+<h2>Interactive · save the tensor, or recompute it?</h2>
+<p>A backward kernel needs a per-row feature. Saving it costs an HBM round trip; recomputing it costs flops. Drag the recompute cost across the ≈80 flops-per-element crossover and watch the verdict flip; the row and width sliders scale both bars equally, because size cancels.</p>
+
+<div class="widget"><div class="title">Save the tensor, or recompute it?</div><p class="hint">Per token row: saving costs an extra HBM round trip of (width × 2 bytes) written and read back; recomputing costs (width × flops/elt) of compute. H100 SXM: 3.35 TB/s HBM, 67 TFLOP/s fp32 on the CUDA cores (where elementwise recompute runs).</p><div class="controls">
+<label class="inline">rows B·T <input id="rc25-rows" type="range" min="4096" max="262144" step="4096" value="65536"><span class="val" id="rc25-rows-v">65536</span></label>
+<label class="inline">feature width <input id="rc25-w" type="range" min="1" max="8192" step="1" value="64"><span class="val" id="rc25-w-v">64</span></label>
+<label class="inline">recompute flops/elt <input id="rc25-f" type="range" min="1" max="200" step="1" value="6"><span class="val" id="rc25-f-v">6</span></label>
+</div><canvas id="rc25-canvas" class="dist-canvas" height="220"></canvas><p class="hint" id="rc25-note"></p></div>
+
 <h2>What this sets up</h2>
-<p>You now have the map: training is the forward chain reversed, ~2× the FLOPs, bottlenecked by the activations the backward must consume, with every op making a save-vs-recompute call. The next five lessons build the kernels that fill in this map, starting with the atom they are all made of — the matmul backward, which is <em>two</em> GEMMs, not one.</p>
+<p>You now have the map — training is the forward chain reversed, ~2× the FLOPs, bottlenecked by the activations the backward must consume, with every op making a save-vs-recompute call — and the mechanics: a forward and a backward Triton kernel joined by <code>autograd.Function</code>, a backward grid that is a map plus a reduce, fp32 accumulators, and a clear line between the sums the kernel owns and the ones autograd owns. The next five lessons build the kernels that fill in the map, starting with the atom they are all made of — the matmul backward, which is <em>two</em> GEMMs, not one.</p>
 
 <script>
 (function(){
@@ -154,6 +293,52 @@
       : 'Weights+optimizer dominate at this shape — you are parameter-bound, and sharding (ZeRO/FSDP) matters more than activation tricks. Push tokens up and the crossover appears.';
   }
   [...Object.values(e),rc].forEach(x=>x.addEventListener('input',draw));draw();
+})();
+</script>
+
+<script>
+(function(){
+  const rows=document.getElementById('rc25-rows');
+  const wEl =document.getElementById('rc25-w');
+  const fEl =document.getElementById('rc25-f');
+  const c=document.getElementById('rc25-canvas'),ctx=c.getContext('2d'),note=document.getElementById('rc25-note');
+  const HBM=3.35e12;      // bytes/s
+  const FLOPS=67e12;      // fp32 flop/s on the CUDA cores (H100 SXM datasheet); elementwise recompute does not use tensor cores
+  function draw(){
+    document.getElementById('rc25-rows-v').textContent=rows.value;
+    document.getElementById('rc25-w-v').textContent=wEl.value;
+    document.getElementById('rc25-f-v').textContent=fEl.value;
+    c.width=c.clientWidth*devicePixelRatio;c.height=220*devicePixelRatio;
+    ctx.setTransform(1,0,0,1,0,0);ctx.scale(devicePixelRatio,devicePixelRatio);
+    const W=c.clientWidth,H=220;
+    ctx.clearRect(0,0,W,H);
+    const R=+rows.value, w=+wEl.value, fpe=+fEl.value;
+    const saveBytes = 2 * R * w * 2;           // write on fwd + read on bwd, bf16
+    const saveT = saveBytes / HBM;
+    const recompFlops = R * w * fpe;
+    const recompT = recompFlops / FLOPS;
+    const max=Math.max(saveT, recompT, 1e-12);
+    const bars=[
+      ['save (extra HBM)', saveT, (saveBytes/1e9).toFixed(2)+' GB', '#dc2626'],
+      ['recompute (extra FLOPs)', recompT, (recompFlops/1e9).toFixed(2)+' GFLOP', '#16a34a'],
+    ];
+    bars.forEach(([n,v,lab,col],i)=>{
+      const y=34+i*60, bw=(W-300)*v/max;
+      ctx.fillStyle='#eef1f5';ctx.fillRect(210,y,W-300,30);
+      ctx.fillStyle=col;ctx.fillRect(210,y,Math.max(1,bw),30);
+      ctx.fillStyle='#1f2430';ctx.font='12px sans-serif';ctx.fillText(n,16,y+14);
+      ctx.fillText((v*1e3).toFixed(3)+' ms · '+lab, 16, y+27);
+    });
+    const winner = saveT < recompT ? 'SAVE' : 'RECOMPUTE';
+    const ratio = (Math.max(saveT,recompT)/Math.min(saveT,recompT)).toFixed(1);
+    const crossover = Math.round(4*FLOPS/HBM);
+    ctx.fillStyle='#1f2430';ctx.font='13px sans-serif';
+    ctx.fillText('Cheaper: '+winner+'  ('+ratio+'× vs the other) · crossover ≈ '+crossover+' flops/elt', 16, 180);
+    note.textContent = winner==='RECOMPUTE'
+      ? 'Recompute wins: at '+fpe+' flops/element it costs far less time than the HBM round trip of saving (crossover ≈ '+crossover+' flops/elt). This is the common case — FlashAttention regenerates the score matrix, RMSNorm recomputes rstd, gradient checkpointing recomputes whole blocks.'
+      : 'Save wins: '+fpe+' flops/element is above the ≈ '+crossover+' flops/elt crossover, so recomputing now costs more time than the round trip. Save it — and always save primary inputs you cannot regenerate, like a matmul\'s X and W.';
+  }
+  [rows,wEl,fEl].forEach(x=>x.addEventListener('input',draw));draw();
 })();
 </script>
 

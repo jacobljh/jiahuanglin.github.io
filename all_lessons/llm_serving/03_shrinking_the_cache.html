@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 3: shrink the KV cache per token. Share keys and values across query heads (MQA, GQA), cache a compressed latent instead (MLA), or store the cache in FP8. Each attacks one factor of 2 · L · h_kv · d_h · b.">
+<title>03 · Shrinking the cache per token | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">03 · Shrinking the cache per token</span><span class="step-pill">lesson 3 / 19</span></div></header>
+<main>
+
+<h1>Shrinking the cache per token</h1>
+<p class="subtitle">The cache costs 2 · L · h<sub>kv</sub> · d<sub>h</sub> · b bytes per token. Three ideas attack its factors: let many query heads share one key-value head (MQA, GQA), cache one compressed latent from which every head's keys and values are rebuilt (MLA), or store each number in one byte instead of two (FP8). The first two are architecture choices made before training; the third is a serving switch.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Queries and keys play different roles. Each query head asks its own question, so cutting query heads costs quality fast; the keys and values are what is on offer, and many heads can read the same offer. That asymmetry is why the KV head count can fall eight- or even 64-fold with little loss, and why a learned compression of the whole offer (MLA) can go further. Every byte removed per token is a request more per GPU and a shorter decode step, because lesson 2 showed both are set by the cache.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 02</b>The cache per token is so large that it, not the weights, decides how many requests fit on a GPU.</span>
+  <span class="this"><b>This step</b>Share keys and values across query heads (MQA, GQA), compress them into a latent (MLA), or store them in fewer bits (FP8 KV): fewer bytes per token, more requests per GPU.</span>
+  <span><b>Forces 04</b>Even small caches are allocated badly: reserving each request's maximum length wastes most of the memory.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Read the formula as four levers and decide which can move. (2) Multi-query attention: one key-value head for all. (3) Grouped-query attention: the dial between the two, and why it became the default. (4) Multi-head latent attention: cache a compressed latent. (5) FP8: half the bytes for any of them. (6) Add up what each buys in requests per GPU.
+</div>
+
+<h2>1 · Four factors, four levers</h2>
+
+<p class="math block">KV bytes per token = 2 · L · h<sub>kv</sub> · d<sub>h</sub> · b</p>
+
+<p>The 2 is keys plus values and does not move. The layer count <span class="math">L</span> is the model's depth; cutting it is a different, worse model. That leaves three levers: the number of key-value heads <span class="math">h<sub>kv</sub></span>, the width of what is stored per head, and the bytes per number <span class="math">b</span>. In standard multi-head attention (MHA) every one of the <span class="math">h</span> query heads has its own key and value head, so <span class="math">h<sub>kv</sub> = h</span>:</p>
+
+<p class="math block">Q<sub>i</sub> = X W<sub>Q</sub><sup>i</sup>,   K<sub>i</sub> = X W<sub>K</sub><sup>i</sup>,   V<sub>i</sub> = X W<sub>V</sub><sup>i</sup>,   head<sub>i</sub> = softmax(Q<sub>i</sub> K<sub>i</sub><sup>T</sup> ÷ √d<sub>h</sub>) V<sub>i</sub>   for i = 1…h</p>
+
+<p>Halve the heads that are cached, halve the cache. The question is which heads can go.</p>
+
+<h2>2 · Multi-query attention: one key-value head</h2>
+
+<p>Noam Shazeer's 2019 paper "One Write-Head is All You Need" kept all <span class="math">h</span> query heads but gave them a single shared key and value:</p>
+
+<p class="math block">K = X W<sub>K</sub>,   V = X W<sub>V</sub>,   head<sub>i</sub> = softmax(Q<sub>i</sub> K<sup>T</sup> ÷ √d<sub>h</sub>) V</p>
+
+<p>The cache shrinks by the full factor <span class="math">h</span>. The paper's motivation was exactly lesson 2's: incremental decoding is bound by the bandwidth of reloading keys and values. On its WMT14 English–German model (8 heads, d<sub>k</sub> = 128) the incremental decoder's cost per output token fell from 46 µs to 3.8 µs on TPUv2, about 12 times; log-perplexity rose from 1.424 to 1.439 and dev BLEU fell from 26.7 to 26.5. A small but real quality cost.</p>
+
+<p>The best-known large MQA model is Falcon-7B: 32 layers, 71 query heads of dimension 64, one key-value head. Its cache is 2 · 32 · 1 · 64 · 2 = 8,192 bytes, <strong>8 KiB per token</strong>, against 568 KiB if each of its 71 heads cached its own: 71 times less. (Falcon-40B is often listed as MQA too. Its released config says otherwise: 128 query heads, 8 KV heads, head dimension 64, so 120 KiB per token. It is a grouped-query model.)</p>
+
+<p>MQA has a second cost besides quality. Tensor parallelism splits attention by heads across GPUs. With one KV head there is nothing to split: every GPU needs the whole cache, so at tensor parallelism 8 the cache is stored eight times.</p>
+
+<h2>3 · Grouped-query attention: the dial</h2>
+
+<p>Ainslie et al. (Google, 2023) put the dial in between: <span class="math">h<sub>kv</sub></span> key-value heads, each shared by a group of <span class="math">G = h ÷ h<sub>kv</sub></span> query heads.</p>
+
+<p class="math block">head<sub>i</sub> = softmax(Q<sub>i</sub> K<sub>g(i)</sub><sup>T</sup> ÷ √d<sub>h</sub>) V<sub>g(i)</sub>,   g(i) = ⌈ i ÷ G ⌉   (heads and groups numbered from 1)</p>
+
+<p><span class="math">h<sub>kv</sub> = h</span> is MHA, <span class="math">h<sub>kv</sub></span> = 1 is MQA, and everything between is GQA, with the cache reduced by <span class="math">G</span>. The paper's T5-XXL results put numbers on the trade: time per sample 1.51 s for MHA, 0.24 s for MQA and 0.28 s for GQA with 8 groups; average task score 47.2, 46.6 and 47.1. GQA-8 was 5.4 times faster than MHA and within 0.1 point of it, "quality close to multi-head attention with comparable speed to MQA". The paper also showed how to convert an existing MHA checkpoint: mean-pool its key and value heads into groups and continue training for about 5% of the original pre-training compute.</p>
+
+<p>Why quality survives a factor of 8 is an empirical result, but there is a reasonable account of it. Query heads do the asking: each decides what to look for, and removing them changes what the model can attend to. Keys and values are what is available to be found. With 8 KV heads of dimension 128, each token still offers a 1,024-dimensional description of itself per layer; MQA squeezes that to 128, which is where the measurable loss starts. Every query head in a group reads the same offer, but each weighs it in its own way.</p>
+
+<table>
+<tr><th>model</th><th>L</th><th>query heads h</th><th>KV heads</th><th>d<sub>h</sub></th><th>KV per token (BF16)</th><th>MHA with the same h</th><th>saving</th></tr>
+<tr><td>Llama-2-7B</td><td>32</td><td>32</td><td>32</td><td>128</td><td>512 KiB</td><td>512 KiB</td><td>1×</td></tr>
+<tr><td>Gemma-2-9B</td><td>42</td><td>16</td><td>8</td><td>256</td><td>336 KiB</td><td>672 KiB</td><td>2×</td></tr>
+<tr><td>Llama-3.1-8B, Mistral-7B</td><td>32</td><td>32</td><td>8</td><td>128</td><td>128 KiB</td><td>512 KiB</td><td>4×</td></tr>
+<tr><td>Llama-3.1-70B</td><td>80</td><td>64</td><td>8</td><td>128</td><td>320 KiB</td><td>2,560 KiB</td><td>8×</td></tr>
+<tr><td>Falcon-40B</td><td>60</td><td>128</td><td>8</td><td>64</td><td>120 KiB</td><td>1,920 KiB</td><td>16×</td></tr>
+<tr><td>Qwen3-235B-A22B</td><td>94</td><td>64</td><td>4</td><td>128</td><td>188 KiB</td><td>3,008 KiB</td><td>16×</td></tr>
+<tr><td>Falcon-7B (MQA)</td><td>32</td><td>71</td><td>1</td><td>64</td><td>8 KiB</td><td>568 KiB</td><td>71×</td></tr>
+</table>
+
+<p>(Gemma-2-9B's row ignores its sliding-window layers, which cap their cache at 4,096 tokens.) All three Llama 3 sizes use 8 KV heads, so their caches grow far more slowly than their parameter counts.</p>
+
+<p><strong>The kernel side: broadcast, never copy.</strong> In plain PyTorch the easy way to run GQA is to expand the keys and values to the full head count before attention:</p>
+
+<pre><code>Q: (B, h,    T, d)        K, V: (B, h_kv, T, d)        # what the cache holds
+K = K.repeat_interleave(G, dim=1)      # (B, h, T, d): materialises G copies
+V = V.repeat_interleave(G, dim=1)
+out = softmax(Q @ K.transpose(-1, -2) / sqrt(d)) @ V      # identical to MHA from here</code></pre>
+
+<p>That copy throws the saving away at exactly the moment it matters: for Llama-3.1-70B it rebuilds 16 KiB of keys per token per layer from the 2 KiB actually cached. Serving kernels instead load each KV head once into on-chip memory and let all <span class="math">G</span> query heads of its group use it inside the tile loop (a stride-0 broadcast; <code>K.unsqueeze(2).expand(...)</code> is the copy-free view in PyTorch). The HBM traffic is the cache's true size, and each byte read now feeds <span class="math">G</span> heads: lesson 2's decode-attention intensity, <span class="math">h ÷ h<sub>kv</sub></span> FLOPs per byte, is the group size. GQA does not only shrink the cache, it makes reading it more efficient.</p>
+
+<p>The same head count bounds tensor parallelism: with 8 KV heads, up to 8 GPUs can each hold a different slice of the cache; beyond 8, KV heads are replicated.</p>
+
+<h2>4 · Multi-head latent attention: cache a compression</h2>
+
+<p>GQA cuts the cache by making heads share. DeepSeek-V2 (2024) cut it further by changing what is stored. Multi-head latent attention (MLA) projects each token's hidden state down to one compressed latent vector <span class="math">c<sub>KV</sub></span> of dimension <span class="math">d<sub>c</sub></span>, and rebuilds every head's keys and values from it with up-projections:</p>
+
+<p class="math block">c<sub>KV</sub> = W<sub>DKV</sub> h<sub>t</sub>,   k<sub>i</sub> = W<sub>UK</sub><sup>i</sup> c<sub>KV</sub>,   v<sub>i</sub> = W<sub>UV</sub><sup>i</sup> c<sub>KV</sub></p>
+
+<p>Only <span class="math">c<sub>KV</sub></span> is cached. Better still, the paper notes that at inference <span class="math">W<sub>UK</sub></span> "can be absorbed into" the query projection and <span class="math">W<sub>UV</sub></span> into the output projection, so the keys and values never need to be materialised at all: each head's query is mapped into latent space and attends to the cached latents directly.</p>
+
+<p>Position needs care. Rotary position embeddings (RoPE) rotate keys by an amount that depends on position, and a position-dependent rotation sitting between the query and <span class="math">W<sub>UK</sub></span> would block the absorption, forcing the keys of every prefix token to be recomputed. The fix is a <strong>decoupled RoPE key</strong>: a small extra key of dimension <span class="math">d<sub>h</sub><sup>R</sup></span>, shared by all heads, carries the position, and it is cached alongside the latent. DeepSeek-V2 and V3 use <span class="math">d<sub>c</sub></span> = 512 and <span class="math">d<sub>h</sub><sup>R</sup></span> = 64:</p>
+
+<p class="math block">MLA cache per token = (d<sub>c</sub> + d<sub>h</sub><sup>R</sup>) · L · b = (512 + 64) · 61 · 2 = 70,272 bytes ≈ 68.6 KiB   (DeepSeek-V3, BF16)</p>
+
+<p>DeepSeek-V3 has 128 query heads of dimension 128. MHA with those heads would cache 2 · 128 · 128 = 32,768 numbers per layer; MLA caches 576, <strong>57 times fewer</strong>, so 3.8 MiB per token becomes 68.6 KiB, and an 8,192-token request holds about 0.58 GB. The paper's own comparison: the cache equals that of "GQA with only 2.25 groups" (576 = 2 · 2.25 · 128), yet quality is reported stronger than MHA; against the dense DeepSeek 67B, V2's cache is 93.3% smaller. Kimi K2 uses the same shape (latent 512, RoPE key 64, 61 layers), so the same 68.6 KiB.</p>
+
+<p>MLA also changes the roofline of decode attention. With absorption, each head does about 2 · 576 FLOPs for its score against a cached token and 2 · 512 for the weighted latent: 2,176 per head, 278,528 for all 128 heads, against 1,152 bytes read. That is <strong>about 242 FLOPs per byte</strong>, next to the H100's ridge of 295, where GQA-8 sits at 8. A cache that small, shared by that many heads, makes decode attention close to compute-bound, which is why MLA has its own decode kernels (lesson 5).</p>
+
+<p>The catch is the mirror of MQA's. The latent is one vector shared by all heads, so splitting heads across GPUs with tensor parallelism duplicates the whole cache on every GPU. SGLang's response for DeepSeek models was data-parallel attention: each GPU runs attention for its own requests with the full latent cache, and the GPUs gather only before the MoE layers. <a href="14_parallel_inference.html">Lesson 14</a> returns to it, and <a href="16_serving_moe.html">lesson 16</a> uses it.</p>
+
+<h2>5 · FP8: half the bytes for any of them</h2>
+
+<p>The last factor is <span class="math">b</span>. Storing keys and values in 8-bit floating point instead of BF16 halves any row of the table, and needs no retraining. As of vLLM v0.34.0 (Nov 2026) it is one flag, <code>--kv-cache-dtype fp8</code>, which means E4M3 (4 exponent and 3 mantissa bits, largest normal value 448); <code>fp8_e5m2</code> trades a mantissa bit for range (largest 57,344).</p>
+
+<p>The risk is precision, and the defence is scaling. Each tensor is divided by a scale before it is rounded to FP8 and multiplied back when read. vLLM supports one scale per tensor, which defaults to 1.0 when no calibration is done, or one scale per attention head with its FlashAttention backend, computed by running a calibration dataset through the model (the documented, recommended path). With the FlashAttention-3 backend and an FP8 cache, the queries are quantised to FP8 as well, so attention itself runs in FP8. Layers known to be sensitive, such as sliding-window layers, can be kept in their native type with <code>--kv-cache-dtype-skip-layers</code>. Some models now ship expecting it: vLLM's docs note that DeepSeek-V3.2 defaults to an FP8 cache.</p>
+
+<p>FP8 also doubles decode attention's FLOPs per byte, since the same arithmetic reads half the bytes: GQA-8 goes from 8 to 16, MLA from about 242 to about 484, past the BF16 ridge of 295 if the arithmetic itself stays in BF16. How much quality an FP8 cache costs depends on the model and the calibration; measure it on the task before switching it on.</p>
+
+<div class="widget" id="w03">
+  <div class="title">Which heads share a cache</div>
+  <div class="hint">Pick a model shape (the slider jumps to that model's real layout), then slide the number of key-value heads (only divisors of the query-head count are legal). Top row: query heads, coloured by the KV head they read. Bottom row: what the cache holds per layer. On the DeepSeek-V3 shape the first slider position is MLA: every head reads one 576-wide latent. The bar compares bytes per token with MHA on a log scale.</div>
+  <div class="controls">
+    <label class="inline">KV heads <input type="range" id="w03-k" min="0" max="8" step="1" value="3"> <span class="val" id="w03-k-v">8</span></label>
+    <label class="inline">shape <select id="w03-m">
+      <option value="l70" selected>Llama-3.1-70B (80 layers, 64 heads × 128)</option>
+      <option value="l8">Llama-3.1-8B (32 layers, 32 heads × 128)</option>
+      <option value="f7">Falcon-7B (32 layers, 71 heads × 64)</option>
+      <option value="v3">DeepSeek-V3 (61 layers, 128 heads × 128)</option>
+    </select></label>
+    <label class="inline">bytes <select id="w03-dt"><option value="2" selected>BF16 (2 B)</option><option value="1">FP8 (1 B)</option></select></label>
+  </div>
+  <canvas id="w03-canvas" style="height:320px" aria-label="Query heads connected to the key-value heads or latent they share, and a log-scale bar of cache bytes per token against multi-head attention"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">layout</div><div class="v" id="w03-fl">—</div></div>
+    <div class="metric"><div class="k">query heads per KV head</div><div class="v" id="w03-g">—</div></div>
+    <div class="metric"><div class="k">KV per token</div><div class="v" id="w03-pt">—</div></div>
+    <div class="metric"><div class="k">vs MHA</div><div class="v" id="w03-x">—</div></div>
+    <div class="metric"><div class="k">one 8,192-token request</div><div class="v" id="w03-req">—</div></div>
+    <div class="metric"><div class="k">decode attention FLOP/byte</div><div class="v" id="w03-ai">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// grouped heads (MHA / GQA / MQA): only h_kv heads are cached
+function grouped(L, h, hkv, dh, b) {
+  var perToken = 2 * L * hkv * dh * b;             // the lesson-2 formula
+  var flopsPerByte = (4 * h * dh) / (2 * hkv * dh * b);   // = 2h / (h_kv · b): the group size in BF16
+  return { perToken: perToken, ai: flopsPerByte };
+}
+// MLA: one latent (512) + one shared RoPE key (64) per layer, absorbed projections
+function latent(L, h, b) {
+  var perToken = (512 + 64) * L * b;
+  var flopsPerByte = h * (2 * 576 + 2 * 512) / (576 * b); // every head reads the same latent
+  return { perToken: perToken, ai: flopsPerByte };
+}
+var mha = 2 * L * h * dh * b;                      // the baseline: every head cached
+var saving = mha / perToken;</code></pre>
+  </details>
+</div>
+
+<p>On the Llama-3.1-70B shape, the slider runs from MQA (1 KV head: 40 KiB per token, 64× smaller than MHA, 64 FLOPs per byte) through the real model (8 heads: 320 KiB, 2.68 GB per 8k request, 8 FLOPs per byte) to MHA (64 heads: 2.5 MiB, 21.47 GB per 8k request, 1 FLOP per byte). Switch to FP8 at 8 heads and the request drops to 1.34 GB. On the DeepSeek-V3 shape, the MLA position reads 68.6 KiB per token, 0.58 GB per request, 57× smaller than MHA, and about 242 FLOPs per byte.</p>
+
+<h2>6 · What it buys in requests</h2>
+
+<p>Put the levers into lesson 2's capacity arithmetic for Llama-3.1-70B. (The MHA rows describe a hypothetical 70B model with 64 KV heads; the shipped model is GQA-8.)</p>
+
+<table>
+<tr><th>cache layout</th><th>KV per token</th><th>2 × H100, ~20 GB for the cache: requests at 2,048 tokens</th><th>8 × H100, ~452 GB for the cache: requests at 8,192 tokens</th></tr>
+<tr><td>MHA, 64 KV heads, BF16</td><td>2,560 KiB</td><td>3</td><td>21</td></tr>
+<tr><td>GQA, 8 KV heads, BF16 (the real model)</td><td>320 KiB</td><td>29</td><td>168</td></tr>
+<tr><td>GQA, 8 KV heads, FP8</td><td>160 KiB</td><td>59</td><td>336</td></tr>
+</table>
+
+<p>The same weights, the same GPUs, the same kernels: an eight-fold difference in concurrency comes entirely from <span class="math">h<sub>kv</sub></span>, and FP8 doubles it again. (On two GPUs the 20 GB is before activations; lesson 2's reserve leaves less.) This is why the KV-head count, the latent width and the cache dtype belong in the first line of any serving estimate, before batch size or kernel choice.</p>
+
+<p>The levers compose. DeepSeek-V3 with MLA in BF16 caches 68.6 KiB per token; an FP8 latent would roughly halve it again. What they cannot do is change how the remaining bytes are laid out in memory, which is the next problem.</p>
+
+<h2>Where this points next</h2>
+
+<p>Every table so far divided free memory by the cache of a request <em>as if each request's cache were exactly as long as its tokens</em>. A real engine does not know how long an answer will be when it starts. The simple design reserves room for the maximum length up front, contiguously, so the attention kernel can walk it with one stride. A request that stops after 300 tokens of a 2,048-token reservation then leaves six-sevenths of its slot empty, and those empty slots cost exactly as much HBM as full ones, whether a token is 320 KiB or 8 KiB. Even small caches are allocated badly: reserving each request's maximum length wastes most of the memory. Lesson 4 stops reserving.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Of the cache formula's factors, three can move. <strong>GQA</strong> shares each key-value head among G query heads: G times less cache (8× for Llama-3.1-70B, 320 KiB per token) at almost no measured quality cost, and each byte read now feeds G heads. <strong>MQA</strong> is the limit G = h (Falcon-7B: 8 KiB per token) with a small quality cost and no room to shard. <strong>MLA</strong> caches a 512-wide latent plus a 64-wide RoPE key, absorbing the up-projections: 68.6 KiB per token for DeepSeek-V3, 57× less than MHA, at about 242 FLOPs per byte. <strong>FP8</strong> halves any of them, with calibrated scales. On 8 H100s, Llama-3.1-70B fits 21 requests of 8k as MHA, 168 as GQA and 336 with an FP8 cache.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Which factor of the KV-cache formula do MQA and GQA change, and by how much? <em>(§2–3 — h<sub>kv</sub>: the cache shrinks by the group size h ÷ h<sub>kv</sub>; 8× for Llama-3.1-70B, 71× for Falcon-7B.)</em></li>
+<li>Why can key-value heads be shared with little quality loss when query heads cannot? <em>(§3 — queries decide what to look for; keys and values are the content on offer, and a group of queries can weigh the same offer differently. GQA-8 scored 47.1 vs MHA's 47.2 on T5-XXL.)</em></li>
+<li>Is Falcon-40B an MQA model? <em>(§2 — no: 128 query heads and 8 KV heads, 120 KiB per token; Falcon-7B is the MQA one, 8 KiB per token.)</em></li>
+<li>Why must a GQA kernel not use repeat_interleave on the cache? <em>(§3 — it materialises G copies and reads G times the bytes; kernels broadcast each KV head across its group on chip.)</em></li>
+<li>What does MLA cache, and why does it need a separate RoPE key? <em>(§4 — a 512-wide latent per layer; RoPE's position-dependent rotation would block absorbing W<sub>UK</sub> into the query, so a shared 64-wide RoPE key carries position.)</em></li>
+<li>Compute DeepSeek-V3's KV cache per token and compare it with MHA. <em>(§4 — 576 × 61 × 2 = 70,272 B ≈ 68.6 KiB; MHA with 128 heads of 128 would be 57× larger.)</em></li>
+<li>What is the arithmetic intensity of decode attention for GQA-8 and for MLA? <em>(§3–4 — about 8 FLOPs per byte for GQA-8 in BF16; about 242 for MLA, near the ridge.)</em></li>
+<li>What does an FP8 KV cache need beyond a flag, and what does it buy? <em>(§5 — scales, ideally per head from calibration data; half the bytes, so twice the requests and twice the FLOPs per byte.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/1911.02150">Fast Transformer Decoding: One Write-Head is All You Need</a> (Shazeer, 2019). <a href="https://arxiv.org/abs/2305.13245">GQA: Training Generalized Multi-Query Transformer Models from Multi-Head Checkpoints</a> (Ainslie et al., EMNLP 2023). <a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2</a> (§2.1, MLA and decoupled RoPE) and the <a href="https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json">DeepSeek-V3 config</a>. Model configs: <a href="https://huggingface.co/tiiuae/falcon-7b/blob/main/config.json">Falcon-7B</a>, <a href="https://huggingface.co/tiiuae/falcon-40b/blob/main/config.json">Falcon-40B</a>, <a href="https://arxiv.org/abs/2407.21783">Llama 3</a>. FP8 cache: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/quantization/quantized_kvcache.md">vLLM quantized KV cache docs (v0.34.0)</a>; <a href="https://arxiv.org/abs/2209.05433">FP8 Formats for Deep Learning</a>. Data-parallel attention for MLA: <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-12-04-sglang-v0-4.md">SGLang v0.4 release blog</a>.
+</div>
+
+<footer class="lesson-nav"><a href="02_the_kv_cache.html"><span class="dir">Previous</span><span class="ttl">02 · The KV cache</span></a><a class="next" href="04_paged_attention.html"><span class="dir">Next</span><span class="ttl">04 · Paged attention</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w03-canvas');
+  if (!cv) return;
+  function divisors(n) { var o = []; for (var i = 1; i <= n; i++) if (n % i === 0) o.push(i); return o; }
+  var SHAPES = {
+    l70: { L: 80, h: 64, dh: 128 }, l8: { L: 32, h: 32, dh: 128 },
+    f7: { L: 32, h: 71, dh: 64 }, v3: { L: 61, h: 128, dh: 128, mla: true }
+  };
+  function $(id) { return document.getElementById(id); }
+  function opts(s) { var d = divisors(s.h); return s.mla ? ['MLA'].concat(d) : d; }
+  function kib(b) { return b >= 1048576 ? (b / 1048576).toFixed(2) + ' MiB' : (b / 1024).toFixed(1).replace(/\.0$/, '') + ' KiB'; }
+  function calc() {
+    var s = SHAPES[$('w03-m').value] || SHAPES.l70, o = opts(s), el = $('w03-k');
+    el.max = String(o.length - 1);
+    var i = Math.min(+el.value, o.length - 1), k = o[i], b = +$('w03-dt').value || 2;
+    var mha = 2 * s.L * s.h * s.dh * b, r = { s: s, k: k, b: b, mha: mha };
+    if (k === 'MLA') {
+      r.pt = 576 * s.L * b; r.ai = s.h * (2 * 576 + 2 * 512) / (576 * b); r.fl = 'MLA'; r.g = s.h + ' (all)';
+    } else {
+      r.pt = 2 * s.L * k * s.dh * b; r.ai = (4 * s.h * s.dh) / (2 * k * s.dh * b);
+      r.fl = k === s.h ? 'MHA' : k === 1 ? 'MQA' : 'GQA-' + k; r.g = String(s.h / k);
+    }
+    return r;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 320;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function hue(j, n) { return 'hsl(' + Math.round(360 * j / Math.max(1, n)) + ',62%,55%)'; }
+  function draw(r) {
+    var c = fit(), g = c.g, w = c.w, ink = '#1f2430', mute = '#8a8f9c', s = r.s;
+    g.clearRect(0, 0, w, c.h);
+    var pad = 20, U = w - 2 * pad, qy = 28, ky = 150, bh = 22;
+    var mla = r.k === 'MLA', nkv = mla ? 1 : r.k, G = mla ? s.h : s.h / r.k;
+    var qw = U / s.h, kw = Math.min(U / nkv, mla ? U * 0.5 : U);
+    var kx0 = pad + (U - kw * nkv) / 2;
+    g.font = '11px sans-serif'; g.fillStyle = mute; g.textAlign = 'left';
+    g.fillText('query heads: ' + s.h, pad, qy - 8);
+    g.globalAlpha = 0.45; g.lineWidth = 1;
+    for (var i = 0; i < s.h; i++) {
+      var grp = Math.floor(i / G), x1 = pad + (i + 0.5) * qw, x2 = kx0 + (grp + 0.5) * kw;
+      g.strokeStyle = hue(grp, nkv); g.beginPath(); g.moveTo(x1, qy + bh); g.bezierCurveTo(x1, qy + bh + 50, x2, ky - 50, x2, ky); g.stroke();
+    }
+    g.globalAlpha = 1;
+    for (i = 0; i < s.h; i++) { g.fillStyle = hue(Math.floor(i / G), nkv); g.fillRect(pad + i * qw + 0.5, qy, Math.max(1, qw - 1), bh); }
+    for (var j = 0; j < nkv; j++) {
+      g.fillStyle = mla ? '#5b4fd6' : hue(j, nkv); g.fillRect(kx0 + j * kw + 1, ky, Math.max(1, kw - 2), bh);
+    }
+    g.fillStyle = mute; g.textAlign = 'left';
+    g.fillText(mla ? 'cached per layer: one latent c_KV (512) + one RoPE key (64), shared by all heads'
+      : 'cached per layer: ' + nkv + ' key + ' + nkv + ' value head' + (nkv > 1 ? 's' : '') + ' of ' + s.dh + ' (' + r.fl + ')', pad, ky + bh + 16);
+    // log bar: bytes per token vs MHA
+    var by = 222, lo = Math.log10(1024), hi = Math.log10(8 * 1048576);
+    function X(v) { return pad + (Math.log10(v) - lo) / (hi - lo) * U; }
+    g.fillStyle = '#f1f2f7'; g.fillRect(pad, by, U, 26);
+    g.fillStyle = '#16a34a'; g.fillRect(pad, by, X(r.pt) - pad, 26);
+    g.strokeStyle = ink; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(X(r.mha), by - 6); g.lineTo(X(r.mha), by + 32); g.stroke(); g.setLineDash([]);
+    g.fillStyle = ink; g.fillText('MHA ' + kib(r.mha), Math.min(X(r.mha) + 4, w - 90), by - 8);
+    g.fillText('this layout ' + kib(r.pt) + ' per token', pad, by + 44);
+    g.fillStyle = mute; g.textAlign = 'center';
+    [1024, 10240, 102400, 1048576].forEach(function (v) { g.fillText(kib(v), X(v), by + 62); });
+  }
+  function update() {
+    var r = calc();
+    $('w03-k-v').textContent = String(r.k);
+    $('w03-fl').textContent = r.fl;
+    $('w03-g').textContent = r.g;
+    $('w03-pt').textContent = kib(r.pt);
+    var sv = r.mha / r.pt; $('w03-x').textContent = sv === 1 ? 'same as MHA' : Math.round(sv) + '× smaller';
+    $('w03-req').textContent = (r.pt * 8192 / 1e9).toFixed(2) + ' GB';
+    $('w03-ai').textContent = r.ai.toFixed(0);
+    draw(r);
+  }
+  var REAL = { l70: 8, l8: 8, f7: 1, v3: 'MLA' };   // the shipped layout of each shape
+  $('w03-m').addEventListener('change', function () {
+    var s = SHAPES[$('w03-m').value] || SHAPES.l70, o = opts(s), el = $('w03-k');
+    el.max = String(o.length - 1);
+    el.value = String(Math.max(0, o.indexOf(REAL[$('w03-m').value])));
+  });
+  ['w03-k', 'w03-m', 'w03-dt'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+'use strict';
+const path = require('path');
+const root = path.resolve(__dirname, '../../../../all_lessons');
+const { loadPage } = require('../../dom_probe.js');
+const t0 = Date.now(); let t = t0;
+const lap = (n) => { const x = Date.now(); console.log(n, ((x - t) / 1000).toFixed(2) + ' s'); t = x; };
+const page = loadPage(path.join(root, 'synthetic_vision_new', '11_what_braking_changes.html'), { dpr: 2, console: { log() {}, warn() {}, error() {} } });
+lap('loadPage');
+page.check('w11-crn', true); page.set('w11-pair', 'act'); lap('pair act');
+page.set('w11-z', 14); lap('set z 14');
+page.set('w11-z', 20); lap('set z 20');
+page.set('w11-j', 3); lap('set j 3');
+page.set('w11-det', 'aaaa'); lap('set det aaaa');
+page.set('w11-pair', 'det'); lap('pair det');
+page.check('w11-crn', false); lap('crn off');

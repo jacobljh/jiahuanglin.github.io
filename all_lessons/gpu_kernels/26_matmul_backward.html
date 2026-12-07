@@ -1,14 +1,14 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>26 · Matmul backward — the two-GEMM rule</title><link rel="stylesheet" href="../reinforcement_learning/lessons/style.css"><style>main{overflow-wrap:break-word}table{table-layout:fixed}th,td{overflow-wrap:anywhere}input[type="range"]{max-width:min(200px,44vw)}label.inline{flex-wrap:wrap;max-width:100%}</style></head>
-<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">26 · matmul backward</span><span class="step-pill">lesson 26 / 33</span></div></header><main>
+<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">26 · matmul backward</span><span class="step-pill">lesson 17 / 24</span></div></header><main>
 
 <h1>Matmul backward — the two-GEMM rule</h1>
-<p class="subtitle">Every learnable layer is a matmul, so every backward pass is built from <em>matmul backward</em>. One forward GEMM becomes <strong>two</strong> backward GEMMs of different shapes, with transposed operands and a reduction over the batch dimension. Get this kernel's layout and accumulation right and the rest of the backward is variations on it.</p>
+<p class="subtitle">Every learnable layer is a matmul, so every backward pass is built from <em>matmul backward</em>. One forward GEMM becomes <strong>two</strong> backward GEMMs of different shapes, with transposed operands and a reduction over the batch dimension. Get this kernel's layout and accumulation right and the rest of the backward is variations on it. The second half writes both backward GEMMs as Triton kernels: a stride swap for the transpose, a third grid axis for split-K.</p>
 
 <div class="callout">
   <div class="label">Builds on</div>
-  Lesson 25's claim that "backward is ~2× the forward FLOPs" comes from <em>here</em> — the 2× is literally two GEMMs. This lesson assumes the tiled-matmul (05), tensor cores (09), coalescing (04), and reductions (07) from Part I.
+  Lesson 25's claim that "backward is ~2× the forward FLOPs" comes from <em>here</em> — the 2× is literally two GEMMs. This lesson assumes the tiled-matmul (05), tensor cores (09), coalescing (04), and reductions (07) from Part I; the Triton kernels below are the tiled <code>tl.dot</code> GEMM of <a href="../triton_kernels/lessons/09_tiled_matmul.html">Triton lesson 09</a>, reversed.
 </div>
 
 <h2>The question this lesson answers</h2>
@@ -66,13 +66,125 @@ db = Σ<sub>rows</sub> dY  (shape N, a column reduction — if there's a bias)</
 <p>Both backward GEMMs name a transposed operand (<span class="math">Wᵀ</span>, <span class="math">Xᵀ</span>). The naive move — materialize the transpose in HBM first — costs a full read+write of the tensor and a non-coalesced access pattern (lesson 04). Nobody does that. Instead the GEMM kernel reads the operand with <strong>swapped strides</strong>: a "transpose" is just telling the tile loader that rows and columns trade roles. cuBLAS exposes this as the <code>transA</code>/<code>transB</code> op flags; in Triton it's which stride you multiply <code>tl.arange</code> by when you build the pointer block. The data never moves.</p>
 <p>The catch is on tensor cores (lesson 09): the <code>mma</code> instruction wants its fragments in a specific layout, so one transpose orientation lowers to a clean <code>mma</code> and the other may need an in-SMEM transpose or a layout conversion. This is why a backward GEMM can be measurably slower than the identically-sized forward GEMM even though the FLOPs match — the profiler shows it as extra SMEM traffic or a layout-conversion epilogue, not extra math.</p>
 
-<h2>Accumulate into the existing gradient (+=)</h2>
-<p>Weight gradients are not assigned, they are <strong>accumulated</strong>: <code>W.grad += dW</code>. Two reasons, both structural:</p>
+<h2>Writing both GEMMs in Triton</h2>
+<p>Both backward kernels are the forward tiled-matmul skeleton with two changes: the transposed operand is read with swapped strides, and <span class="math">dW</span> gets a third grid axis that splits the T-contraction.</p>
+
+<h3>The stride swap, as code</h3>
+<p>A matrix in memory is a base pointer plus two strides. For <span class="math">W ∈ ℝ<sup>K×N</sup></span> stored row-major (<code>stride_wk = N</code>, <code>stride_wn = 1</code>), element <span class="math">Wᵀ[n, k]</span> is the same byte as <span class="math">W[k, n]</span>; you only change which <code>arange</code> scales which stride:</p>
+<pre><code># W[k, n]  lives at  w_ptr + k*stride_wk + n*stride_wn
+# Wᵀ[n, k] is the SAME element — index it with the strides swapped:
+#   w_ptr + n*stride_wn + k*stride_wk
+# In the dX kernel we want a (BN × BK) tile of Wᵀ, contracting over N:
+w_block = w_ptr + offs_n[:, None]*stride_wn + (k + offs_k)[None, :]*stride_wk
+#                  ^ N index on rows           ^ K index on cols</code></pre>
+<p>The forward read <code>W[k, n]</code> with <code>(k+offs_k)[:,None]*stride_wk + offs_n[None,:]*stride_wn</code>. Same pointer; the two index vectors traded strides. That is the entire transpose. Whether it lowers to a clean <code>mma</code> or needs a layout conversion is the compiler's problem, which is the tensor-core catch above.</p>
+
+<h3>Kernel 1 · dX = dY · Wᵀ</h3>
+<pre><code>@triton.jit
+def dx_kernel(
+    dy_ptr, w_ptr, dx_ptr,
+    T, K, N,
+    s_dy_t, s_dy_n,            # dY strides (T×N)
+    s_w_k, s_w_n,              # W  strides (K×N) — NOT transposed in memory
+    s_dx_t, s_dx_k,            # dX strides (T×K)
+    BT: tl.constexpr, BK: tl.constexpr, BN: tl.constexpr,
+):
+    pid_t = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    offs_t = pid_t*BT + tl.arange(0, BT)        # rows of dX  (T)
+    offs_k = pid_k*BK + tl.arange(0, BK)        # cols of dX  (K)
+    offs_n = tl.arange(0, BN)                    # contraction (N)
+
+    acc = tl.zeros((BT, BK), dtype=tl.float32)   # fp32 accumulator, always
+    for n in range(0, N, BN):
+        nn = n + offs_n
+        dy = tl.load(                            # dY tile  (BT × BN)
+            dy_ptr + offs_t[:, None]*s_dy_t + nn[None, :]*s_dy_n,
+            mask=(offs_t[:, None] &lt; T) &amp; (nn[None, :] &lt; N), other=0.,
+        )
+        # Wᵀ tile (BN × BK): N on the ROW, K on the COL — the stride swap
+        wt = tl.load(
+            w_ptr + nn[:, None]*s_w_n + offs_k[None, :]*s_w_k,
+            mask=(nn[:, None] &lt; N) &amp; (offs_k[None, :] &lt; K), other=0.,
+        )
+        acc = tl.dot(dy, wt, acc)                # tensor cores fire
+
+    tl.store(
+        dx_ptr + offs_t[:, None]*s_dx_t + offs_k[None, :]*s_dx_k,
+        acc.to(tl.bfloat16),
+        mask=(offs_t[:, None] &lt; T) &amp; (offs_k[None, :] &lt; K),
+    )</code></pre>
+<p>Grid <code>(cdiv(T, BT), cdiv(K, BK))</code>: one program per output tile of <span class="math">dX</span>. The output is T×K with T huge, so the grid fills the GPU exactly like the forward. <span class="math">dX</span> is the easy one.</p>
+
+<h3>Kernel 2 · dW = Xᵀ · dY, with split-K as a third grid axis</h3>
+<p>Each program owns one K×N output tile <em>and</em> one slice of the T-contraction. With <code>SPLIT_T = 1</code> it is the only writer of its tile; with <code>SPLIT_T &gt; 1</code> several programs add partial sums into the same tile.</p>
+<pre><code>@triton.jit
+def dw_kernel(
+    x_ptr, dy_ptr, dw_ptr,
+    T, K, N,
+    s_x_t, s_x_k,              # X strides (T×K) — NOT transposed in memory
+    s_dy_t, s_dy_n,            # dY strides (T×N)
+    s_dw_k, s_dw_n,            # dW strides (K×N), fp32 buffer
+    SPLIT_T: tl.constexpr,     # number of T-slices (the split-K factor)
+    BK: tl.constexpr, BN: tl.constexpr, BT: tl.constexpr,
+):
+    pid_k = tl.program_id(0)
+    pid_n = tl.program_id(1)
+    pid_s = tl.program_id(2)               # which slice of T this program owns
+
+    offs_k = pid_k*BK + tl.arange(0, BK)   # rows of dW (K)
+    offs_n = pid_n*BN + tl.arange(0, BN)   # cols of dW (N)
+    offs_t = tl.arange(0, BT)              # contraction within my T-slice
+
+    chunk = tl.cdiv(T, SPLIT_T)            # this program walks [t0, t_end)
+    t0 = pid_s * chunk
+    t_end = tl.minimum(t0 + chunk, T)
+
+    acc = tl.zeros((BK, BN), dtype=tl.float32)
+    for t in range(t0, t_end, BT):
+        tt = t + offs_t
+        # Xᵀ tile (BK × BT): K on the ROW, T on the COL — strides swapped
+        xt = tl.load(
+            x_ptr + offs_k[:, None]*s_x_k + tt[None, :]*s_x_t,
+            mask=(offs_k[:, None] &lt; K) &amp; (tt[None, :] &lt; t_end), other=0.,
+        )
+        dy = tl.load(                      # dY tile (BT × BN)
+            dy_ptr + tt[:, None]*s_dy_t + offs_n[None, :]*s_dy_n,
+            mask=(tt[:, None] &lt; t_end) &amp; (offs_n[None, :] &lt; N), other=0.,
+        )
+        acc = tl.dot(xt, dy, acc)
+
+    dw_block = dw_ptr + offs_k[:, None]*s_dw_k + offs_n[None, :]*s_dw_n
+    mask = (offs_k[:, None] &lt; K) &amp; (offs_n[None, :] &lt; N)
+    if SPLIT_T == 1:
+        tl.store(dw_block, acc, mask=mask)       # sole writer: plain store
+    else:
+        tl.atomic_add(dw_block, acc, mask=mask)  # many writers: dw must be zeroed first</code></pre>
+<p>Grid <code>(cdiv(K, BK), cdiv(N, BN), SPLIT_T)</code>. Pick <code>SPLIT_T</code> so the total program count clears the SM count with room to spare; for K = N = 1024 at 128×128 tiles that is 64 tiles, so <code>SPLIT_T = 4</code> gives 256 programs on 132 SMs. Each partial is fp32, and so is the buffer it lands in.</p>
+
+<h3>Deterministic split-K</h3>
+<p>The <code>atomic_add</code> path finishes in whatever order the programs happen to run, so the fp32 sum differs in the last bits from run to run. When reproducibility matters, each slice writes its own partial into a <code>[SPLIT_T, K, N]</code> workspace with a plain store, and a second small kernel sums the slices in a fixed order:</p>
+<pre><code># dw_kernel writes dw_partial[pid_s] (no atomics); then:
+@triton.jit
+def dw_reduce_kernel(part_ptr, dw_ptr, SPLIT_T, KN, s_split, BLK: tl.constexpr):
+    pid = tl.program_id(0)
+    offs = pid*BLK + tl.arange(0, BLK)          # flat index into a contiguous K×N
+    acc = tl.zeros((BLK,), dtype=tl.float32)
+    for s in range(SPLIT_T):                    # fixed order ⇒ deterministic
+        acc += tl.load(part_ptr + s*s_split + offs, mask=offs &lt; KN, other=0.)
+    tl.store(dw_ptr + offs, acc, mask=offs &lt; KN)</code></pre>
+<p>The cost is one extra <code>SPLIT_T × K × N × 4</code>-byte workspace and one memory-bound pass over it: for K = N = 1024 and <code>SPLIT_T = 4</code>, 16 MB read and 4 MB written, a few microseconds on an H100.</p>
+
+<h2>Who adds into W.grad</h2>
+<p>Weight gradients are sums, over more than one backward call: <strong>gradient accumulation</strong> runs several micro-batch forward/backwards and sums their gradients before one optimizer step, and <strong>weight sharing</strong> (a tied embedding/unembedding, any weight reused in the graph) adds one contribution per use. Who performs that sum depends on how the kernel is wired:</p>
 <ul>
-  <li><strong>Gradient accumulation across micro-batches.</strong> To simulate a large batch on limited memory you run several micro-batch forward/backwards and sum their gradients before one optimizer step. The <span class="math">dW</span> kernel must add into the buffer, not overwrite it.</li>
-  <li><strong>Weight sharing.</strong> A tied embedding/unembedding, or any weight reused at multiple points in the graph, receives a gradient contribution from each use; they sum.</li>
+  <li><strong>Behind <code>torch.autograd.Function</code></strong> (lesson 25), the kernel returns a fresh <span class="math">dW</span> and the autograd engine adds it into <code>W.grad</code>. The <code>dw_kernel</code> above writes a new, zeroed buffer; reading and adding the old <code>.grad</code> yourself would count it twice.</li>
+  <li><strong>Fused gradient accumulation</strong> skips that extra add by having the GEMM epilogue write straight into the persistent fp32 gradient buffer (Megatron-LM's gradient-accumulation fusion does this for linear layers). Then the epilogue is a read-modify-write, and with split-K the partials use <code>atomic_add</code> into the live buffer:
+<pre><code># epilogue writing into a persistent fp32 grad buffer (SPLIT_T == 1)
+prev = tl.load(dw_block, mask=mask, other=0.)
+tl.store(dw_block, prev + acc, mask=mask)</code></pre></li>
 </ul>
-<p>So the <span class="math">dW</span> epilogue is a read-modify-write of the fp32 grad buffer, and the split-K partials must also add (not assign). This is why the grad buffer is commonly fp32 even in a bf16 model — repeated accumulation into bf16 would drift.</p>
+<p>Either way the accumulating buffer is fp32 even in a bf16 model: repeated accumulation into bf16 would drift.</p>
 
 <h2>Worked example: one MLP layer of a 7B model</h2>
 <p>Take the up-projection of a transformer MLP: K = 4096 (d_model), N = 14336 (d_ff), batch·seq T = 8192, bf16.</p>
@@ -89,11 +201,12 @@ db = Σ<sub>rows</sub> dY  (shape N, a column reduction — if there's a bias)</
 <tr><td>Materializing the transpose</td><td>An extra transpose kernel in the trace, doubled HBM on W/X.</td><td>Use op flags / swapped strides; never write a transposed copy.</td></tr>
 <tr><td>dW under-occupied</td><td>dW GEMM is slow despite matching forward FLOPs; low SM%.</td><td>split-K across the T contraction; reduce partials in fp32.</td></tr>
 <tr><td>Atomic split-K reduction</td><td>Bitwise-different loss across runs; failed reproducibility.</td><td>Deterministic split-K (workspace + reduction kernel) when you need it.</td></tr>
-<tr><td>Forgetting +=</td><td>Gradient accumulation silently broken; effective batch wrong.</td><td>Accumulate into the grad buffer; zero it only at the step boundary.</td></tr>
+<tr><td>Wrong owner of the +=</td><td>Gradient accumulation silently broken: either a fused epilogue overwrites the grad buffer, or a custom backward adds into <code>.grad</code> and autograd adds again.</td><td>Return a fresh dW from an <code>autograd.Function</code>; read-modify-write only when the kernel writes the persistent grad buffer itself. Zero at the step boundary.</td></tr>
+<tr><td>Split-K into an unzeroed buffer</td><td>dW off by whatever was in the allocation.</td><td>Allocate with <code>torch.zeros</code> (or the workspace path) before the atomic split.</td></tr>
 </tbody></table>
 
 <h2>Interactive · the three GEMMs and where dW chokes</h2>
-<p>Set the layer shape and batch. The widget draws forward, dX, and dW with their FLOPs and shows dW's output-tile count — the measure of how badly it under-fills the GPU before split-K. Watch dW's occupancy collapse as the weight shrinks and the batch grows.</p>
+<p>Set the layer shape and batch. The widget draws forward, dX, and dW with their FLOPs and shows dW's output-tile count — the measure of how badly it under-fills the GPU before split-K. Watch dW's occupancy collapse as the weight shrinks; growing T lengthens each tile's reduction but leaves the tile count unchanged.</p>
 
 <div class="widget"><div class="title">Forward vs dX vs dW: FLOPs and dW occupancy</div><p class="hint">dW output is K×N; tiled at 128×128 that's ⌈K/128⌉·⌈N/128⌉ output tiles. Fewer tiles than the ~132 SMs on an H100 ⇒ under-occupied ⇒ needs split-K over the T contraction.</p><div class="controls">
 <label class="inline">K (in-features) <input id="mm-K" type="range" min="512" max="16384" step="256" value="4096"><span class="val" id="mm-K-v">4096</span></label>
@@ -102,7 +215,7 @@ db = Σ<sub>rows</sub> dY  (shape N, a column reduction — if there's a bias)</
 </div><canvas id="mm-canvas" class="dist-canvas" height="230"></canvas><p class="hint" id="mm-note"></p></div>
 
 <h2>What this sets up</h2>
-<p>You can now read any backward GEMM: identify the contraction dimension, spot the transpose, and predict whether it needs split-K and fp32 accumulation. Next we apply this to the single biggest tensor in a language model — the logits — where the forward "matmul into a loss" and its backward must be <em>fused</em> or the [B·T, V] softmax and its gradient blow your memory budget.</p>
+<p>You can now read any backward GEMM — identify the contraction dimension, spot the transpose, and predict whether it needs split-K and fp32 accumulation — and write both in Triton. Next we apply this to the single biggest tensor in a language model — the logits — where the forward "matmul into a loss" and its backward must be <em>fused</em> or the [B·T, V] softmax and its gradient blow your memory budget.</p>
 
 <script>
 (function(){

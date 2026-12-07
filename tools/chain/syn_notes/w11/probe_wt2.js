@@ -1,0 +1,12 @@
+'use strict';
+const path = require('path'), vm = require('vm');
+const root = path.resolve(__dirname, '../../../../all_lessons');
+const { loadPage } = require('../../dom_probe.js');
+let t = Date.now(); const lap = (n) => { const x = Date.now(); console.log(n, ((x - t) / 1000).toFixed(2) + ' s'); t = x; };
+const page = loadPage(path.join(root, 'synthetic_vision_new', '11_what_braking_changes.html'), { dpr: 2, console: { log() {}, warn() {}, error() {} } });
+lap('loadPage');
+vm.runInContext("var __c=0, __s=0, __ep=0; var __f=SV.featureMap; SV.featureMap=function(x){__c++; return __f.apply(this,arguments);}; var __sc=SV.score; SV.score=function(m,x){__s++; return __sc.apply(this,arguments);}; var __e=SV.l11.episode; SV.l11.episode=function(){__ep++; return __e.apply(this,arguments);};", page.ctx);
+const rd = () => vm.runInContext("[__c,__s,__ep].join(',')", page.ctx);
+page.set('w11-z', 20); lap('set z 20, calls fm,score,episode = ' + rd());
+page.set('w11-z', 21); lap('set z 21, calls = ' + rd());
+page.set('w11-z', 21); lap('set z 21 again, calls = ' + rd());

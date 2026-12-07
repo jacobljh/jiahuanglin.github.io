@@ -1,0 +1,11 @@
+'use strict';
+const path = require('path');
+const ENG = path.resolve(__dirname, '../../verify/engine');
+const LAB = require(path.join(ENG, 'syn_lab.js')), SV = LAB.SV;
+const dir = path.resolve(__dirname, '../../../../all_lessons/synthetic_vision_new');
+require(path.join(dir, 'evidence.js')); const L = require(path.join(dir, 'l04_light.js')); require(path.join(dir, 'tables.js'));
+const t = SV.TABLES.swap.aaba, seed = 1;
+const r = LAB.canonPipe(L.program(SV.SIM0.look), 1600, seed, 'aaba').result;
+console.log('l04.program(SIM0.look) seed 1: realMiss', r.realMiss, 'table', t.realMiss[0], '| ownMiss', r.ownMiss, t.ownMiss[0], '| logsAlarm', r.logsAlarm, t.logsAlarm[0]);
+const same = JSON.stringify(L.scaleLook(SV.REAL.look, 1)) === JSON.stringify(SV.REAL.look);
+console.log('scaleLook(REAL.look, 1) deep-equals REAL.look:', same);

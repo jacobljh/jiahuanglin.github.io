@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 8: when the cache is full and a running request needs a block, the scheduler preempts. Swapping the victim's cache to CPU memory is cheaper per token, but stalls the batch on PCIe; recomputing it rides on idle decode compute and the prefix cache. vLLM V1 preempts the newest request by recompute.">
+<title>08 · Preemption | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">08 · Preemption</span><span class="step-pill">lesson 8 / 19</span></div></header>
+<main>
+
+<h1>Preemption</h1>
+<p class="subtitle">Lessons 4–7 quietly assumed a free block was always there when a request needed one. On a loaded server it is not. The scheduler must take blocks from a running request, and decide what to do with that request's cache. Copying it to CPU memory looks cheaper per token; throwing it away and recomputing it later turns out cheaper for everyone else, and it is the only option vLLM's V1 engine keeps.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A cost model is only as honest as its answer to "who pays?". Swap and recompute are both correct ways to evict a request, and on raw cost per token swap wins by a wide margin. But swap's cost lands on every request in the batch, as a stall before the next forward pass, while recompute's cost lands on the victim alone, and is paid in compute that decode steps were leaving idle anyway, on tokens the prefix cache often still holds. For an event that should be rare, the strategy that makes one request slower and everyone else unaffected is the right one.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 07</b>When the cache is full and a running request needs one more block, something has to give way.</span>
+  <span class="this"><b>This step</b>Evict the newest request and recompute its cache later rather than swap it out: recompute rides on idle decode compute and the prefix cache, while swap stalls the batch on PCIe.</span>
+  <span><b>Forces 09</b>Recomputing a prefix that another request already computed is waste; many requests share their beginnings.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Seven moves. (1) See how the pool runs dry. (2) Name the two ways to evict. (3) Price them naively: swap wins. (4) Add what the naive model leaves out: who waits, idle compute, the prefix cache. (5) Redo the comparison honestly, and find where it flips. (6) Choose the victim. (7) Keep preemption rare, and know what to watch.
+</div>
+
+<h2>1 · How the pool runs dry</h2>
+
+<p>The block pool is a fixed resource, sized once at start-up from the memory left after the weights. Three things exhaust it:</p>
+<ol>
+<li><strong>A large prompt arrives.</strong> A 6,000-token prompt needs ⌈6000/64⌉ = 94 blocks at vLLM's default block size of 64 tokens (v0.34.0, November 2026; at the earlier default of 16 it was 375) before its first token.</li>
+<li><strong>Running requests keep growing.</strong> Every decode step adds a token to every running request, and every 64 tokens each one needs another block. Admission (lesson 7) checked for room at the moment a request joined; it cannot know how long the request will run.</li>
+<li><strong>A burst</strong> pushes the running set above the working set the pool was sized for.</li>
+</ol>
+<p>Admission can say no: a waiting request simply stays waiting. A running request that needs a block cannot be told no without consequence, because it holds blocks of its own and its user is mid-stream. The scheduler has to take blocks from somebody. That is preemption, and the only real design question is what happens to the victim's cache.</p>
+
+<h2>2 · Two ways to evict</h2>
+
+<p><strong>Swap.</strong> Copy the victim's KV blocks from GPU memory to CPU memory over PCIe, and free the GPU blocks. When there is room again, copy them back and continue.</p>
+<p><strong>Recompute.</strong> Free the victim's KV blocks and keep only its token ids (a few kilobytes). When it is readmitted, run its prompt <em>and the tokens it already generated</em> through prefill again to rebuild the cache, then continue decoding. The output is unchanged: the cache is a pure function of the tokens.</p>
+<p>Both are correct. Swap spends PCIe bandwidth and pinned CPU memory; recompute spends GPU FLOPs.</p>
+
+<h2>3 · The naive cost model says: swap</h2>
+
+<p>Let the victim hold <span class="math">n</span> tokens (prompt plus generated). Take Llama-3.1-8B on one H100, as in lessons 6 and 7:</p>
+<ul>
+<li>cache per token: 2 · 32 layers · 8 KV heads · 128 · 2 bytes = 131,072 bytes;</li>
+<li>prefill compute: about 2 FLOPs per parameter per token (8.03 B parameters), plus causal attention, which over <span class="math">n</span> tokens adds about <span class="math">2 · L · d<sub>model</sub> · n²</span>;</li>
+<li>napkin rates: 989 TFLOPS dense BF16 at an assumed 50% in prefill; 3.35 TB/s HBM; an assumed 50 GB/s achieved over PCIe Gen5 to the host (the link's peak is 64 GB/s per direction).</li>
+</ul>
+<p class="math block">t<sub>swap</sub> ≈ 2 · n · 131,072 B / 50 GB/s     t<sub>recompute</sub> ≈ (2N · n + 2 · L · d<sub>model</sub> · n²) / (0.5 · 989 TFLOPS)</p>
+<p>For a 4,096-token victim the cache is 537 MB. Swapping it out and back moves 1.07 GB: about <strong>21.5 ms</strong>. Recomputing it is 70.2 TFLOP: about <strong>142 ms</strong> of a whole GPU. Per token, swap is about 6.6× cheaper, and the gap widens with context, because attention makes recompute quadratic while the copy stays linear.</p>
+
+<div class="callout warn"><div class="label">Where the naive model stops</div>
+It is tempting to conclude from this that vLLM swaps. It never did so for ordinary requests. The original engine (V0) recomputed by default; in its own source, "We use recomputation by default since it incurs lower overhead than swapping", and it swapped only when a sequence group held several sequences (beam search), where recompute was not supported. The V1 engine, the default since v0.8.0 (March 2025) and the only engine since v0.11.0 (October 2025), has no swap path at all. The naive model misses three things.
+</div>
+
+<h2>4 · What the naive model misses</h2>
+
+<h3>4a · Who waits: the victim, or the whole batch?</h3>
+<p>In V0, the block copies for a swap ran in the worker before that step's forward pass. The step could not start until the copy finished, so every request in the batch waited. A 21.5 ms swap in a 64-request batch costs 64 × 21.5 ms ≈ 1.37 request-seconds of added latency, to spare one request some recompute. Recompute delays only the victim. A copy on a separate stream, overlapped with compute, could hide the stall, but only by adding machinery (pinned buffers, a CPU-side allocator, stream synchronisation) to a path that should rarely run.</p>
+
+<h3>4b · Decode leaves the tensor cores idle</h3>
+<p>From lessons 6 and 7: a decode step is memory-bound. With 64 requests at 2,048 tokens it reads about 33 GB and takes 9.92 ms, while its matmuls need 1.10 TFLOP, 2.22 ms at 50% efficiency. About <strong>78% of the compute in every decode step is idle</strong>. Recomputing a victim's cache is a prefill, and since lesson 7 a prefill is just chunks that share the step's token budget with the decodes. With a budget that keeps each chunk inside that idle compute (section 5 checks what happens otherwise), the rebuild spreads over a few steps and costs the rest of the batch almost nothing.</p>
+
+<h3>4c · The prefix cache remembers what was "thrown away"</h3>
+<p>Freeing a block does not erase it. With prefix caching (on by default in V1, and the subject of lesson 9) a freed block keeps its content hash and stays findable until the allocator hands it to someone else; free blocks queue in least-recently-used order, and a request's blocks are returned in reverse, so its tail is reused first and its beginning last. The victim goes back to the <em>front</em> of the waiting queue and is readmitted as soon as blocks free up. Whatever of its early blocks has not been handed out by then is matched by the prefix cache, and only the overwritten tail is recomputed. Recompute need not start from zero.</p>
+
+<p>A fourth reason is engineering, not arithmetic: a rare path should be simple. The PagedAttention paper (2023) also measured the two directly: swapping "incurs excessive overhead with small block sizes", because a cache of small blocks becomes many small PCIe transfers that use the link poorly, while recompute's overhead does not depend on block size; for blocks of 16–64 tokens the two were comparable end to end, and recompute's overhead was never more than 20% of swapping's latency.</p>
+
+<h2>5 · The honest comparison, and where it flips</h2>
+
+<p>Count what each strategy costs <em>whom</em>, under the same napkin constants: a 4,096-token victim in a 64-request batch, with 60% of its prefix blocks still cached when it is readmitted.</p>
+
+<table>
+<tr><th></th><th>swap (V0, synchronous)</th><th>recompute (V1)</th></tr>
+<tr><td>work</td><td>1.07 GB over PCIe, out and back</td><td>1,638 tokens of prefill, 29.1 TFLOP</td></tr>
+<tr><td>stall added to every other request</td><td>21.5 ms each (1.37 request-seconds in all)</td><td>≈ 0 (fits in idle compute)</td></tr>
+<tr><td>victim's extra wait</td><td>21.5 ms, plus its turn in the queue</td><td>8 decode steps, about 79 ms</td></tr>
+</table>
+
+<p>One assumption sits under the right-hand column: the rebuild enters the batch in chunks no larger than a decode step's spare compute, about 237 tokens here (lesson 7), which takes a token budget near 300. With a larger budget the victim is rebuilt in fewer, longer steps, and each of them stretches for all its neighbours, exactly as in lesson 7's table: at a budget of 8,192 the 1,638 tokens go through in one step of about 61 ms, adding 51 ms for each of the 64 neighbours, 3.28 request-seconds, more than the swap's 1.37. The budget that protects decodes from a new prompt is the same one that protects them from a rebuild. And the 60% survival is an illustration, not a measurement.</p>
+
+<p>Recompute makes the victim wait longer and everyone else wait less. It breaks down at very long contexts. A 32,768-token victim with nothing cached needs about 0.81 PFLOP of recompute: 212 steps of idle compute, 2.1 s of waiting for the victim, against a swap that would cost the batch 11 request-seconds, so recompute still wins with 64 neighbours. With only 8 neighbours it flips: 1.72 s of victim wait against 1.37 request-seconds of batch stall, and swap is the better trade. That regime, long contexts on a lightly shared GPU, is why long-context serving gives the cache a second home in CPU memory or SSD. vLLM's KV offloading (<code>kv_offloading_size</code>, with a native or an LMCache backend, off unless set) and systems like LMCache exist for <em>reuse</em> across requests, not as an escape hatch for a full pool; lesson 10 builds that tier.</p>
+
+<div class="widget" id="w08">
+  <div class="title">Swap vs recompute for one preempted request</div>
+  <div class="hint">One victim, one running batch, the napkin constants of section 3. Top bar: swap, which stalls the whole batch. Bottom bar: recompute, packed into the idle compute of decode steps (each stripe is a step). Start at 4,096 tokens and 60% survival, then drag the context to 32k and survival to 0%. Then drop the batch to 8: with a long context, few neighbours and nothing cached, swap finally wins.</div>
+  <div class="controls">
+    <label class="inline">victim context n <input type="range" id="w08-n" min="512" max="32768" step="512" value="4096"> <span class="val" id="w08-n-v">4096</span></label>
+    <label class="inline">prefix blocks surviving <input type="range" id="w08-h" min="0" max="95" step="5" value="60"> <span class="val" id="w08-h-v">60%</span></label>
+    <label class="inline">running batch <input type="range" id="w08-b" min="8" max="256" step="8" value="64"> <span class="val" id="w08-b-v">64</span></label>
+    <label class="inline">model <select id="w08-m"><option value="8b" selected>Llama-3.1-8B, 1 × H100</option><option value="70b">Llama-3.1-70B, TP = 4 (per GPU)</option></select></label>
+  </div>
+  <canvas id="w08-canvas" style="height:240px" aria-label="Two bars comparing the batch stall of swap against the victim's recompute time in decode steps"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">swap: stall per request</div><div class="v" id="w08-swap">—</div></div>
+    <div class="metric"><div class="k">swap: cost to the batch</div><div class="v" id="w08-swapb">—</div></div>
+    <div class="metric"><div class="k">recompute: tokens to redo</div><div class="v" id="w08-tok">—</div></div>
+    <div class="metric"><div class="k">recompute: victim waits</div><div class="v" id="w08-rec">—</div></div>
+    <div class="metric"><div class="k">recompute on an idle GPU</div><div class="v" id="w08-alone">—</div></div>
+    <div class="metric"><div class="k">cheaper for the batch</div><div class="v" id="w08-v">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>var B    = 2 * m.L * m.hkv * m.d * 2 / m.tp;        // cache bytes per token per GPU
+var swap = 2 * n * B / PCIE;                          // out and back; stalls every request's step
+var redo = Math.round(n * (1 - h));                   // the tail the prefix cache lost
+var fl   = 2 * m.N / m.tp * redo                      // matmuls for the lost tokens
+         + 2 * m.L * m.dm / m.tp * (n * n - (n - redo) * (n - redo));   // their attention over the prefix
+var tMem = (2 * m.N / m.tp + batch * CTX * B) / HBM;  // one memory-bound decode step
+var free = tMem * PEAK * MFU - batch * (2 * m.N / m.tp + 4 * m.L * m.dm / m.tp * CTX);
+var steps = Math.ceil(fl / free);                     // decode steps of idle compute to rebuild
+// verdict: swap costs batch * swap request-seconds; recompute costs the victim steps * tMem</code></pre>
+  </details>
+</div>
+
+<h2>6 · Who gets preempted: newest first</h2>
+
+<p>Under the default first-come-first-served policy, V1 preempts the request at the tail of the running list, <code>self.running[-1]</code>: the most recently admitted one. Under the priority policy it preempts the request with the largest (priority value, arrival time), that is, the lowest priority, latest arrival breaking ties. The preemption itself is a few lines: free the request's blocks, set its computed-token count to zero, mark it preempted, and put it at the front of the waiting queue. If the request that needed the block is itself the newest, it preempts itself and waits. Two first-principles reasons for newest-first:</p>
+<ol>
+<li><strong>Least work lost.</strong> The newest request has generated the fewest tokens and holds the least cache, so it has the least to rebuild.</li>
+<li><strong>Least tail damage.</strong> An old request has already been in the system longest. Preempting it adds a rebuild and a second wait to the latency that is already the largest.</li>
+</ol>
+<p>Requeuing at the front bounds the victim's second wait: it does not go behind requests that arrived after it.</p>
+
+<h2>7 · Keep it rare, and watch it</h2>
+
+<p>A preempted request pays twice: part of its work is lost, and it waits to be readmitted. Under sustained overload, tail latency shows a sharp knee at the request rate where the pool first saturates: below the knee there are no preemptions, above it the tail grows quickly. A steady preemption rate means the pool is too small for the traffic, not that preemption is slow, and the fixes are capacity:</p>
+<ul>
+<li><strong>Watch the counter.</strong> vLLM exports a count of preemptions in its metrics. Non-zero and rising means the cache, not the scheduler, is the problem.</li>
+<li><strong>Cap concurrency.</strong> <code>max_num_seqs</code> limits how many requests run at once; fewer running requests, fewer surprises from their growth, lower throughput.</li>
+<li><strong>Give the pool more memory or fewer bytes per token.</strong> <code>gpu_memory_utilization</code> (as of v0.34.0 the pool is sized from memory actually free after warm-up by default), an FP8 cache, or a GQA or MLA model (lesson 3) all move the knee to the right.</li>
+<li><strong>Admit by service level.</strong> Delaying or rejecting a request that would force a preemption trades throughput for a protected tail.</li>
+</ul>
+
+<h2>Where this points next</h2>
+
+<p>Section 4c already leaned on something powerful: a freed block keeps its content hash, so a request that comes back can find its own beginning still in memory. Look at that from the other side. Many requests that are not the same request still begin the same way: one system prompt in front of every chat, one long document in front of many questions, one few-shot preamble in front of every call of a tool. Each of them, when admitted, prefills tokens some other request already turned into keys and values minutes ago. Recomputing a prefix that another request already computed is waste; many requests share their beginnings. Lesson 9 makes the cache findable by content so that every request reuses every block it shares.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+When a running request needs a block and none is free, the scheduler <strong>preempts</strong>. Swap is cheaper per token (<strong>21.5 ms vs 142 ms</strong> for a 4,096-token Llama-3.1-8B victim) but stalls the whole batch (about 1.37 request-seconds at batch 64). Recompute costs only the victim when the token budget keeps it inside the <strong>~78% of compute decode leaves idle</strong>, and it often finds most of its prefix still in the cache. So <strong>vLLM V1 preempts the newest request by recompute</strong>: free its blocks, zero its computed tokens, put it at the front of the queue. The trade flips only for very long contexts with few neighbours, which is why long-context serving adds a CPU or SSD tier for reuse. A steady preemption rate means the pool is too small.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Price swap and recompute for a 4,096-token Llama-3.1-8B request on an H100. <em>(§3 — 537 MB each way, about 21.5 ms at 50 GB/s; about 70 TFLOP, about 142 ms at 50% of peak.)</em></li>
+<li>Recompute costs more FLOPs; why does vLLM prefer it? <em>(§4 — swap stalls the whole batch; recompute uses idle decode compute and the prefix cache often keeps most of the victim's blocks.)</em></li>
+<li>Did vLLM ever default to swap? <em>(§3 — no: V0 recomputed by default and swapped only multi-sequence groups such as beam search; V1 has no swap path.)</em></li>
+<li>Which request does V1 preempt, and where does it go? <em>(§6 — the most recently admitted running request under FCFS; front of the waiting queue, computed tokens reset to zero.)</em></li>
+<li>When would swap be the better choice? <em>(§5 — very long contexts, little cached, few neighbours: e.g. 32k tokens at batch 8.)</em></li>
+<li>Why does block size matter for swap but not for recompute? <em>(§4c — small blocks make swap many small PCIe transfers; recompute never touches them.)</em></li>
+<li>The preemption counter is steadily non-zero. What do you change? <em>(§7 — capacity: cap concurrency, give the pool memory, shrink bytes per token, or admit by service level.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> (Kwon et al., SOSP 2023, §7.3 swap vs recompute); vLLM v0.34.0: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/sched/scheduler.py">V1 scheduler</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/configuration/optimization.md">optimization and tuning docs</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/prefix_caching.md">prefix caching design</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py">cache config</a>; the V0 scheduler at <a href="https://github.com/vllm-project/vllm/blob/v0.6.0/vllm/core/scheduler.py">v0.6.0</a>; release notes <a href="https://github.com/vllm-project/vllm/releases/tag/v0.8.0">v0.8.0</a>, <a href="https://github.com/vllm-project/vllm/releases/tag/v0.11.0">v0.11.0</a> and <a href="https://github.com/vllm-project/vllm/releases/tag/v0.34.0">v0.34.0</a>; <a href="https://arxiv.org/abs/2510.09665">LMCache</a>; <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a> (PCIe Gen5 128 GB/s total).
+</div>
+
+<footer class="lesson-nav"><a href="07_one_token_budget.html"><span class="dir">Previous</span><span class="ttl">07 · One token budget</span></a><a class="next" href="09_prefix_caching.html"><span class="dir">Next</span><span class="ttl">09 · Prefix caching</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w08-canvas');
+  if (!cv) return;
+  function wbytes(L, D, F, K, hd) { return L * (2 * D * (D + 2 * K * hd) + 2 * D * D + 6 * D * F) + 2 * 128256 * D * 2; }
+  var MODELS = {
+    '8b':  { N: wbytes(32, 4096, 14336, 8, 128) / 2, L: 32, hkv: 8, d: 128, dm: 4096, tp: 1 },
+    '70b': { N: wbytes(80, 8192, 28672, 8, 128) / 2, L: 80, hkv: 8, d: 128, dm: 8192, tp: 4 }
+  };
+  var PEAK = 989e12, MFU = 0.5, HBM = 3.35e12, PCIE = 50e9, CTX = 2048;
+  function $(id) { return document.getElementById(id); }
+  function fmtMs(x) { if (!isFinite(x)) return '∞'; if (x >= 1000) return (x / 1000).toFixed(2) + ' s'; return x.toFixed(x < 100 ? 1 : 0) + ' ms'; }
+  function cost() {
+    var m = MODELS[$('w08-m').value] || MODELS['8b'];
+    var n = +$('w08-n').value, h = +$('w08-h').value / 100, batch = +$('w08-b').value;
+    var B = 2 * m.L * m.hkv * m.d * 2 / m.tp;
+    var swap = 2 * n * B / PCIE * 1e3;
+    var redo = Math.round(n * (1 - h));
+    var fl = 2 * m.N / m.tp * redo + 2 * m.L * m.dm / m.tp * (n * n - (n - redo) * (n - redo));
+    var tMem = (2 * m.N / m.tp + batch * CTX * B) / HBM;
+    var free = tMem * PEAK * MFU - batch * (2 * m.N / m.tp + 4 * m.L * m.dm / m.tp * CTX);
+    var steps = free > 0 ? Math.max(1, Math.ceil(fl / free)) : Infinity;
+    return { n: n, batch: batch, swap: swap, swapBatch: swap * batch, redo: redo, stepMs: tMem * 1e3, steps: steps,
+             restore: steps * tMem * 1e3, alone: fl / (PEAK * MFU) * 1e3 };
+  }
+  function css(nm, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(nm) : ''; return (v && v.trim()) || fb; }
+  function render() {
+    $('w08-n-v').textContent = $('w08-n').value;
+    $('w08-h-v').textContent = $('w08-h').value + '%';
+    $('w08-b-v').textContent = $('w08-b').value;
+    var c = cost(), recWins = c.swapBatch > c.restore;
+    $('w08-swap').textContent = fmtMs(c.swap);
+    $('w08-swapb').textContent = (c.swapBatch / 1000).toFixed(2) + ' request-s';
+    $('w08-tok').textContent = c.redo.toLocaleString('en-US') + ' tokens';
+    $('w08-rec').textContent = (isFinite(c.steps) ? c.steps + ' steps ≈ ' : '') + fmtMs(c.restore);
+    $('w08-alone').textContent = fmtMs(c.alone);
+    $('w08-v').textContent = recWins ? 'recompute' : 'swap';
+    var dpr = window.devicePixelRatio || 1, W = cv.clientWidth || 680, H = cv.clientHeight || 240;
+    cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); g.clearRect(0, 0, W, H);
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), red = '#dc2626';
+    var narrow = W < 520, padL = narrow ? 10 : 110, padR = 12, top = 34, w = W - padL - padR;
+    var maxMs = Math.max(c.swap, isFinite(c.restore) ? c.restore : 0, c.stepMs * 2) * 1.08;
+    function x(ms) { return padL + Math.min(1, ms / maxMs) * w; }
+    g.font = '11px sans-serif'; g.fillStyle = mute; g.textAlign = 'left';
+    g.fillText('time to make the victim whole (ms); grid lines = decode steps of ' + fmtMs(c.stepMs), narrow ? 10 : padL, 14);
+    g.strokeStyle = css('--border', '#e5e9f0'); g.lineWidth = 1;
+    for (var s = c.stepMs; s < maxMs; s += c.stepMs) { var gx = x(s); if (gx - padL < 4) continue; g.beginPath(); g.moveTo(gx, top - 6); g.lineTo(gx, H - 40); g.stroke(); }
+    var y1 = top + 8; g.fillStyle = mute; g.fillText('swap', narrow ? 10 : 12, narrow ? y1 - 3 : y1 + 18); if (narrow) y1 += 2;
+    g.fillStyle = red; g.fillRect(padL, y1, Math.max(2, x(c.swap) - padL), 26);
+    g.fillStyle = mute; var t1 = 'stalls all ' + c.batch + ' requests ' + fmtMs(c.swap);
+    g.fillText(t1, Math.min(x(c.swap) + 6, W - padR - g.measureText(t1).width), y1 + 40);
+    var y2 = y1 + 68; g.fillText('recompute', narrow ? 10 : 12, narrow ? y2 - 3 : y2 + 18); if (narrow) y2 += 2;
+    var nSteps = isFinite(c.steps) ? c.steps : 0, per = (x(c.restore) - padL) / Math.max(1, nSteps);
+    for (var i = 0; i < nSteps && padL + i * per < padL + w; i++) { g.fillStyle = acc; g.fillRect(padL + i * per, y2, Math.max(1, per - (per > 4 ? 2 : 0)), 26); }
+    if (!isFinite(c.steps)) { g.fillStyle = red; g.fillText('no idle compute left', padL, y2 + 18); }
+    g.fillStyle = mute; var t2 = 'only the victim waits: ' + fmtMs(c.restore);
+    g.fillText(t2, Math.max(padL, Math.min(x(c.restore) + 6, W - padR - g.measureText(t2).width)), y2 + 40);
+    g.fillStyle = recWins ? '#15803d' : '#d97706'; g.font = '12px sans-serif';
+    g.fillText((recWins ? 'recompute costs the batch less' : 'swap would cost the batch less here') + ' (recompute on an idle GPU: ' + fmtMs(c.alone) + ')', narrow ? 10 : padL, H - 12);
+  }
+  ['w08-n', 'w08-h', 'w08-b', 'w08-m'].forEach(function (id) { $(id).addEventListener('input', render); $(id).addEventListener('change', render); });
+  if (window.addEventListener) window.addEventListener('resize', render);
+  render();
+})();
+</script>
+</body>
+</html>

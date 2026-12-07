@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Writes tools/chain/batons_rob.json and batons_dat.json (source of truth for the two series' chain)."""
+import json
+from pathlib import Path
+
+OUT = Path("/Users/jacob/Desktop/Interview/jiahuanglin.github.io/tools/chain")
+
+ROB = {
+    "series": "robot_model_training",
+    "title": "Training a Robot Model, from first principles",
+    "crumb": "robot_model_training",
+    "total": 15,
+    "parts": [
+        {"name": "Copy a person", "lessons": [1, 3],
+         "blurb": "A controller from demonstrations, why it fails in the loop, and the labels that repair it."},
+        {"name": "What the data really is", "lessons": [4, 6],
+         "blurb": "People are not functions, so policies output distributions; committing to sequences; and feedback built into the action itself."},
+        {"name": "Where more data comes from", "lessons": [7, 11],
+         "blurb": "How much is enough, other bodies, video without actions, the signal a camera lacks, and simulation."},
+        {"name": "Beyond the demonstrator", "lessons": [12, 15],
+         "blurb": "A score as the only teacher, the anatomy of the model, the training recipe, and the evaluation that pays for it all."},
+    ],
+    "lessons": [
+        {"n": 1, "slug": "01_the_policy_contract", "title": "Copy a person who knows: behaviour cloning", "short": "behaviour cloning",
+         "move": "Turn demonstrations into a controller by regression, and measure it two ways: how well it copies, and whether the task gets done.",
+         "sum": "Why a cached policy beats planning at every step, what a demonstration is, a nearest-demo regressor, and the two numbers that disagree: copy error on held-out frames and success when the policy runs."},
+        {"n": 2, "slug": "02_the_policy_writes_its_own_test_set", "title": "The policy writes its own test set", "short": "the closed loop",
+         "move": "Derive how a policy's own mistakes become its next input: a loop gain and an extrapolation error that make cost grow as the square of the horizon.",
+         "sum": "The deviation recursion, the funnel the data draw around the demonstrations, the chance of escaping it each step, the quadratic cost and its measured exponent, and what more data of the same kind does not change."},
+        {"n": 3, "slug": "03_labels_on_your_own_states", "title": "Labels on your own states: DAgger and corrections", "short": "own-state labels",
+         "move": "Put the states the policy reaches into the training set, labelled by the expert: aggregate, retrain, repeat.",
+         "sum": "DAgger on the slalom, why it beats more demonstrations and noise injection at the same label budget, and what happens when the labeller is a person who has to take over to be accurate."},
+        {"n": 4, "slug": "04_people_are_not_functions", "title": "People are not functions: distributions over actions", "short": "distributions",
+         "move": "Replace the single answer by a distribution over actions and sample it, so that two good routes stay two routes.",
+         "sum": "The average of two routes, why squared error returns it, nearest-demo sampling, a mixture head and a codebook of prototypes, and the dithering that sampling at every step still allows."},
+        {"n": 5, "slug": "05_commit_action_chunks", "title": "Commit: action chunks", "short": "chunks",
+         "move": "Sample a whole sequence of actions at once and execute it, so that the choice of route is made once.",
+         "sum": "Mode-hopping measured, chunk length against the number of decisions, and the open-loop cost: noise that velocity commands integrate over the length of the chunk."},
+        {"n": 6, "slug": "06_feedback_in_the_action", "title": "Targets, not velocities: feedback in the action", "short": "targets",
+         "move": "Make the output a target position tracked by a stiff controller, so that the plant's noise is corrected every step instead of accumulating.",
+         "sum": "Why a velocity output is an integrator and a tracked target is not, the loop gain of each, the units and resolution of an action, what stiffness costs, and why targets copy the demonstrations' world."},
+        {"n": 7, "slug": "07_how_much_data_coverage", "title": "How much data: the coverage law", "short": "coverage",
+         "move": "Measure how success on a new layout grows with the number of layouts and demonstrations, and derive the exponent from what a local learner can reach.",
+         "sum": "Error as distance to the nearest demonstrated layout, power laws in the number of layouts, why repeating a layout buys almost nothing, and what ninety percent costs in operator-hours."},
+        {"n": 8, "slug": "08_other_bodies", "title": "Other bodies: units, pooling, interference", "short": "other bodies",
+         "move": "Pool demonstrations from other arms by writing the action in a space every arm shares, and let each body supply its own joint-level controller.",
+         "sum": "Why joint-angle actions from another arm are wrong labels, end-effector targets with per-body inverse kinematics, the benefit of pooling and the interference when bodies differ."},
+        {"n": 9, "slug": "09_watching_video", "title": "Watching: learning from video without actions", "short": "video",
+         "move": "Infer the missing actions from motion with a model trained on a few labelled hours, then train on the pseudo-labelled video.",
+         "sum": "An inverse-dynamics model from labelled motion, pseudo-labels at scale, how label error propagates, and what a change of state cannot reveal: force, effort, intent."},
+        {"n": 10, "slug": "10_what_cameras_cannot_see", "title": "What cameras cannot see: contact and force", "short": "contact",
+         "move": "Give the policy the signal the task depends on, force, and an action that yields to it, instead of position alone.",
+         "sum": "Insertion with a millimetre of clearance, the success ceiling of a position-only policy, compliance and force feedback, and why the force has to be in the data."},
+        {"n": 11, "slug": "11_simulation_gap", "title": "Simulation: unlimited data, wrong physics", "short": "simulation",
+         "move": "Train in a simulator and close the gap with randomised physics and a few real rollouts for calibration.",
+         "sum": "A plant mismatch measured as lost success, randomisation width against caution, system identification from a few real rollouts, and the interior optimum between them."},
+        {"n": 12, "slug": "12_reward_as_teacher", "title": "A score as the only teacher: reinforcement learning", "short": "RL",
+         "move": "Improve a policy from a reward alone: sample the policy, keep what scored, and start from a good prior so that few attempts are needed.",
+         "sum": "Policy-gradient and evolution-strategy updates on the Bench, attempts needed from scratch against from a cloned prior, the residual formulation, and the sample arithmetic in robot-hours."},
+        {"n": 13, "slug": "13_anatomy_two_clocks", "title": "Anatomy of a robot model: two clocks", "short": "architecture",
+         "move": "Split the model into a slow reasoner and a fast action network, and decide what each must do within its own clock.",
+         "sum": "The latency budget of a control loop, what a vision-language backbone adds and costs, an action expert that emits chunks, and the staleness between the two clocks."},
+        {"n": 14, "slug": "14_the_training_recipe", "title": "The recipe: stages, mixtures and forgetting", "short": "recipe",
+         "move": "Train in stages and keep old data in the mixture, so that what the model knew survives what it is taught.",
+         "sum": "Pretrain, post-train, correct; the forgetting curve of fine-tuning on a few tasks; the co-training ratio that prevents it; how to notice the loss."},
+        {"n": 15, "slug": "15_evaluation_you_can_afford", "title": "Evaluation you can afford", "short": "evaluation",
+         "move": "Treat the success rate as a count of trials: put an interval on it, size the experiment for the difference you care about, and price it.",
+         "sum": "Wilson intervals for twenty trials, the minimum detectable difference, trials per arm, rank reversals between metrics, and the robot-weeks an honest evaluation costs."},
+    ],
+    "batons": {
+        "S00-01": "A trained world model answers what would happen if the robot did something, and it has never chosen anything: it has no goal, and the data it is tested on do not change when it is used. A robot has to choose, about twenty times a second, from what it has just sensed, and the cheapest teacher for a chooser is a person who already is one. What does a robot learn by copying a person doing the task, and how would we know it had learned it?",
+        "S01-02": "A policy cloned from twenty demonstrations copies the expert to within a few percent on frames it has never seen, makes about four times that error on the frames it produces itself, and fails more than a third of the time on a course of five posts and more than half the time on six. The two kinds of frame come from different places: the first from where the expert went, the second from where the policy goes. Why is a policy that is accurate where the expert went lost where it goes, and how fast does the loss grow with the length of the task?",
+        "S02-03": "A policy's mistakes land it in states its training data never showed, where its next action is a guess, so one slip is charged for every step that follows: the cost grows as the square of the horizon unless the loop pulls the policy back or the training data include the states the policy reaches. More demonstrations recorded the same way leave the curve where it is. The only one who knows what to do in a state the policy has just wandered into is the expert. Can the expert label the states the policy visits, and what does that cost?",
+        "S03-04": "Training on the policy's own states, with the expert's actions as labels, takes a policy that finishes five posts about six times in ten to one that finishes them about nineteen times in twenty after four rounds of five rollouts, and a person supplies those labels best by taking over when the policy goes wrong. But people are not functions: asked from the same pose, or asked by two operators, one goes left of the post and another right, and a regression asked to fit both returns their average, a route that runs into the post. What should a policy output when the right action is not one point?",
+        "S04-05": "A policy that outputs a distribution over actions, and acts by sampling it, recovers both routes instead of their collision. But it draws a new sample at every step, and near the fork each draw can pick a different route: the arm dithers between them and a quarter of the rollouts still end in a post. Committing to one route for a while would stop the dithering, at the price of not looking while committed. How long should a policy commit, and what should it commit to?",
+        "S05-06": "Sampling a whole sequence of actions at once and executing it commits the policy to one route, and the dithering stops. But the sequence is a list of velocities, a velocity command is added to the joint angles at every step, and every bit of noise in the plant stays added for the whole chunk: the longer the chunk, the further the arm drifts from where the sequence meant it to be, and the gain from committing is paid back as drift. What should the policy output, so that the plant's noise does not accumulate while it commits?",
+        "S06-07": "A chunk of target positions, tracked by a stiff controller that pulls the arm back to the target at every step, removes the accumulation: on the demonstrated layout the policy completes the course nearly every time at any chunk length. But targets are anchored to where the demonstrations were. Shift the vases by a few centimetres and the policy walks faithfully into them. The policy has to read where the vases are and generalise across layouts, and nobody has said how many layouts that takes. How does success on a new layout grow with the data, and which data buy it?",
+        "S07-08": "For a policy that generalises only to what resembles its data, the error on a new layout is the distance to the nearest demonstrated layout, so success grows with the number of different layouts, with a power set by how many numbers describe a layout, and hardly at all with more demonstrations of a layout already seen. Ninety percent costs about a hundred layouts when two numbers describe a layout, and every further number multiplies that by the range it varies over divided by the width one layout covers; a real scene is described by many more than two numbers, and one arm cannot pay for that. Other laboratories have already collected such data, on other arms. What can a robot use from demonstrations made on a body that is not its own?",
+        "S08-09": "Demonstrations from other bodies help when the action is written in a space every body shares, the place the hand should go, and each arm turns that into its own joint motions; written in joint angles they are worse than no data. Pooled this way, all the robot demonstrations ever recorded are a small fraction of what people have filmed themselves doing, and the video has no actions in it. What can be learned from watching, and what is missing from the video that no amount of it can supply?",
+        "S09-10": "A model that infers the missing actions from a few hours of labelled motion can turn a large pile of video into demonstrations, and what it learns is what to do next, not how hard to push. Video records where things moved, never the force that moved them: an insertion with a millimetre of clearance, watched through a camera that cannot resolve a millimetre, looks the same when it succeeds and when it jams. What must a policy sense, and how must it act, when the task is decided by something the camera cannot see?",
+        "S10-11": "A policy that feels force and yields to it, instead of holding a position stiffly, inserts the peg where position control jams, and the force it needs is in the data only if someone recorded it with a force sensor in the loop, on a real robot, slowly, with wear. A simulator produces force, actions and unlimited demonstrations, at the price of a physics that is not quite the real one. How wrong can a simulator be before a policy trained in it fails on the robot, and what buys back the difference?",
+        "S11-12": "A simulator is worth using when its error is narrower than the policy can tolerate: randomising the physics widens what a policy survives at the price of a more cautious motion, and calibrating the simulator on a few real rollouts narrows the gap itself. Both assume there is someone in the simulator to copy, a scripted expert or a planner. For most tasks that matter there is no such expert, only a way to tell whether the task was done. What can be learned from a score alone, and how many attempts does it take?",
+        "S12-13": "Learning from a score alone works, slowly, on a small task, and works in an afternoon of robot time only when it starts from a policy that is already nearly right and learns a small correction. Every source so far feeds that starting point: demonstrations, other bodies, video, force, simulation. It is one model that must read language and images, feel force, emit chunks, and still answer within one control step. How is such a model built, and what does it cost to run it at the speed of the robot?",
+        "S13-14": "A large model that reads and reasons is too slow to steer an arm directly, so it runs slowly and hands a plan to a small fast network that runs at the control rate, and the split decides what each part must be trained on. Training the parts in order, on data of very different size and quality, has its own failure: fine-tuning on a few dozen tasks raises every number we track while erasing what the language model knew. In what order, on what mixture, should the pieces be trained, and how do we notice the loss?",
+        "S14-15": "Staging the training and mixing the old data into the new keeps the language the model started with, at a measurable price in speed and in the tasks it learns. We now have a recipe and a checkpoint, and need to say whether the checkpoint is better than the last one. An evaluation is a count of trials, and each trial costs a robot and a person for minutes. How many trials does it take to tell one policy from another, and what does that do to the cost of the whole programme?",
+        "S15-x": "Twenty trials cannot tell seventy-six percent from sixty-eight, telling a ten-point improvement apart takes hundreds of trials per policy, and a programme that evaluates honestly spends more robot time on evaluation than on training. The programme also needs data of several kinds, each from a source with a different price, a different usefulness and a different shelf life. How much of each kind do we need, in what unit can they even be compared, and what does each cost?",
+    },
+}
+
+DAT = {
+    "series": "embodied_training_data",
+    "title": "What the Training Eats, from first principles",
+    "crumb": "embodied_training_data",
+    "total": 9,
+    "parts": [
+        {"name": "Value and price", "lessons": [1, 2],
+         "blurb": "Every source of data in one unit, then in dollars, and the two rankings that disagree."},
+        {"name": "How value moves", "lessons": [3, 5],
+         "blurb": "Diminishing returns, a stock of corrections that keeps its value while its supply runs out, and a fleet that pays for its supervisors only above a success rate."},
+        {"name": "Spending it", "lessons": [6, 9],
+         "blurb": "The allocation problem, the effective size of a dataset, the bill for moving it, and the honest answer."},
+    ],
+    "lessons": [
+        {"n": 1, "slug": "01_exchange_rates", "title": "An hour is not an hour: exchange rates", "short": "exchange rates",
+         "move": "Measure every source in the same unit: how many hours of your own robot's demonstrations an hour of it replaces.",
+         "sum": "The Bench as a laboratory: an hour of another arm's data, of labelled video, of simulation or of corrections weighed against hours of your own, and the sources whose rate is zero."},
+        {"n": 2, "slug": "02_prices_and_the_ledger", "title": "What an hour costs: prices and the ledger", "short": "prices",
+         "move": "Build each source's price per hour from labour, throughput, compute and authoring, and divide it by the source's exchange rate.",
+         "sum": "Operator-hours, resets and discards, compute and authoring cost; the cost per effective hour of every source; two rankings that disagree; the columns no cheap source supplies."},
+        {"n": 3, "slug": "03_diminishing_returns", "title": "The thousandth hour: diminishing returns", "short": "diminishing returns",
+         "move": "Measure the value curve of each source and buy until the marginal value per dollar is equal across sources.",
+         "sum": "Learning curves as power laws, marginal value, where each source saturates, and why the cheapest source changes as you buy."},
+        {"n": 4, "slug": "04_perishable_data", "title": "Is data perishable? Shelf life and the supply of corrections", "short": "perishable data",
+         "move": "Classify data by how long it stays useful: capital that keeps its value, inventory that saturates, and corrections, whose value lasts as long as the policy stays among the states they were made in.",
+         "sum": "The relevance of old corrections to a retrained policy, measured across generations (it does not fall); where it does fall (the world moves outward); why the supply of corrections, not the stock, runs out; and what demonstrations and force recordings keep."},
+        {"n": 5, "slug": "05_the_flywheel", "title": "The flywheel: a fleet as a source", "short": "the flywheel",
+         "move": "Model deployment as a data source whose supply depends on the policy's own success, and find the success rate at which it pays for itself.",
+         "sum": "A fleet with supervisors on the Bench: data per day, value per correction, supervision cost, the take-off condition and the cost of each percentage point."},
+        {"n": 6, "slug": "06_the_allocation_problem", "title": "Spending the budget: the allocation problem", "short": "allocation",
+         "move": "Maximise the weakest capability under a budget by marginal value per dollar: a sequence of purchases, not a mixture.",
+         "sum": "Capabilities that compose like a product, saturation scales that differ by orders of magnitude, the greedy sequence, and why the instrument for a column comes before its price rank."},
+        {"n": 7, "slug": "07_effective_hours", "title": "Effective hours: duplicates, quality and collapse", "short": "effective hours",
+         "move": "Count effective rather than recorded hours: discount duplicates, weight by quality, and watch for loss of the tail in loops.",
+         "sum": "Effective sample size, clusters of duplicates that are up-weighted and not merely wasted, tail coverage that decays as a dataset repeats, and training on your own samples."},
+        {"n": 8, "slug": "08_moving_the_bits", "title": "Moving the bits: the infrastructure bill", "short": "infrastructure",
+         "move": "Price the pipeline: bytes per hour, decode throughput, and the time an accelerator spends waiting for data.",
+         "sum": "Raw and stored bytes per training token, decode-bound pipelines, the cores needed to feed one accelerator, and utilisation against resolution and frame rate."},
+        {"n": 9, "slug": "09_what_it_eats", "title": "What does embodied training eat the most?", "short": "the honest answer",
+         "move": "Combine value, price, shelf life, effective size and transport into one procedure for what to buy next.",
+         "sum": "Both rankings, the structural zeros, the capital, inventory and corrections classification, the flywheel threshold, and a worked purchase plan."},
+    ],
+    "batons": {
+        "S00-01": ROB["batons"]["S15-x"],
+        "S01-02": "Measured on the Bench, an hour of another arm's demonstrations replaces a fraction of an hour of your own, an hour of labelled video a smaller fraction, an hour of simulation a fraction that depends on the gap, and a source that lacks a column the task needs replaces none of it, however many hours there are. Exchange rates put every source in one unit, but not in dollars. What does an hour of each source cost?",
+        "S02-03": "Prices and exchange rates together give a cost per useful hour for every source, the price of an hour divided by its rate, and the ranking they produce is not the ranking by price: footage, dearer to make than the other borrowed hours, becomes the dearest useful hour of any source that can teach the same task, a simulator is the cheapest useful hour only while its gap is small and sells no useful hour at any price once the gap is wide, and some columns cannot be bought from the sources that are cheap. But a cost per hour is the cost of the first hour. The thousandth hour of a source teaches the policy less than the first. How fast does the value of one more hour fall?",
+        "S03-04": "The value of every source falls as a power of the hours bought, so the rule is to buy from each source until its marginal value per dollar equals that of the next, and which source is cheapest changes as you buy. This treats the hours as an asset that keeps its value once bought. Demonstrations do, for the policy trained next year as well as for the one trained today. Corrections were made in the states an older policy visited, and the policy trained next year will not visit quite the same ones. How long does a correction keep its value?",
+        "S04-05": "A correction does not lose its value when the policy it was made for is retrained: a better policy stays among the states of a worse one, and on the Bench a set made for the first clone is worth as much per frame to the fourth clone as a fresh set, losing value only when the world moves outward, by about a fifth when the gust doubles. Demonstrations and force recordings, which the expert made and no policy did, keep theirs whoever is trained. What runs out is the supply: a correction teaches what its policy got wrong, the first set adds about eighteen points of success and the fourth about one, and a policy that fails one run in twenty has little left to show. The cheapest continuing supply of corrections is the deployed robots themselves, working, with a person stepping in when they fail. Does a fleet like that improve the policy fast enough to pay for the people who supervise it?",
+        "S05-06": "A fleet pays for its own supervisors only above the success rate at which a takeover costs less than the task it saves; below that rate every point the fleet gains is paid for by the programme, and above it the failures that supply the corrections grow rarer as the policy improves. We now have sources with falling returns, a stock of corrections that keeps its value while its supply runs out, and a fleet that has to be funded until it takes off, and each has a price, a value curve and a shelf life. Given a budget, how much of each do we buy, and in what order?",
+        "S06-07": "Spending by marginal value per dollar gives a sequence and not a mixture: cheap breadth first, the scarce column when the cheap source saturates, and the instrument for that column before its price rank says so. The plan counts hours as if an hour were an hour of information. A hundred thousand recorded episodes can hold eight hundred distinct situations, a policy trained on its own samples loses its tail, and a bad batch looks like a good one. What is the effective size of a dataset?",
+        "S07-08": "Counting effective hours instead of recorded ones shrinks a corpus, sometimes by orders of magnitude, and the hours that survive still have to reach the accelerators: a model that trains on video spends its time decoding it. If the processors wait for the data, the data budget is not the only bill. What does it cost to move the effective hours, and where does the machine stall?",
+        "S08-09": "Moving the data costs a fixed share of the budget and decides whether the processors are ever busy; it is the last bill. We can now price every source, its value, its shelf life, its duplicates and its transport. Put together, which kind of data does embodied training eat the most, by volume and by value, and what should be bought next?",
+        "S09-x": "The ledger says what to buy next for one policy on one robot, at this year's prices and exchange rates. Prices move, simulators improve and models get larger, and some columns, force and recovery and intent, are absent from every cheap source. Which of these prices will move first, and which of the zeros will not?",
+    },
+}
+
+for name, d in (("batons_rob.json", ROB), ("batons_dat.json", DAT)):
+    # sanity: batons straight quotes only, one per seam
+    assert all("“" not in b and "’" not in b for b in d["batons"].values()), name
+    n = d["total"]
+    want = {f"S{i - 1:02d}-{i:02d}" for i in range(1, n + 1)} | {f"S{n:02d}-x", "S00-01"}
+    assert set(d["batons"]) == want, (name, sorted(set(d["batons"]) ^ want))
+    assert [l["n"] for l in d["lessons"]] == list(range(1, n + 1))
+    cover = sorted(x for p in d["parts"] for x in range(p["lessons"][0], p["lessons"][1] + 1))
+    assert cover == list(range(1, n + 1)), (name, cover)
+    (OUT / name).write_text(json.dumps(d, indent=1, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(name, "ok", len(json.dumps(d)))

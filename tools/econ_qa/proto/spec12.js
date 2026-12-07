@@ -1,0 +1,3 @@
+function w12(b,s,m,lam){ var e1=(b-s*m)/(1-s*s), e2=(m-s*b)/(1-s*s); if(e2<0){e2=0;e1=b;} if(e1<0){e1=0;e2=m;} var V=e1+lam*e2; return {e1:e1,e2:e2,V:V,net:V-b*e1}; }
+function best(s,m,lam){ var bb=null; for(var b=0;b<=2.0001;b+=0.01){ var r=w12(b,s,m,lam); if(!bb||r.net>bb.r.net) bb={b:b,r:r}; } return bb; }
+[[0,0.3,1],[0.5,0.3,1],[0.8,0.3,1],[0.8,0.3,3],[0.8,0.6,3],[0.5,0.3,3],[0.8,0.1,3]].forEach(function(c){ var o=best(c[0],c[1],c[2]); console.log('s',c[0],'m',c[1],'lam',c[2],'-> b*=',o.b.toFixed(2),'e1',o.r.e1.toFixed(2),'e2',o.r.e2.toFixed(2),'net',o.r.net.toFixed(2),' | net at b=0:',w12(0,c[0],c[1],c[2]).net.toFixed(2)); });

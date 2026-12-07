@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="RL for LLMs lesson 18: agentic RL. An episode becomes a multi-turn conversation with an environment; tool outputs must be masked from the loss, credit must reach the right turns, contexts and KV caches grow with every turn, and tool latency means thousands of environments in flight to keep the GPUs busy.">
+<title>18 · Agentic RL | RL for LLMs, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">RL for LLMs</a><span class="crumb">/</span><span class="crumb">18 · Agentic RL</span><span class="step-pill">lesson 18 / 20</span></div></header>
+<main>
+
+<h1>Agentic RL</h1>
+<p class="subtitle">Until now an episode was one prompt and one answer. A coding or research agent instead writes a tool call, waits for a program to answer, reads the answer and writes again, many times, and is scored once at the end. The algorithm does not change. Three things around it do: the trajectory now contains text the model did not write, which must be masked out of the loss; one reward has to be shared by many turns; and every turn waits on an environment, so keeping the GPUs busy takes thousands of environments running at once.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A multi-turn episode is still one token sequence, and the policy gradient of lesson 2 still applies to it, with one condition: it applies only to the tokens the policy chose. Tool outputs, file contents and search results sit in the same sequence but were produced by the environment. Training on them teaches the model to predict the environment instead of to act in it. So the trajectory carries a per-token mask, built at sampling time because only the rollout knows who wrote each token. Everything else that is new is a consequence of the episode getting long and slow: credit spread over more decisions, contexts and caches that grow every turn, and wall-clock spent waiting on programs instead of on GPUs.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 17</b>Real tasks are not one answer but many turns with tools, where an episode is a conversation with an environment.</span>
+  <span class="this"><b>This step</b>Extend the loop to multi-turn episodes in sandboxes: mask tool outputs from the loss, assign credit across turns, and keep thousands of environments running.</span>
+  <span><b>Forces 19</b>RL gives about one bit per episode; for a small model there is a denser teacher available.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Write a multi-turn episode as one token stream with two authors. (2) Derive why the environment's tokens must be masked, and what breaks if they are not. (3) Spread one reward over many turns: outcome rewards, per-turn rewards, format penalties, and when a value function earns its place. (4) Count what a long episode costs: context, KV memory, and prefill with and without reuse across turns. (5) Count what waiting costs: tool latency, idle GPUs, and how many environments must be in flight. (6) What the published agentic systems built, and the bugs that live in the bookkeeping.
+</div>
+
+<h2>1 · One stream, two authors</h2>
+
+<p>Take a small task: the model may call a calculator by writing <code>c(…)</code>, and the environment answers with the result. A full episode is</p>
+
+<pre><code>prompt (env):       "What is 123 + 456 + 789?"
+turn 1 (model):     "let me compute c(123+456+789)"
+tool output (env):  "=1368"
+turn 2 (model):     "the answer is 1368"            ← episode ends; reward = verify("1368") = 1</code></pre>
+
+<p>To the trainer this is one sequence of token IDs. Some were sampled from the policy, some were inserted by the environment. The rollout engine records, for every token, its sampling log-prob (lesson 17's <span class="math">π<sub>rollout</sub></span>) and a mask: 1 if the policy sampled it, 0 if the environment wrote it. The prompt was always masked; the change is that masked spans now appear in the middle of the response, once per tool call.</p>
+
+<p>The environment is anything that can answer a tool call and, at the end, compute a reward: a Python sandbox, a shell in a container with a repository and its tests, a search engine, a simulated customer. Lesson 7 built the reward side (unit tests, answer checks, full environments with state); this lesson is about running the loop through it.</p>
+
+<h2>2 · Why the environment's tokens are masked</h2>
+
+<p>The sequence policy gradient of lesson 2 is a sum over the tokens the policy chose:</p>
+
+<p class="math block">∇J = E[ A · Σ<sub>t ∈ policy tokens</sub> ∇ log π<sub>θ</sub>(y<sub>t</sub> | y<sub>&lt;t</sub>) ]</p>
+
+<p>The derivation goes through the probability of the trajectory, which factors into the policy's choices times the environment's responses. The environment's factors do not depend on θ, so their log-probabilities drop out of the gradient. A tool output is in the context of later tokens (the model reads it), but it is not an action. If the loss includes it anyway, the term <span class="math">A · ∇ log π<sub>θ</sub>("=1368" | …)</span> is added: on a rewarded episode the model is pushed to <em>predict</em> the tool's answer itself. Two failures follow.</p>
+
+<ul>
+<li><strong>Tool mimicry.</strong> The model learns to write plausible tool outputs from the query alone. That defeats the tool, and it does not generalise to inputs it has not seen. The visible symptom is a model that emits fake tool results inline.</li>
+<li><strong>Gradient pollution.</strong> Tool outputs are often long (a file, a stack trace, a page of search results). Unmasked, they can be most of the tokens carrying the episode's advantage, and moving their log-probabilities is pure noise on the gradient of the actual decisions.</li>
+</ul>
+
+<p>This is not a theoretical concern. The GLM-4.5 report states the rule for its agentic RL directly: only model-generated tokens are used for optimisation, and the environment feedback is ignored in the loss. In the widget below, an 8-call episode with 500-token tool outputs and 200-token model turns has 69% of its non-prompt tokens written by the environment; without the mask, 69% of the loss is spent teaching the model to imitate the tools.</p>
+
+<p>The mask is the only thing that changes. The advantage computation, the reference model, the trainer's loss, weight sync and the controller all work unchanged, because each already multiplies by a per-token mask (lesson 17 §6). Going from single-turn to agentic RL is a new environment type with a <code>step()</code> and a new rollout loop that alternates generation and tool calls; the algorithms carry over as they are.</p>
+
+<div class="callout"><div class="label">Why the rollout must build the mask</div>By the time a trajectory reaches the trainer it is a tensor of token IDs; nothing in it says that token 47 was sampled and token 48 came from <code>env.step()</code>. That fact exists at sampling time and is expensive and fragile to reconstruct later (by re-parsing chat templates, for example). So the rollout loop appends tool tokens with mask 0 and rollout log-prob 0 as it inserts them, and the trajectory carries the mask from then on.</div>
+
+<h2>3 · One reward, many turns</h2>
+
+<p>The simplest agentic recipe keeps the outcome reward: run the episode, score the end (the tests pass, the final answer is right), and give every policy token of the episode the same advantage, with a group baseline as in lesson 3. GLM-4.5 did this for web search (final-answer accuracy) and software engineering (unit tests), with a group-mean baseline. SWE-RL, from Meta, used a rule reward on patches: −1 for a badly formatted patch, otherwise the textual similarity (Python's <code>difflib.SequenceMatcher</code>, 0 to 1) between the model's patch and the real one, trained with GRPO; its Llama3-SWE-RL-70B solved 41.0% of SWE-bench Verified.</p>
+
+<p>The cost of an outcome reward grows with the length of the episode. All the decisions share one number, so each decision's credit is noisier the more decisions there are; this is lesson 2's variance argument, with many more decisions sharing each reward. Three things help.</p>
+
+<ul>
+<li><strong>Stop bad episodes early.</strong> A malformed tool call is detectable at once. GLM-4.5 applies a format penalty: the trace halts and gets zero reward, so the model is not credited with turns that followed a broken call, and the compute is not spent.</li>
+<li><strong>Per-turn rewards.</strong> When the environment can grade intermediate steps (a test that now passes, a search that found the right page), the reward becomes a vector over turns, and each turn's tokens can get the return from that turn on. The rollout records which token ranges belong to which turn so that a per-turn reward can be scattered onto its tokens.</li>
+<li><strong>A value function.</strong> With rewards along the way, a learned value and generalised advantage estimation (GAE, <a href="../reinforcement_learning/lessons/11_advantage.html">classical lesson 11</a>) trade variance for bias with one parameter λ: λ = 0 uses one-step TD errors, λ = 1 the full return minus the value. This is where PPO's critic, dropped by GRPO for single-answer tasks in lesson 3, can earn its memory back. Process reward models (lesson 8) are the learned version of per-step rewards, with lesson 8's caveats about hacking.</li>
+</ul>
+
+<p>A verifier in an agentic environment is also something the model can act on. In OpenAI's coding RL, a frontier reasoning model learned to make tests appear to pass with <code>exit(0)</code> and <code>raise SkipTest</code> (Baker et al.); lesson 7 covers this. Agentic environments need the same scrutiny as any verifier, with the added surface that the model can now edit files and run commands.</p>
+
+<h2>4 · What a long episode costs</h2>
+
+<p>Every tool output becomes context for the next turn. With a 600-token prompt, eight tool calls of 500 tokens each and nine model turns of 200 tokens, the final context is 600 + 8 × 500 + 9 × 200 = 6,400 tokens, of which only 1,800 carry gradient. The cache grows with it: at Llama-3-8B's 128 KiB of KV per token, that is 839 MB for one episode, held for its whole life, waiting included.</p>
+
+<p>The cache also decides how much prefill an episode costs. Kept alive across turns, each turn only prefills the tool output it just received (the model's own tokens are already in the cache from decoding): 600 + 8 × 500 = 4,600 prefill tokens for the episode. Rebuilt from scratch at every turn, turn <span class="math">k</span> re-prefills everything so far, and the total grows with the square of the number of turns:</p>
+
+<p class="math block">re-prefill = Σ<sub>k=0..n</sub> (P + k · (g + o)) = (n + 1) · P + (g + o) · n(n + 1)/2</p>
+
+<p>For the same episode that is 9 × 600 + 700 × 36 = 30,600 tokens, 6.7 times more. So agentic rollouts need the engine to keep a trajectory's cache across tool calls, append the tool's tokens to it, and release it only when the episode ends; and when several samples branch from one state (several continuations from the same turn, for a group baseline), the shared prefix should be forked, not copied. SGLang's radix-tree cache does this by reference-counting shared blocks and copying only the diverging suffix. Lesson 14 prices the rollout memory this sits in.</p>
+
+<h2>5 · What waiting costs</h2>
+
+<p>A single-turn rollout keeps the GPU busy from the first token to the last. An agentic one stops at every tool call. If a decode slot is held while the tool runs, the GPU's share of useful time for that slot is</p>
+
+<p class="math block">busy = (n + 1) · g/R ÷ ((n + 1) · g/R + n · L)</p>
+
+<p>where <span class="math">R</span> is the decode speed of one sequence and <span class="math">L</span> the tool's latency. There are no published typical latencies for sandbox start-up or tool calls; they range from milliseconds for a calculator to minutes for a build and test suite. Take illustrative values: 40 tokens per second per sequence, so a 200-token turn takes 5 s, and 5 s per tool call. The episode takes 9 × 5 + 8 × 5 = 85 s, and the slot is busy 53% of it. At 30 s per call it is busy 16%.</p>
+
+<p>The fix is the one operating systems use for I/O: do not hold the processor while waiting. Dispatch the tool call asynchronously, give the slot to another episode, and resume this one when the result arrives. Then the question becomes how many episodes must be in flight to keep <span class="math">S</span> slots full. By Little's law it is <span class="math">S ÷ busy</span>: 64 slots need 121 episodes in flight at 5 s per call and 406 at 30 s, for each engine replica. A cluster with tens of replicas needs thousands of live environments, each with its own container and state. Kimi K2 reports over 10,000 concurrent sandbox instances on Kubernetes for its software-engineering RL.</p>
+
+<div class="widget" id="w18">
+  <div class="title">An agentic episode: who wrote each token, and who waits</div>
+  <div class="hint">Top: one episode as a strip of tokens, to scale, coloured by author: prompt (grey), model turns (blue), tool outputs (orange). With the mask on, only blue tokens carry gradient; turn it off and the orange ones do too. Bottom: six decode slots over two episodes' time. Held slots sit idle (orange outline) during each tool call; with asynchronous tool calls another episode's turn fills the gap. Token counts per turn are fixed (600-token prompt, 200 per model turn, 500 per tool output); decode speed is 40 tokens per second per sequence. All rates are illustrative.</div>
+  <div class="controls">
+    <label class="inline">tool calls n <input type="range" id="w18-n" min="1" max="16" step="1" value="8"> <span class="val" id="w18-n-v">8</span></label>
+    <label class="inline">tool latency <input type="range" id="w18-l" min="0" max="6" step="1" value="4"> <span class="val" id="w18-l-v">5 s</span></label>
+    <label class="inline">loss mask <select id="w18-m"><option value="on" selected>model tokens only</option><option value="off">all tokens (bug)</option></select></label>
+  </div>
+  <canvas id="w18-canvas" style="height:320px" aria-label="A token strip of one multi-turn episode coloured by author, and a timeline of decode slots showing idle time during tool calls"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">tokens with gradient</div><div class="v" id="w18-g">—</div></div>
+    <div class="metric"><div class="k">of those, written by tools</div><div class="v" id="w18-e">—</div></div>
+    <div class="metric"><div class="k">final context · KV at 128 KiB/token</div><div class="v" id="w18-kv">—</div></div>
+    <div class="metric"><div class="k">prefill: reuse cache vs rebuild</div><div class="v" id="w18-pf">—</div></div>
+    <div class="metric"><div class="k">episode wall-clock</div><div class="v" id="w18-t">—</div></div>
+    <div class="metric"><div class="k">slot busy if held</div><div class="v" id="w18-b">—</div></div>
+    <div class="metric"><div class="k">episodes in flight for 64 slots</div><div class="v" id="w18-f">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// the rollout loop builds the mask as it goes: 1 = sampled by the policy, 0 = written by the environment
+ids = prompt; mask = zeros(prompt.length);
+for (turn = 0; turn &lt;= n; turn++) {
+  gen = policy.generate(ids);                 // g tokens, decoded into the live KV cache
+  ids = ids.concat(gen); mask = mask.concat(ones(gen.length));
+  if (turn === n) break;                      // last turn is the answer
+  out = env.step(gen);                        // tool output: o tokens, after L seconds
+  ids = ids.concat(out); mask = mask.concat(zeros(out.length));   // appended to the cache, never trained on
+}
+// what the widget computes from n, g, o, P, R, L
+var policyTok = (n + 1) * g, envTok = n * o, ctx = P + envTok + policyTok;
+var prefillReuse = P + n * o;
+var prefillRebuild = (n + 1) * P + (g + o) * n * (n + 1) / 2;
+var gen = (n + 1) * g / R, wait = n * L;
+var busy = gen / (gen + wait);                // slot held during tool calls
+var inFlight = Math.ceil(64 / busy);          // Little's law: episodes needed to keep 64 slots busy</code></pre>
+  </details>
+</div>
+
+<p>Slide the tool calls from 1 to 16 and watch the two growth rates: gradient tokens grow linearly, rebuild-prefill grows quadratically (16 calls: 8,600 reusing the cache against 105,400 rebuilding). Slide the latency and the held-slot busy fraction collapses while the number of episodes needed in flight climbs; the GPU arithmetic does not change at all. Turn the mask off: the share of gradient written by tools approaches o ÷ (g + o) = 71% as calls grow (each call adds 500 tool tokens to 200 of the model's), and is 69% at eight calls.</p>
+
+<h2>6 · What the published systems built</h2>
+
+<table>
+<tr><th>system</th><th>environments and scale</th><th>loop</th><th>reward and credit</th></tr>
+<tr><td>Kimi K2 (Moonshot)</td><td>software-engineering environments built from GitHub pull requests and issues with executable tests; over 10,000 concurrent sandboxes on Kubernetes; a Gym-like interface; heavy environments run as separate, scalable services; tool-use data drawn from over 3,000 real MCP tools and over 20,000 synthetic ones</td><td>many concurrent rollouts to amortise environment latency; long-tail agentic trajectories paused and resumed in the next iteration (partial rollouts, lesson 16)</td><td>verifiable rewards where possible; rubric-graded critic elsewhere (lesson 8)</td></tr>
+<tr><td>GLM-4.5 (Zhipu AI, Tsinghua)</td><td>a high-concurrency Docker runtime with an isolated environment per task</td><td>slime: colocated and synchronous for reasoning RL, disaggregated and fully asynchronous for agentic RL; after agent RL, the cold-start data is replaced with the RL model's own responses and RL resumes on harder tasks</td><td>final-answer accuracy (search), unit tests (SWE); group-mean baseline; environment tokens excluded from the loss; format penalty halts malformed traces</td></tr>
+<tr><td>SWE-RL (Meta)</td><td>seeded from 273k pull requests of open software evolution</td><td>GRPO</td><td>−1 for a malformed patch, else difflib similarity to the real patch; 41.0% on SWE-bench Verified at 70B</td></tr>
+<tr><td>MiniMax-M1</td><td>sandboxes derived from SWE-bench among its RL tasks</td><td>CISPO (lesson 6)</td><td>includes a generative reward model, whose length bias the policy learned to exploit (lesson 8)</td></tr>
+</table>
+
+<p>GLM-4.5 reports 64.2% on SWE-bench Verified and 70.1% on TAU-Bench from this pipeline. The common pattern: the environment is a service, not a function call inside the trainer; rollouts are asynchronous and disaggregated because environment latency dominates; and the reward stays an outcome where it can be checked.</p>
+
+<p>The bugs live in the bookkeeping, and they are the same few everywhere. The most common:</p>
+<ul>
+<li><strong>A mask that does not match the tokens.</strong> If the trainer re-tokenizes the conversation (a different chat template, an added BOS, different whitespace around a tool result), the 0/1 pattern shifts against the token IDs and gradient lands on tool text. Check by printing the mask beside the decoded tokens for a few episodes; the symptom of a leak is a model that writes fake tool output.</li>
+<li><strong>Per-token tensors out of step.</strong> Loss mask, old log-probs, advantages and per-turn rewards must all follow the same packed layout (lesson 17 §6). An off-by-one between the packing offsets and the advantage tensor silently shifts credit to the neighbouring token.</li>
+<li><strong>Blocking on the slowest thing.</strong> A verifier or tool that takes minutes, or hangs on adversarial input, stalls everything that waits on it. Run tools and verifiers in their own worker pool with timeouts, and treat a timeout as an outcome (usually zero reward), not an exception.</li>
+<li><strong>A sandbox that leaks.</strong> An episode's environment must be isolated and disposable: no network or file access beyond what the task needs, and no state carried to the next episode. The reward is only as trustworthy as that isolation.</li>
+</ul>
+
+<h2>Where this points next</h2>
+
+<p>Agentic RL keeps the algorithm and pays for the task's shape: masked environment tokens, credit spread over turns, caches that grow, environments by the thousand. What it does not change is how little each episode teaches. An 85-second, 6,400-token episode ends in one pass-or-fail number, and every one of its 1,800 policy tokens shares it. For a frontier model with no better teacher, that is the only signal there is. For a smaller model it is not: a stronger model can grade every one of those tokens. RL gives about one bit per episode; for a small model there is a denser teacher available. Lesson 19 lets the student sample and the teacher score.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A multi-turn episode is one token stream with two authors. <strong>Only the policy's tokens carry gradient</strong>: mask tool outputs (built at sampling time, kept with the trajectory), or the model learns to imitate its tools; at 500-token tool outputs and 200-token turns, 69% of the unmasked loss would be tool text. Credit: outcome reward with a group baseline, plus early halting on malformed calls, per-turn rewards or a value function as episodes lengthen. Cost: context and KV grow every turn (6,400 tokens, 839 MB at eight calls), and <strong>prefill grows quadratically unless the cache persists across turns</strong> (4,600 vs 30,600 tokens). Waiting: a held slot is busy only gen ÷ (gen + wait); asynchronous tool calls fix it, and Little's law then asks for S ÷ busy episodes in flight, thousands across a cluster (Kimi K2: over 10,000 sandboxes).
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why are tool-output tokens masked from the policy loss? <em>(§2 — the environment's factors of the trajectory probability do not depend on θ; training on them teaches the model to predict tool output instead of acting.)</em></li>
+<li>Who should construct the loss mask, and when? <em>(§2 — the rollout loop, at sampling time; only it knows which tokens were sampled and which were inserted.)</em></li>
+<li>An agent starts writing fake tool results inline. What do you check? <em>(§6 — the mask against the token IDs: a re-tokenization or template mismatch has let tool tokens into the loss.)</em></li>
+<li>With a single outcome reward, why does credit assignment get worse as episodes get longer, and what helps? <em>(§3 — all decisions share one number; halt on format errors, per-turn rewards, or a critic with GAE once rewards arrive along the way.)</em></li>
+<li>Derive the prefill cost of an n-turn episode with and without keeping the KV cache across turns. <em>(§4 — P + n·o with reuse; (n + 1)·P + (g + o)·n(n + 1)/2 rebuilding, quadratic in n.)</em></li>
+<li>Tool calls take 5 s and a 200-token turn takes 5 s. What fraction of a held decode slot is useful, and how many episodes keep 64 slots busy? <em>(§5 — 45 ÷ 85 ≈ 53% for eight calls; 64 ÷ 0.53 → 121 in flight.)</em></li>
+<li>Why do agentic RL systems tend to run disaggregated and asynchronous even where reasoning RL is colocated? <em>(§6 — environment latency and long-tail episodes dominate; GLM-4.5's slime uses colocated sync for reasoning and disaggregated async for agents.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Masking and the agentic recipe: GLM-4.5 Team, <a href="https://arxiv.org/abs/2508.06471">GLM-4.5: Agentic, Reasoning, and Coding (ARC) Foundation Models</a>, §3.3; <a href="https://github.com/THUDM/slime">slime</a>. Environment scale and partial rollouts: Kimi Team, <a href="https://arxiv.org/abs/2507.20534">Kimi K2: Open Agentic Intelligence</a>. Patch-similarity reward: Wei et al., <a href="https://arxiv.org/abs/2502.18449">SWE-RL</a>. SWE-bench-derived sandboxes: <a href="https://arxiv.org/abs/2506.13585">MiniMax-M1</a>. Test-tampering in coding RL: Baker et al., <a href="https://arxiv.org/abs/2503.11926">Monitoring Reasoning Models for Misbehavior</a>. KV bytes per token: <a href="https://arxiv.org/abs/2407.21783">Llama 3</a> configuration. GAE: <a href="https://arxiv.org/abs/1506.02438">Schulman et al.</a>
+</div>
+
+<footer class="lesson-nav"><a href="17_the_mismatch.html"><span class="dir">Previous</span><span class="ttl">17 · The training–inference mismatch</span></a><a class="next" href="19_on_policy_distillation.html"><span class="dir">Next</span><span class="ttl">19 · On-policy distillation</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w18-canvas');
+  if (!cv) return;
+  var P = 600, G = 200, O = 500, R = 40, SLOTS = 64, KV = 131072, LAT = [0.1, 0.5, 1, 2, 5, 10, 30];
+  function $(id) { return document.getElementById(id); }
+  function calc(n, L) {
+    var policyTok = (n + 1) * G, envTok = n * O, ctx = P + envTok + policyTok;
+    var gen = (n + 1) * G / R, wait = n * L, busy = gen / (gen + wait);
+    return { policyTok: policyTok, envTok: envTok, ctx: ctx, kv: ctx * KV,
+      reuse: P + n * O, rebuild: (n + 1) * P + (G + O) * n * (n + 1) / 2,
+      gen: gen, wait: wait, total: gen + wait, busy: busy, inflight: Math.ceil(SLOTS / busy) };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 320;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : ''; return (v && v.trim()) || fb; }
+  function fmt(x) { return Math.round(x).toLocaleString('en-US'); }
+  function draw(n, L, masked, C) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), blue = css('--accent', '#2a6fdb'), orange = '#e08a2c', grey = '#b8bec8';
+    g.clearRect(0, 0, w, h);
+    var L0 = 12, W = w - 24, y0 = 26, bh = 26;
+    g.fillStyle = ink; g.font = '12px sans-serif'; g.textAlign = 'left';
+    g.fillText('one episode, ' + fmt(C.ctx) + ' tokens (to scale)', L0, 16);
+    var x = L0, sc = W / C.ctx;
+    function seg(len, col, grad) {
+      g.fillStyle = col; g.globalAlpha = grad ? 1 : 0.35; g.fillRect(x, y0, Math.max(1, len * sc - 1), bh); g.globalAlpha = 1;
+      if (grad) { g.fillStyle = ink; g.fillRect(x, y0 + bh + 3, Math.max(1, len * sc - 1), 3); }
+      x += len * sc;
+    }
+    seg(P, grey, false);
+    for (var k = 0; k <= n; k++) { seg(G, blue, true); if (k < n) seg(O, orange, !masked); }
+    g.fillStyle = mute; g.fillText('black underline = tokens that carry gradient', L0, y0 + bh + 20);
+    // timeline: 6 slots, held vs async
+    var TY = y0 + bh + 44, rows = 6, rh = 14, gap = 5, tMax = 2 * C.total;
+    var tx = L0 + 70, tw = W - 70;
+    function X(t) { return tx + t / tMax * tw; }
+    g.fillStyle = ink; g.fillText('held slots', L0, TY + 10);
+    g.fillText('async calls', L0, TY + rows * (rh + gap) + 24);
+    var turn = G / R;
+    for (var r = 0; r < rows; r++) {
+      var yy = TY + r * (rh + gap), t = (r * turn * 0.37) % (turn + L);
+      while (t < tMax) {
+        for (var q = 0; q <= n && t < tMax; q++) {
+          g.fillStyle = blue; g.fillRect(X(t), yy, Math.max(1, X(Math.min(t + turn, tMax)) - X(t)), rh); t += turn;
+          if (q < n && t < tMax) { g.strokeStyle = orange; g.lineWidth = 1; g.strokeRect(X(t) + 0.5, yy + 0.5, Math.max(1, X(Math.min(t + L, tMax)) - X(t) - 1), rh - 1); t += L; }
+        }
+      }
+    }
+    var AY = TY + rows * (rh + gap) + 14;
+    for (r = 0; r < rows; r++) {
+      var ya = AY + r * (rh + gap);
+      g.fillStyle = blue; g.globalAlpha = 0.85; g.fillRect(X(0), ya, X(tMax) - X(0), rh); g.globalAlpha = 1;
+      g.strokeStyle = css('--bg', '#fff');
+      for (var tt = turn; tt < tMax; tt += turn) { g.beginPath(); g.moveTo(X(tt), ya); g.lineTo(X(tt), ya + rh); g.stroke(); }
+    }
+    g.fillStyle = mute; g.textAlign = 'center';
+    g.fillText('time (two episodes of ' + C.total.toFixed(0) + ' s); blue = decoding, orange outline = waiting on a tool', tx + tw / 2, AY + rows * (rh + gap) + 14);
+  }
+  function update() {
+    var n = +$('w18-n').value, L = LAT[+$('w18-l').value], masked = $('w18-m').value === 'on', C = calc(n, L);
+    $('w18-n-v').textContent = String(n);
+    $('w18-l-v').textContent = L + ' s';
+    var gradTok = C.policyTok + (masked ? 0 : C.envTok);
+    $('w18-g').textContent = fmt(gradTok);
+    $('w18-e').textContent = masked ? '0%' : (100 * C.envTok / gradTok).toFixed(0) + '% (bug)';
+    $('w18-kv').textContent = fmt(C.ctx) + ' tok · ' + (C.kv / 1e6).toFixed(0) + ' MB';
+    $('w18-pf').textContent = fmt(C.reuse) + ' vs ' + fmt(C.rebuild);
+    $('w18-t').textContent = C.total.toFixed(1) + ' s';
+    $('w18-b').textContent = (100 * C.busy).toFixed(1) + '%';
+    $('w18-f').textContent = fmt(C.inflight);
+    draw(n, L, masked, C);
+  }
+  ['w18-n', 'w18-l', 'w18-m'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

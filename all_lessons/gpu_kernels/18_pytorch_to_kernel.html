@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>18 · PyTorch op → kernel launch</title><link rel="stylesheet" href="../reinforcement_learning/lessons/style.css"><style>main{overflow-wrap:break-word}table{table-layout:fixed}th,td{overflow-wrap:anywhere}input[type="range"]{max-width:min(200px,44vw)}label.inline{flex-wrap:wrap;max-width:100%}</style></head>
-<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">18 · pytorch → kernel</span><span class="step-pill">lesson 18 / 33</span></div></header><main>
+<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">18 · pytorch → kernel</span><span class="step-pill">lesson 10 / 24</span></div></header><main>
 
 <h1>From PyTorch op to kernel launch</h1>
 <p class="subtitle">A single Python statement traverses six or seven layers before a kernel actually runs. Most "PyTorch is slow" surprises live in that traversal, not in the kernel. This lesson walks the path end-to-end so you know exactly where time can hide.</p>
@@ -53,10 +53,26 @@
 
 <p>The crucial sum is the "before kernel" total: ~5–25 µs of CPU-side work per op. That cost is fixed regardless of how big the kernel is. CUDA graphs (lesson 15) erase most of it by replaying the entire chain in one launch.</p>
 
-<div class="callout"><div class="label">Principle</div><strong>Every PyTorch op pays a fixed CPU-side dispatch tax of roughly 5–25 µs.</strong> Make your kernels larger (one big matmul beats ten small ones) or fewer (fuse pointwise chains, capture into a CUDA graph). The roofline from lesson 01 + this tax explains every "eager is slow" report.</div>
+<div class="callout"><div class="label">Principle</div><strong>Every PyTorch op pays a fixed CPU-side dispatch tax of roughly 5–25 µs.</strong> Make your kernels larger (one big matmul beats ten small ones) or fewer (fuse pointwise chains, capture into a CUDA graph). The roofline from lesson 02 + this tax explains every "eager is slow" report.</div>
+
+<h2>Dispatch keys: who runs first, and why autocast precedes autograd</h2>
+<p>The table flattens one detail that matters when you read a stack trace: autograd and autocast are not separate layers wrapped around the dispatcher — they are <em>dispatch keys</em>. An ATen op such as <code>aten::mm</code> is not one C++ function but a table of kernels indexed by key, and every tensor carries a key set: its backend (CPU, CUDA, …), its layout, and <code>Autograd</code>. The dispatcher combines the inputs' key sets with thread-local state — an active autocast context adds <code>Autocast</code>; <code>torch.inference_mode()</code> excludes the autograd keys. The dispatcher runs the kernel for the highest-priority key present; that kernel does its job and <em>redispatches</em> with its own key masked off, until a backend kernel does the real work.</p>
+<pre><code>y = x @ W      # x, W: CUDA fp32, requires_grad=True, inside torch.autocast("cuda", torch.bfloat16)
+  at::matmul → aten::mm                key set {Autocast, Autograd, CUDA}
+    Autocast kernel   cast x, W to bf16; redispatch
+    Autograd kernel   record MmBackward0 (saving the bf16 x and W); redispatch
+    CUDA kernel       pick a cuBLAS algorithm, launch</code></pre>
+<p>The order is deliberate. Autocast sits above Autograd, so the cast happens first and autograd records the matmul on the <em>already-cast</em> tensors: the backward then runs in bf16 too, and the cast itself is differentiable. (Mixed precision as a numerical policy is <a href="../system_ml/lessons/17_mixed_precision.html">system_ml 17</a>.) Each key that fires costs its slice of the 5–25 µs, which is one reason inference code runs under <code>torch.inference_mode()</code>: with the autograd keys excluded, there is no recording, no version-counter bookkeeping, and one less hop per op.</p>
+
+<h2>The autograd graph is built as a side effect</h2>
+<p>The Autograd kernel above does more than bookkeeping. For every op on a tensor that requires grad, it creates a node (<code>MmBackward0</code>, <code>SoftmaxBackward0</code>, …), stores the tensors the gradient formula will need, and hangs the node on the output's <code>grad_fn</code>. <code>loss.backward()</code> walks those nodes in reverse topological order. Two consequences:</p>
+<ul>
+  <li><strong>The graph is rebuilt every step.</strong> Eager autograd is a tape recorded as ops run, which is why data-dependent Python just works — and why the per-op dispatch tax is paid again on every forward.</li>
+  <li><strong>The saved tensors are the activation memory.</strong> <code>MmBackward0</code> keeps both operands, <code>ReluBackward0</code> keeps its output, <code>SoftmaxBackward0</code> keeps its output; they stay in HBM until the backward consumes them. Activation checkpointing works by not saving them and re-running the forward of a block during backward. Lesson <a href="25_backward_as_kernel_chain.html">25</a> turns this into the kernel-level save-versus-recompute decision.</li>
+</ul>
 
 <h2>Why eager mode is sometimes 5× slower</h2>
-<p>A transformer layer in eager mode might launch 80–200 separate kernels per token. At 15 µs of CPU-side dispatch per launch, that is 1.2–3.0 ms of pure Python+driver overhead per token — comparable to the GPU math itself at small batch. The compiler's job (lesson 23) is to fuse many ops into fewer kernels and capture the launch sequence into a graph.</p>
+<p>A transformer layer in eager mode might launch 80–200 separate kernels per token. At 15 µs of CPU-side dispatch per launch, that is 1.2–3.0 ms of pure Python+driver overhead per token — comparable to the GPU math itself at small batch. The compiler's job (<a href="../ai_compilers/lessons/18_stacks.html#torch-compile-practice">torch.compile in practice</a>, in the ai_compilers branch of this path) is to fuse many ops into fewer kernels and capture the launch sequence into a graph.</p>
 
 <pre><code># eager: every op dispatches separately
 h = norm(x)              # launch 1: layernorm
@@ -90,13 +106,17 @@ y = norm2(y)                 # launch 9: layernorm
 
 <p>A common bug: a debug <code>print(loss.item())</code> deep in a training loop forces a sync every iteration. The sync flushes the launch queue and serializes everything — turning a 50 ms step into a 200 ms step with no obvious cause.</p>
 
+<h2>Strides, views, and the mystery <code>aten::copy_</code></h2>
+<p>A tensor is a descriptor — <code>(storage, offset, shape, strides)</code> — over a buffer. <code>transpose</code>, <code>permute</code>, <code>view</code>, slicing and <code>squeeze</code> return <em>views</em>: new descriptors over the same storage, no kernel, no bytes moved. The cost shows up later. Many kernels require contiguous input (each stride equal to the product of the later dimensions), so when a view arrives non-contiguous the op inserts a copy kernel first — a full read and write of the tensor in HBM that appears nowhere in your source. In a trace it is an <code>aten::copy_</code> (or <code>aten::contiguous</code>) right before the op that needed it. The fix is to call <code>.contiguous()</code> once at a point you choose, or reorder ops so the layout the consumer wants is the one the producer writes. The same stride arithmetic is what lets a GEMM read a transpose for free (lesson <a href="26_matmul_backward.html">26</a>).</p>
+
 <h2>What "fused" really means at this layer</h2>
 <p>Three different fusions happen at three different levels of the dispatch chain. Distinguishing them matters when you read flame graphs:</p>
 <ul>
-  <li><strong>Op-level fusion (Inductor / Triton):</strong> Several PyTorch ops compile into one kernel. One dispatch, one launch. Done by <code>torch.compile</code> and hand-written Triton (lesson 22).</li>
+  <li><strong>Op-level fusion (Inductor / Triton):</strong> Several PyTorch ops compile into one kernel. One dispatch, one launch. Done by <code>torch.compile</code> and hand-written Triton (the <a href="../triton_kernels/lessons/index.html">Triton track</a>).</li>
   <li><strong>Kernel-internal fusion (e.g. fused epilogue):</strong> A GEMM's tail (bias add, activation) is folded into the GEMM kernel itself by cuBLAS / CUTLASS. One launch, one kernel — but the kernel does more work.</li>
-  <li><strong>Graph fusion (CUDA graphs):</strong> Many kernels are captured and replayed as a single launch (lesson 15). The kernels are unchanged; the dispatch chain is bypassed.</li>
+  <li><strong>Graph fusion (CUDA graphs):</strong> Many kernels are captured and replayed as a single launch (lesson 15; the runtime view is <a href="../ai_compilers/lessons/16_runtime.html#cuda-graphs">ai_compilers 16</a>). The kernels are unchanged; the dispatch chain is bypassed.</li>
 </ul>
+<p>The first and third are what "graph mode" means in PyTorch, and they sit at different levels: <code>torch.compile</code> captures Python bytecode into a graph and generates fused kernels for it, while CUDA graphs sit below the framework and record a launch sequence. (TorchScript, the older scripting/tracing graph mode, is in maintenance.) Both trade eager's freedoms — breakpoints anywhere, data-dependent Python — for amortizing the dispatch tax: control flow they cannot capture becomes a graph break or a failed capture.</p>
 
 <h2>Tools to see this</h2>
 <p>Three commands take you from "I have no idea where time goes" to "I can name the kernel and its caller." Lesson 20 expands each one, but the headline distinction is:</p>
@@ -117,7 +137,7 @@ y = norm2(y)                 # launch 9: layernorm
 </div><canvas id="ds-canvas" class="dist-canvas" height="220"></canvas><p class="hint" id="ds-note"></p></div>
 
 <h2>What this gives you for the next lesson</h2>
-<p>You now know that "GPU code runs slowly" can mean three completely different things — slow dispatch, slow kernel, or slow sync. The next lesson opens a real fused kernel and walks through what's inside, so you can read the things the dispatcher routes to. After that, lessons 20 and 21 cover the tools that tell you which of the three is actually your problem.</p>
+<p>You now know that "GPU code runs slowly" can mean three completely different things — slow dispatch, slow kernel, or slow sync. Lesson 18b follows the one thing almost every op does besides launch a kernel — allocate its output — through PyTorch's caching allocator. Lesson 19 then opens a real fused kernel and walks through what's inside, so you can read the things the dispatcher routes to. After that, lessons 20 and 21 cover the tools that tell you which of the three is actually your problem.</p>
 
 <script>
 (function(){
@@ -155,5 +175,5 @@ y = norm2(y)                 # launch 9: layernorm
 })();
 </script>
 
-<footer class="lesson-nav"><a href="17_serving_framework_bridge.html"><span class="dir">Previous</span><span class="ttl">17 · Serving framework</span></a><a class="next" href="19_anatomy_fused_kernel.html"><span class="dir">Next</span><span class="ttl">19 · Anatomy of a fused kernel</span></a></footer>
+<footer class="lesson-nav"><a href="09_tensor_cores.html"><span class="dir">Previous</span><span class="ttl">09 · Tensor cores</span></a><a class="next" href="18b_caching_allocator.html"><span class="dir">Next</span><span class="ttl">18b · CUDA memory &amp; the caching allocator</span></a></footer>
 </main></body></html>

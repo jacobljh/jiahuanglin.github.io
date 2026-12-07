@@ -1,0 +1,23 @@
+const fs = require('fs');
+const rd = (n) => JSON.parse(fs.readFileSync(__dirname + '/jobs/' + n + '.json', 'utf8'));
+const mean = (a) => a.reduce((x, y) => x + y, 0) / a.length;
+const ids = ['modal', 'rel15', 'rel50', 'amodal', 'shift05', 'shift10', 'fine', 'ray', 'soft'];
+const RULES = ['pixel', 'k6', 'frac15', 'exam', 'half', 'reason', 'amodal'];
+const J = {}; ids.forEach((id) => { J[id] = rd(id); });
+const f1 = (x) => (100 * x).toFixed(1);
+console.log('--- whole test set, miss % by rule (3-seed mean; per-seed exam in brackets), n of seed 1');
+console.log('arm      ' + RULES.map((r) => r.padEnd(8)).join(' ') + ' | exam seeds | auc');
+ids.forEach((id) => {
+  const rows = J[id];
+  console.log(id.padEnd(8), RULES.map((r) => f1(mean(rows.map((x) => x.rules[r][1]))).padEnd(8)).join(' '), '|', rows.map((x) => f1(x.rules.exam[1])).join(' '), '|', f1(mean(rows.map((x) => x.exam[2]))));
+});
+console.log('n:', RULES.map((r) => r + '=' + J.modal[0].rules[r][0]).join(' '));
+console.log('--- rare slice R (3000 frames): miss % pixel/exam/half/reason, 3-seed mean');
+ids.forEach((id) => { const rows = J[id]; console.log(id.padEnd(8), ['pixel', 'k6', 'frac15', 'exam', 'half', 'reason', 'amodal'].map((r) => f1(mean(rows.map((x) => x.R[r][1]))).padEnd(7)).join(' '), ' n:', ['pixel', 'k6', 'frac15', 'exam', 'half', 'reason', 'amodal'].map((r) => rows[0].R[r][0]).join('/')); });
+console.log('--- false alarms near van (alarms in ped-free frames: n alarm, share near van) and localisation of found exam peds (onVis, onSil share)');
+ids.forEach((id) => { const rows = J[id]; console.log(id.padEnd(8), 'free', rows[0].fa[0], 'alarm', rows.map((x) => x.fa[1]).join('/'), 'nearVan', rows.map((x) => (100 * x.fa[2] / x.fa[1]).toFixed(0)).join('/'), '| found', rows.map((x) => x.loc[0]).join('/'), 'onVis%', rows.map((x) => (100 * x.loc[1] / x.loc[0]).toFixed(1)).join('/'), 'onSil%', rows.map((x) => (100 * x.loc[2] / x.loc[0]).toFixed(1)).join('/')); });
+console.log('--- training label stats (seed1..3): ped frames, pos cells modal, pos cells arm, changed cells, y changed');
+ids.forEach((id) => { console.log(id.padEnd(8), J[id].map((x) => [x.lab.ped, x.lab.posModal, x.lab.posArm, x.lab.changed, x.lab.yChanged].join(',')).join(' | ')); });
+const S = rd('scene'); console.log('--- scene'); console.log(JSON.stringify(S));
+const T = require(__dirname + '/../../../../all_lessons/synthetic_vision_new/street.js'); require(__dirname + '/../../../../all_lessons/synthetic_vision_new/tables.js');
+console.log('table bbba exam per seed', T.TABLES.swap.bbba.realMiss.join(' '), ' bbbb', T.TABLES.swap.bbbb.realMiss.join(' '));

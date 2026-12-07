@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 1: generation splits into prefill (every prompt token in one pass, compute-bound) and decode (one token per step, memory-bound). Count FLOPs and bytes, put both on the H100 roofline, and see why serving is a fight for bytes.">
+<title>01 · The workload | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">01 · The workload</span><span class="step-pill">lesson 1 / 19</span></div></header>
+<main>
+
+<h1>The workload: prefill and decode</h1>
+<p class="subtitle">A trained model emits one token per forward pass. Reading the prompt can push thousands of tokens through one pass; writing the answer pushes one token per request per pass. Count the FLOPs and the bytes of each and the two halves of generation land on opposite sides of the GPU's roofline: prefill is limited by arithmetic, decode by how fast the weights can be read.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A forward pass costs two things: arithmetic (about 2 FLOPs per parameter per token) and bytes (every weight read from HBM once per pass, however many tokens ride along). The ratio of the two is the number of tokens in the pass. An H100 needs about 295 FLOPs per byte to keep its tensor cores busy, so a pass over a 2,500-token prompt is compute-bound and a pass that produces one token is about 300 times short of it. Almost everything in this track is a way to put more useful tokens behind each byte read, or to read fewer bytes per token.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by</b>A trained model is a function that emits one token per forward pass, and users want many tokens, fast, from many requests at once.</span>
+  <span class="this"><b>This step</b>Split generation into prefill (all prompt tokens at once, compute-bound) and decode (one token per step, memory-bound), and measure what each step costs in FLOPs and in bytes read.</span>
+  <span><b>Forces 02</b>Each decode step would recompute attention over the whole history unless the keys and values of past tokens are kept.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Seven moves. (1) Name the two phases of generation. (2) Count FLOPs per token. (3) Count bytes, and put both on the H100 roofline. (4) Price a prefill and a decode step on a 70B model and see them land on opposite sides. (5) Turn that into the two latencies users feel and the one lever that raises throughput. (6) Make "count the bytes" a habit at kernel level. (7) Look at what real workloads send, because it is not one prompt and one answer.
+</div>
+
+<p>This track assumes a decoder-only Transformer is familiar: embeddings, attention, the MLP, sampling. If it is not, <a href="../llm_from_scratch/lessons/index.html">Build a GPT</a> builds one, and <a href="../cs336/lessons/18_inference.html">CS336 lesson 18</a> gives a one-lesson overview of inference that this track takes apart piece by piece.</p>
+
+<h2>1 · One token per forward pass</h2>
+
+<p>A language model is a function from a token sequence to a probability distribution over the next token. Generation is a loop: run the model, sample a token, append it, run again. A request therefore has two phases.</p>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">phase 1</div><div class="v">Prefill</div><div class="s">The prompt is known in full, so all P prompt tokens go through the model in one forward pass. Causal masking makes this exact: each position sees only earlier ones. Its output is the first generated token.</div></div>
+<div class="topic-card"><div class="k">phase 2</div><div class="v">Decode</div><div class="s">Each later token depends on the one sampled just before it, so they cannot be computed together. One forward pass per generated token, each pass carrying a single new token per request.</div></div>
+</div>
+
+<p>The two phases run the same weights through the same layers. What differs is how many tokens each pass carries, and that one number decides which resource runs out first.</p>
+
+<h2>2 · Counting FLOPs: two per parameter per token</h2>
+
+<p>A matrix–vector product with a weight matrix of <span class="math">P</span> entries does one multiply and one add per entry: <span class="math">2P</span> FLOPs. Every token passes through every weight matrix once, so a forward pass costs</p>
+
+<p class="math block">FLOPs per token ≈ 2 · N</p>
+
+<p>for a model with <span class="math">N</span> parameters. Llama-3.1-70B has about 70 billion, so one token costs about 140 GFLOP, and a 1,000-token prompt about 140 TFLOP. Llama-3.1-8B costs about 16 GFLOP per token.</p>
+
+<p>The rule leaves out one term: attention scores and the weighted sum over the context, which involve no weights. For one new token attending to <span class="math">T</span> earlier ones, each layer does <span class="math">2·T·d<sub>h</sub></span> FLOPs per head for the scores and the same again for the weighted values, so <span class="math">4 · L · T · (h · d<sub>h</sub>)</span> in all. Llama-3.1-70B has 80 layers and 64 heads of dimension 128; at <span class="math">T</span> = 8,192 that is about 21.5 GFLOP per token, roughly 15% on top of the 2N term. It grows with context and matters at long context; for counting weight work, 2N is the number.</p>
+
+<h2>3 · Counting bytes: the roofline</h2>
+
+<p>FLOPs are only half the bill. Before a weight can be multiplied it has to be read from HBM, the GPU's main memory, into the chip. An H100 SXM has two headline rates and a small hierarchy of faster memories between them.</p>
+
+<table>
+<tr><th>H100 SXM</th><th>size</th><th>role</th></tr>
+<tr><td>HBM3</td><td>80 GB, about 3.35 TB/s</td><td>holds the weights and, from lesson 2 on, the cache; every byte of a forward pass starts here</td></tr>
+<tr><td>L2 cache</td><td>50 MB, shared</td><td>catches reuse across thread blocks; far too small for 140 GB of weights</td></tr>
+<tr><td>shared memory</td><td>up to 228 KB per SM</td><td>the scratchpad a kernel tiles into; lesson 5's attention kernels live here</td></tr>
+<tr><td>tensor cores</td><td>about 989 TFLOP/s dense BF16, about 1,979 FP8</td><td>do the multiplies, if bytes arrive fast enough</td></tr>
+</table>
+
+<p>A kernel's time is bounded below by both rates. Whichever is larger is the bottleneck:</p>
+
+<p class="math block">time ≈ max( bytes ÷ bandwidth , FLOPs ÷ peak )</p>
+
+<p>The two terms are equal when the kernel does <span class="math">peak ÷ bandwidth</span> FLOPs per byte it reads. On an H100 that <strong>ridge point</strong> is 989e12 ÷ 3.35e12 ≈ <strong>295 FLOPs per byte</strong>. Below it, the tensor cores wait for memory; above it, memory waits for the tensor cores. A GB200 GPU is faster on both axes (about 2.5 PFLOP/s dense BF16 and 8 TB/s per GPU) and its ridge barely moves, to about 312. The ratio, not the generation of hardware, is what the rest of this lesson is about.</p>
+
+<p>Now place a forward pass on it. A weight matrix stored in BF16 takes 2 bytes per parameter, so reading all the weights costs <span class="math">2N</span> bytes. If the pass carries <span class="math">n</span> tokens, every weight is used <span class="math">n</span> times and the pass does <span class="math">2N · n</span> FLOPs:</p>
+
+<p class="math block">arithmetic intensity = (2N · n) ÷ (2N) = n FLOPs per byte</p>
+
+<p>That is the whole derivation, up to activations, which are small next to the weights. <strong>With 2-byte weights, the arithmetic intensity of a forward pass is the number of tokens it carries.</strong> A pass is compute-bound once it carries more than about 295 tokens, and memory-bound below that.</p>
+
+<h2>4 · Prefill is compute-bound, decode is memory-bound</h2>
+
+<p>Put Llama-3.1-70B through both phases. Its BF16 weights are about 140 GB, which does not fit on one 80 GB H100; the numbers below use one H100's rates as if it did. Split the model over 8 GPUs with tensor parallelism and both the bytes and the FLOPs per GPU divide by 8, so every ratio below stands (lesson 14 adds the communication this ignores).</p>
+
+<table>
+<tr><th></th><th>tokens per pass</th><th>FLOPs</th><th>time for FLOPs at peak</th><th>time to read 140 GB</th><th>bound</th></tr>
+<tr><td>prefill, 2,500-token prompt</td><td>2,500</td><td>3.5 × 10<sup>14</sup></td><td>354 ms</td><td>41.8 ms</td><td>compute, 8.5×</td></tr>
+<tr><td>decode, one request</td><td>1</td><td>1.4 × 10<sup>11</sup></td><td>0.14 ms</td><td>41.8 ms</td><td>memory, 295×</td></tr>
+<tr><td>decode, 64 requests</td><td>64</td><td>9.0 × 10<sup>12</sup></td><td>9.1 ms</td><td>41.8 ms</td><td>memory, 4.6×</td></tr>
+</table>
+
+<p>The prefill does 2,500 tokens' worth of arithmetic for one read of the weights: at peak it takes 354 ms, and a realistic 70% of peak (an assumption, about 700 TFLOP/s) makes it about half a second. Reading the weights takes a tenth of that. The tensor cores are the bottleneck, as they should be.</p>
+
+<p>A decode step for one request reads the same 140 GB and does 1/2,500 of the arithmetic. It takes 41.8 ms, so one request decodes at about <strong>24 tokens per second</strong>, and the tensor cores are busy for 0.14 ms of those 41.8: <strong>0.34% of the GPU's arithmetic is used</strong>. Llama-3.1-8B is the same story at smaller scale: 16 GB of weights, 4.8 ms per step, about 209 tokens per second for one request.</p>
+
+<p>The fix is in the last row. Weights read once per step serve every request in the batch, so 64 requests decoding together still take 41.8 ms per step but produce 64 tokens: about 1,531 tokens per second, 64 times the throughput for the same bytes. The batch can grow until the step carries about 295 tokens; past that the step becomes compute-bound and throughput saturates at <span class="math">peak ÷ 2N</span> ≈ 7,064 tokens per second for this model on one H100's arithmetic.</p>
+
+<div class="callout warn"><div class="label">The assumption hiding in that table</div>Each decode step above reads only the weights. But attention for the new token needs the keys and values of every earlier token, at every layer, for every request. Where those come from, and how many bytes they add per step, is lesson 2. They grow with the batch and with the context, which is why real decode stays memory-bound well past a batch of 295.</div>
+
+<div class="widget" id="w01">
+  <div class="title">One forward pass on the roofline</div>
+  <div class="hint">Slide the number of tokens the pass carries: 1 is one decode step for one request, 64 is a decode step for 64 requests, thousands is a prefill. The dot moves along the roofline (log–log: arithmetic intensity against achieved TFLOP/s); the bars compare the time to read the weights with the time to do the arithmetic. Times use one GPU's rates; split the model over k GPUs and both divide by k.</div>
+  <div class="controls">
+    <label class="inline">tokens per pass <input type="range" id="w01-n" min="0" max="14" step="1" value="0"> <span class="val" id="w01-n-v">1</span></label>
+    <label class="inline">model <input type="range" id="w01-m" min="0" max="2" step="1" value="1"> <span class="val" id="w01-m-v">Llama-3.1-70B</span></label>
+    <label class="inline">GPU <select id="w01-g"><option value="h100" selected>H100 SXM</option><option value="gb200">GB200 (per GPU)</option></select></label>
+  </div>
+  <canvas id="w01-canvas" style="height:320px" aria-label="Roofline: attainable TFLOP/s against arithmetic intensity on log axes, with the current forward pass marked, and bars for memory time versus compute time"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">FLOPs per byte</div><div class="v" id="w01-ai">—</div></div>
+    <div class="metric"><div class="k">read weights</div><div class="v" id="w01-tm">—</div></div>
+    <div class="metric"><div class="k">arithmetic</div><div class="v" id="w01-tc">—</div></div>
+    <div class="metric"><div class="k">bound by</div><div class="v" id="w01-b">—</div></div>
+    <div class="metric"><div class="k">compute used</div><div class="v" id="w01-u">—</div></div>
+    <div class="metric"><div class="k">tokens per second</div><div class="v" id="w01-t">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// one forward pass over n tokens, BF16 weights (2 bytes per parameter)
+var flops = 2 * N * n;            // every weight: one multiply + one add per token
+var bytes = 2 * N;                // every weight read from HBM once per pass
+var ai    = flops / bytes;        // = n: tokens per weight read
+var tMem  = bytes / gpu.bw;       // seconds to stream the weights
+var tComp = flops / gpu.peak;     // seconds of tensor-core arithmetic
+var t     = Math.max(tMem, tComp);            // the roofline: the slower one wins
+var bound = tMem &gt; tComp ? 'memory' : 'compute';
+var tokensPerSecond = n / t;      // flat in n until the ridge, then capped at peak / 2N
+var used  = tComp / t;            // fraction of the arithmetic the GPU actually does</code></pre>
+  </details>
+</div>
+
+<p>Start at 1 token on Llama-3.1-70B: 41.79 ms to read the weights, 141.6 µs of arithmetic, 0.34% of compute used, 23.9 tokens per second. Step up to 64 and the time does not move while throughput rises 64-fold. The bound flips between 256 and 512 tokens (the slider steps in powers of two; the ridge is at 295). Switch to the GB200 and the batch-1 step drops to 17.5 ms, but the bound is the same: decode at batch 1 uses a third of a percent of either GPU.</p>
+
+<h2>5 · Two latencies and one throughput</h2>
+
+<p>Users feel the two phases as two different waits, and serving systems are tuned against both.</p>
+
+<ul>
+<li><strong>Time to first token (TTFT)</strong>: queueing plus the prefill. It grows with prompt length and is compute-bound.</li>
+<li><strong>Time per output token (TPOT, also inter-token latency)</strong>: one decode step. At small batch it is the time to read the weights, nearly independent of how many requests share the step.</li>
+<li><strong>Throughput</strong>: tokens per second across all requests. In decode it rises almost linearly with the batch, because the bytes per step barely change.</li>
+</ul>
+
+<p>The asymmetry is stark in one request. A 2,500-token prompt followed by a 500-token answer on the 70B model: the prefill does 3.5 × 10<sup>14</sup> FLOPs, five times the decode's 7 × 10<sup>13</sup>, yet the prefill takes about 0.35 s at peak (0.5 s at the assumed 700 TFLOP/s) and the 500 decode steps about 20.9 s at batch 1, <strong>59 times longer</strong> (about 42 times against the slower prefill). FLOPs say prefill is the expensive phase; the clock says decode is. Every lesson in Part II exists because of that gap: batch decodes together so their weight reads are shared (lesson 6), and keep long prefills from stalling them (lesson 7).</p>
+
+<p>Splitting the model over GPUs shortens the step: at tensor parallelism 8 each GPU streams a 17.5 GB shard in about 5.2 ms, about 191 tokens per second for one request, before communication. That buys latency, not efficiency: the arithmetic used per byte is unchanged.</p>
+
+<h2>6 · Count bytes before naming a kernel</h2>
+
+<p>The same accounting runs one level down, inside each kernel. A kernel is a small program launched over a grid of thread blocks; each block runs on one streaming multiprocessor (SM), its threads execute in warps of 32, and blocks on the same SM share its fast on-chip memory. How many warps an SM can keep resident at once (its occupancy, limited by the registers and shared memory each block asks for) decides how well it hides HBM latency: while one warp waits for bytes, another computes. Three habits cover most kernel work, and each is a way to move fewer bytes through HBM.</p>
+
+<table>
+<tr><th>habit</th><th>what it means</th><th>what it buys</th></tr>
+<tr><td>tile</td><td>load a sub-block that fits in shared memory or registers and do all the work it allows before loading the next</td><td>more FLOPs per byte loaded: higher arithmetic intensity</td></tr>
+<tr><td>fuse</td><td>run several operations back to back on data already on chip before writing anything back</td><td>skips intermediate round trips to HBM</td></tr>
+<tr><td>coalesce</td><td>have neighbouring threads read neighbouring addresses</td><td>one wide memory transaction instead of many scattered ones</td></tr>
+</table>
+
+<p>Fusion as accounting: <code>z = relu((x + b) * s)</code> on 4 million BF16 elements (8 MB). Three separate kernels each read the tensor and write it back: six trips, 48 MB of HBM traffic. One fused kernel reads once and writes once: 16 MB. The arithmetic is identical; the saving is 32 MB, about 9.6 µs at 3.35 TB/s. That looks small, but a decode step is a long chain of such small kernels, each touching tensors of one token per request, and every one of them is far below the ridge.</p>
+
+<p>There is a third term the roofline leaves out: every kernel launch has a fixed cost on the CPU and in the driver that does not shrink with the work. Decode, with its many tiny kernels, is the regime where that cost shows; lesson 11 removes it from the critical path. The reflex to carry forward: before asking for a faster kernel, compute the bytes the naive version moves, place the operation on the roofline, and name which of the three limits (bandwidth, compute, launch) it hits.</p>
+
+<h2>7 · The workload is a program, not a prompt</h2>
+
+<p>The analysis so far treated a request as one prompt and one answer. Much of what is served today is not shaped like that. Four common shapes, with illustrative sizes (assumptions, not measurements):</p>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">agent loop</div><div class="v">Same prefix, growing history</div><div class="s">A 2,500-token system prompt with tool definitions, then 30 turns that each add about 350 tokens. Every turn resends everything before it.</div></div>
+<div class="topic-card"><div class="k">self-consistency</div><div class="v">One prompt, many samples</div><div class="s">32 samples of the same 1,500-token problem, majority-voted. One prefix, 32 decode tracks.</div></div>
+<div class="topic-card"><div class="k">tree search</div><div class="v">One trunk, many branches</div><div class="s">Tree-of-thought style search: 96 continuations sampled from one 1,500-token problem statement, branching as they go.</div></div>
+<div class="topic-card"><div class="k">retrieval (RAG)</div><div class="v">Layers of sharing</div><div class="s">A system and tools prefix shared by every user, then retrieved documents shared by every user who hits the same document, then a short unique question.</div></div>
+</div>
+
+<p>Count the agent loop. If each turn is served as an independent request, turn <span class="math">t</span> prefills <span class="math">2,500 + 350·t</span> tokens, and 30 turns prefill 237,750 tokens. Only 13,000 of them are new (the final history); <strong>94.5% of the prefill recomputes what an earlier turn already computed</strong>. On the 70B model that is about 31.5 PFLOP per conversation, about 32 seconds of an H100 at peak, thrown away. Self-consistency is worse: 32 × 1,500 = 48,000 prefill tokens for 1,500 distinct ones, 96.9% redundant. The tree search prefills its trunk 96 times, 144,000 tokens for 1,500.</p>
+
+<p>How much sharing real traffic has is an empirical question, and the few published measurements say "a lot". The SGLang team measured cache hit rates (cached prompt tokens over prompt tokens) of 50% to 99% on their benchmarks and, over a month of production traffic in Chatbot Arena, 52.4% for LLaVA-Next-34B and 74.1% for Vicuna-33B. DeepSeek's published 24-hour statistics for its V3/R1 service report 56.3% of 608 billion input tokens served from its on-disk KV cache. The repetition is structural: an agent loop without its history is not an agent loop, so the server has to absorb it.</p>
+
+<p>From these shapes falls a list of requirements, each of which becomes a later lesson:</p>
+
+<table>
+<tr><th>the workload needs</th><th>lesson</th></tr>
+<tr><td>keep the per-token state of past tokens instead of recomputing it every step</td><td>2 – 5</td></tr>
+<tr><td>batch many requests' decode steps so weight reads are shared</td><td>6 – 8</td></tr>
+<tr><td>reuse that state across requests that share a prefix, including partial prefixes, and schedule to keep hits high</td><td>9</td></tr>
+<tr><td>let the client declare the program's structure (fork 32 samples off one prefix) instead of making the server infer it</td><td>9</td></tr>
+<tr><td>keep popular prefixes beyond one GPU's memory, and route requests to where their prefix lives</td><td>10</td></tr>
+<tr><td>constrain outputs (JSON, function calls) while sampling instead of re-rolling on a parse failure</td><td>13</td></tr>
+</table>
+
+<div class="callout"><div class="label">Two questions to ask of any workload</div>What fraction of its prefill tokens are shared with an earlier request? And how many requests are in flight at once? The first sets how much prefix reuse (lesson 9) can save; the second sets how far batching (lesson 6) can push decode up the roofline. If nobody knows, instrument the traffic for a day before choosing a serving design.</div>
+
+<h2>Where this points next</h2>
+
+<p>Section 4 priced a decode step as one read of the weights and quietly assumed that the new token's attention could see every earlier token. It can only see them through their keys and values, at every layer. A pure function of the token sequence would recompute those from scratch on every step: the step that produces token 1,000 would rerun the model over 999 earlier tokens, so the step would carry 1,000 tokens, not one, and the total work over a generation would grow with the square of its length. The memory-bound decode of section 4 exists only if those keys and values are kept. Each decode step would recompute attention over the whole history unless the keys and values of past tokens are kept. Lesson 2 keeps them and finds that what they cost in memory, not in FLOPs, is the next limit.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A forward pass costs <strong>2N FLOPs per token</strong> and reads <strong>2N bytes of BF16 weights per pass</strong>, so its arithmetic intensity is the number of tokens it carries. The H100's ridge is about <strong>295 FLOPs per byte</strong>. A prefill of thousands of tokens is compute-bound; a decode step carries one token per request and is memory-bound: a 70B model at batch 1 reads 140 GB for 24 tokens per second and uses 0.34% of the arithmetic. Batching decode shares the weight read across requests and raises throughput almost for free, until the bytes that grow with the batch take over. Real workloads also repeat themselves: an agent loop recomputes about 95% of its prefill unless the server remembers.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does a forward pass cost about 2N FLOPs per token, and what does that rule leave out? <em>(§2 — one multiply and one add per weight per token; it omits the attention-over-context term, 4·L·T·h·d<sub>h</sub>, about 15% for a 70B model at 8k context.)</em></li>
+<li>Derive the arithmetic intensity of a forward pass that carries n tokens through BF16 weights. <em>(§3 — 2N·n FLOPs over 2N bytes = n FLOPs per byte.)</em></li>
+<li>What is the H100's ridge point and what does it say about decode? <em>(§3 — 989 TFLOP/s ÷ 3.35 TB/s ≈ 295; a decode step at batch 1 carries one token, about 300× short.)</em></li>
+<li>Estimate the batch-1 decode speed of a 70B BF16 model on H100 bandwidth. <em>(§4 — 140 GB ÷ 3.35 TB/s ≈ 42 ms per token, about 24 tokens/s, 0.34% of compute used.)</em></li>
+<li>In a request with a 2,500-token prompt and a 500-token answer, prefill does 5× the FLOPs of decode. Why does decode take far longer? <em>(§5 — prefill shares one weight read across 2,500 tokens; decode pays a full read per token: 0.35 s vs about 21 s.)</em></li>
+<li>Ignoring attention, at what batch does decode turn compute-bound, and why does it stay memory-bound in practice? <em>(§4 — about 295 tokens per step; each request's cached keys and values add bytes that grow with batch and context.)</em></li>
+<li>Three elementwise kernels on an 8 MB tensor: what does fusing them save? <em>(§6 — 48 MB of HBM traffic becomes 16 MB, about 10 µs at 3.35 TB/s, for identical arithmetic.)</em></li>
+<li>An agent sends a 2,500-token system prompt and 30 turns of 350 tokens. What fraction of a stateless engine's prefill is redundant? <em>(§7 — about 94.5%: 237,750 tokens prefilled for 13,000 new ones; prefix caching, lesson 9.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Model shapes: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a> (Table 3). Hardware: <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100 datasheet</a> (dense rates are half the "with sparsity" figures), <a href="https://docs.nvidia.com/cuda/hopper-tuning-guide/index.html">Hopper tuning guide</a> (shared memory, L2), <a href="https://www.nvidia.com/en-us/data-center/gb200-nvl72/">GB200 NVL72</a>. Workload sharing: <a href="https://arxiv.org/abs/2312.07104">SGLang: Efficient Execution of Structured Language Model Programs</a> (hit rates); <a href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md">DeepSeek-V3/R1 Inference System Overview</a> (on-disk KV hits). Background: <a href="../cs336/lessons/18_inference.html">CS336 · 18 Inference</a>, <a href="../llm_from_scratch/lessons/index.html">Build a GPT</a>.
+</div>
+
+<footer class="lesson-nav"><a href="index.html"><span class="dir">Previous</span><span class="ttl">Series index</span></a><a class="next" href="02_the_kv_cache.html"><span class="dir">Next</span><span class="ttl">02 · The KV cache</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w01-canvas');
+  if (!cv) return;
+  var NS = []; for (var i = 0; i <= 14; i++) NS.push(Math.pow(2, i));
+  var MODELS = [{ name: 'Llama-3.1-8B', N: 8e9 }, { name: 'Llama-3.1-70B', N: 70e9 }, { name: 'Llama-3.1-405B', N: 405e9 }];
+  var GPUS = { h100: { name: 'H100', peak: 989e12, bw: 3.35e12 }, gb200: { name: 'GB200', peak: 2.5e15, bw: 8e12 } };
+  function $(id) { return document.getElementById(id); }
+  function fmtT(s) { return s >= 1 ? s.toFixed(2) + ' s' : s >= 1e-3 ? (s * 1e3).toFixed(2) + ' ms' : (s * 1e6).toFixed(1) + ' µs'; }
+  function model() {
+    var n = NS[+$('w01-n').value], M = MODELS[+$('w01-m').value], G = GPUS[$('w01-g').value] || GPUS.h100;
+    var flops = 2 * M.N * n, bytes = 2 * M.N;
+    var tMem = bytes / G.bw, tComp = flops / G.peak, t = Math.max(tMem, tComp);
+    return { n: n, M: M, G: G, ai: flops / bytes, tMem: tMem, tComp: tComp, t: t, bound: tMem > tComp ? 'memory' : 'compute', used: tComp / t, tps: n / t };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 320;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function draw(r) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = '#1f2430', mute = '#8a8f9c', acc = '#5b4fd6', warm = '#d97706';
+    g.clearRect(0, 0, w, h);
+    // roofline panel (log2 x from 1 to 16384, log10 y from 0.1 TFLOP/s to 4000)
+    var L = 52, T = 16, PW = w * 0.64 - L - 8, PH = h - 58;
+    var xmin = 0, xmax = 14, ymin = -1, ymax = Math.log10(4000);
+    function X(ai) { return L + (Math.log2(ai) - xmin) / (xmax - xmin) * PW; }
+    function Y(tf) { return T + PH - (Math.log10(tf) - ymin) / (ymax - ymin) * PH; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(L, T); g.lineTo(L, T + PH); g.lineTo(L + PW, T + PH); g.stroke();
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'center';
+    [1, 8, 64, 512, 4096].forEach(function (v) { g.fillText(String(v), X(v), T + PH + 14); });
+    g.fillText('FLOPs per byte (= tokens per pass)', L + PW / 2, T + PH + 30);
+    g.textAlign = 'right';
+    [0.1, 1, 10, 100, 1000].forEach(function (v) { g.fillText(String(v), L - 5, Y(v) + 4); });
+    g.save(); g.translate(12, T + PH / 2); g.rotate(-Math.PI / 2); g.textAlign = 'center'; g.fillText('achieved TFLOP/s', 0, 0); g.restore();
+    var G = r.G, ridge = G.peak / G.bw;
+    // the roof
+    g.strokeStyle = ink; g.lineWidth = 2; g.beginPath();
+    for (var k = 0; k <= 140; k++) {
+      var ai = Math.pow(2, xmin + (xmax - xmin) * k / 140), tf = Math.min(G.peak, ai * G.bw) / 1e12;
+      if (k === 0) g.moveTo(X(ai), Y(tf)); else g.lineTo(X(ai), Y(tf));
+    }
+    g.stroke();
+    g.strokeStyle = mute; g.setLineDash([4, 4]); g.lineWidth = 1; g.beginPath(); g.moveTo(X(ridge), T); g.lineTo(X(ridge), T + PH); g.stroke(); g.setLineDash([]);
+    g.fillStyle = mute; g.textAlign = 'left'; g.fillText('ridge ≈ ' + Math.round(ridge), X(ridge) + 4, T + 12);
+    g.fillText('decode, 1 request', X(1) + 6, Y(G.bw / 1e12) - 8);
+    g.fillText('long prefill', X(2048) - 10, Y(G.peak / 1e12) + 16);
+    var achieved = 2 * r.M.N * r.n / r.t / 1e12;
+    g.fillStyle = r.bound === 'memory' ? acc : warm; g.beginPath(); g.arc(X(r.ai), Y(achieved), 6, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = ink; g.textAlign = r.ai > 1024 ? 'right' : 'left';
+    g.fillText(achieved.toFixed(achieved < 10 ? 2 : 0) + ' TFLOP/s', X(r.ai) + (r.ai > 1024 ? -10 : 10), Y(achieved) + 16);
+    // bars: memory time vs compute time
+    var BX = w * 0.64 + 18, BW = w - BX - 14, mx = Math.max(r.tMem, r.tComp), bh = 34;
+    g.textAlign = 'left'; g.fillStyle = ink; g.font = '12px sans-serif';
+    g.fillText(r.M.name + ' on ' + G.name, BX, T + 8);
+    [['read weights', r.tMem, acc], ['arithmetic', r.tComp, warm]].forEach(function (b, j) {
+      var y = T + 34 + j * 70, len = Math.max(1, BW * b[1] / mx);
+      g.fillStyle = '#eef0f6'; g.fillRect(BX, y + 14, BW, bh);
+      g.fillStyle = b[2]; g.fillRect(BX, y + 14, len, bh);
+      g.fillStyle = ink; g.fillText(b[0] + ': ' + fmtT(b[1]), BX, y + 8);
+    });
+    g.fillStyle = mute; g.fillText('step time = the longer bar', BX, T + 190);
+    g.fillText(r.n + ' token' + (r.n > 1 ? 's' : '') + ' per pass', BX, T + 208);
+  }
+  function update() {
+    var r = model();
+    $('w01-n-v').textContent = String(r.n);
+    $('w01-m-v').textContent = r.M.name;
+    $('w01-ai').textContent = r.ai.toLocaleString('en-US');
+    $('w01-tm').textContent = fmtT(r.tMem);
+    $('w01-tc').textContent = fmtT(r.tComp);
+    $('w01-b').textContent = r.bound;
+    $('w01-u').textContent = (100 * r.used).toFixed(r.used < 0.1 ? 2 : 1) + '%';
+    $('w01-t').textContent = r.tps < 100 ? r.tps.toFixed(1) : Math.round(r.tps).toLocaleString('en-US');
+    draw(r);
+  }
+  ['w01-n', 'w01-m', 'w01-g'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

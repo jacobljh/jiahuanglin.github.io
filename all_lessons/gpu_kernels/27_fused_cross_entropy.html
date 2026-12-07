@@ -1,18 +1,18 @@
 <!doctype html>
 <html lang="en">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>27 · Fused cross-entropy — the memory kernel</title><link rel="stylesheet" href="../reinforcement_learning/lessons/style.css"><style>main{overflow-wrap:break-word}table{table-layout:fixed}th,td{overflow-wrap:anywhere}input[type="range"]{max-width:min(200px,44vw)}label.inline{flex-wrap:wrap;max-width:100%}</style></head>
-<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">27 · fused cross-entropy</span><span class="step-pill">lesson 27 / 33</span></div></header><main>
+<body><header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">gpu_kernels</a><span class="crumb">/</span><span class="crumb">27 · fused cross-entropy</span><span class="step-pill">lesson 18 / 24</span></div></header><main>
 
 <h1>Fused cross-entropy — the memory kernel</h1>
 <p class="subtitle">The logits tensor is the single largest tensor a language model ever holds — bigger than any weight, bigger than any activation. Materializing it, its softmax, and its gradient three times over is the most wasteful thing a naive training loop does. The fused cross-entropy kernel makes all three vanish from HBM. It's the biggest single memory win in LLM training, and it's a direct application of lesson 26's GEMM plus lesson 12's online softmax.</p>
 
 <div class="callout">
   <div class="label">Builds on</div>
-  The lm-head <span class="math">logits = X·Wᵀ</span> is the matmul of lesson 26; its gradient feeds a matmul backward. The numerically-stable streaming reduction is the online softmax of lesson 12, built on the reduction template of lesson 07. This lesson fuses them into one kernel so the giant intermediate never touches HBM.
+  The lm-head <span class="math">logits = X·Wᵀ</span> is the matmul of lesson 26; its gradient feeds a matmul backward. The numerically-stable streaming reduction is the online softmax of lesson 12, built on the reduction template of lesson 07. This lesson fuses them into one kernel so the giant intermediate never touches HBM, then writes that kernel in Triton (the row reduction is the one of <a href="../triton_kernels/lessons/10_softmax.html">Triton lesson 10</a>).
 </div>
 
 <h2>The question this lesson answers</h2>
-<p>You profile training memory and the peak is dominated by one allocation near the loss — far bigger than you expected from the model size. Why is the <em>output layer</em>, not the 32 transformer blocks, the memory bottleneck, and how does one fused kernel cut it by ~4×?</p>
+<p>You profile training memory and the peak is dominated by one allocation near the loss — far bigger than you expected from the model size. Why is the <em>output layer</em>, not the 32 transformer blocks, the memory bottleneck, and how does one fused kernel cut its peak by more than an order of magnitude?</p>
 
 <h2>Why logits are the biggest tensor in the model</h2>
 <p>The final layer projects each token's hidden state to a score over the whole vocabulary: <span class="math">logits ∈ ℝ<sup>(B·T)×V</sup></span>. Modern vocabularies are large — V = 128k–256k. Compare the shapes:</p>
@@ -74,16 +74,106 @@ dlogits = (p − y) / N</div>
 <tr><td>Fused softmax+CE (keep logits, drop probs/dlogits)</td><td>2.10 GB</td><td>Trick 1 only: probs and dlogits reuse the logits buffer.</td></tr>
 <tr><td>Fully fused (chunk the matmul)</td><td>1 chunk = 1024·128256·2 ≈ <strong>0.26 GB</strong> transient</td><td>Trick 1+2: full logits never materialize; ~24× smaller peak.</td></tr>
 </tbody></table>
-<p>On a 7B model that 6 GB → 0.26 GB swing is often the difference between fitting a sequence length and OOM — without changing the math or the result. It is the first optimization any LLM trainer applies, and it ships in libraries (Liger Kernel's "fused linear cross entropy," PyTorch's chunked CE).</p>
+<p>On a 7B model that 6 GB → 0.26 GB swing is often the difference between fitting a sequence length and OOM — without changing the math or the result. It is one of the first memory optimizations an LLM trainer reaches for. Liger Kernel's fused linear cross entropy implements exactly the chunked loop below; a lighter variant, torchtune's chunked-output cross-entropy loss, only upcasts and soft-maxes one chunk at a time, which removes the fp32 copies but keeps the bf16 logits.</p>
 
 <h2>The cost you pay, and why it's nearly free</h2>
-<p>Chunking the matmul means you cannot reuse a single big cuBLAS GEMM call; you issue one small GEMM per chunk, and in the backward you recompute each chunk's logits rather than reading them back (they were never stored). That is extra <em>compute</em> — but the lm-head GEMM is a tiny fraction of total model FLOPs, and you were memory-bound, not compute-bound, at the loss. Trading a few percent more FLOPs for a 24× memory cut is the definition of a good deal when activations decide whether the step fits (lesson 25's widget).</p>
+<p>Chunking the matmul means you cannot issue one big cuBLAS GEMM; you issue one smaller GEMM per chunk (three, counting the two gradient GEMMs), each a little less efficient than the single large call. Because step 3 produces <span class="math">dX</span> and <span class="math">dW</span> while the chunk is still on hand, the backward has nothing left to recompute: it only scales the stored gradients by the incoming scalar gradient of the loss. The alternative design saves just <span class="math">(m, ℓ)</span> per row and redoes each chunk's lm-head GEMM in the backward — one extra GEMM traded for not holding the gradients from forward to backward, the save-vs-recompute choice of lesson 25. Either way the lm-head GEMMs are a small fraction of total model FLOPs and the loss was memory-bound, so a modest efficiency loss buys a ~24× smaller peak.</p>
+
+<h2>The kernel in Triton: one program per row</h2>
+<p>Start with the logits already in HBM (the chunked loop below removes that assumption). Each program owns one row of length V, walks it in <code>BLOCK_V</code> tiles to get <span class="math">(m, ℓ)</span> with the online recurrence, then walks it a second time writing <span class="math">dlogits</span> over the same buffer. <code>ignore_index</code> and label smoothing fold into the same two passes. With smoothing <span class="math">ε</span>, the target puts <span class="math">1 − ε</span> on the true class and <span class="math">ε/V</span> on every class (the definition PyTorch's <code>label_smoothing</code> uses), so</p>
+<div class="math block">loss = (1 − ε)·(lse − x<sub>true</sub>) + ε·(lse − mean(x))
+dlogits = (p − (1 − ε)·onehot − ε/V) / N</div>
+<p>which needs one extra running sum of the logits in pass 1; with <span class="math">ε = 0</span> both lines reduce to the hard-label ones.</p>
+<pre><code>import torch, triton, triton.language as tl
+
+@triton.jit
+def ce_fused_kernel(
+    logits_ptr,                 # [N_ROWS, V]  in/out: logits in, dlogits out (same buffer)
+    labels_ptr,                 # [N_ROWS]     int64 true class, or ignore_index
+    loss_ptr,                   # [N_ROWS]     fp32 per-row loss out
+    stride_row,                 # row stride of logits (in elements)
+    V, n_valid,                 # vocab size; number of non-ignored tokens in the WHOLE batch
+    ignore_index,
+    smoothing,                  # label smoothing eps in [0, 1)
+    BLOCK_V: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)          # row * stride can exceed 2^31
+    base = logits_ptr + row * stride_row
+    label = tl.load(labels_ptr + row)
+
+    # ignored row: zero its gradient, contribute no loss, return early
+    if label == ignore_index:
+        for off in range(0, V, BLOCK_V):
+            cols = off + tl.arange(0, BLOCK_V)
+            tl.store(base + cols, tl.zeros([BLOCK_V], tl.float32).to(logits_ptr.dtype.element_ty),
+                     mask=cols &lt; V)
+        tl.store(loss_ptr + row, 0.0)
+        return
+
+    # ---- pass 1: online softmax over V, plus the running sum smoothing needs ----
+    m = -float('inf')           # running max          (fp32)
+    l = 0.0                     # running sum of exp   (fp32, at the current max)
+    sx = 0.0                    # running sum of logits (fp32)
+    for off in range(0, V, BLOCK_V):
+        cols = off + tl.arange(0, BLOCK_V)
+        x = tl.load(base + cols, mask=cols &lt; V, other=-float('inf')).to(tl.float32)
+        new_m = tl.maximum(m, tl.max(x, axis=0))
+        l = l * tl.exp(m - new_m) + tl.sum(tl.exp(x - new_m), axis=0)
+        sx += tl.sum(tl.where(cols &lt; V, x, 0.0), axis=0)
+        m = new_m
+    lse = m + tl.log(l)
+
+    x_true = tl.load(base + label).to(tl.float32)
+    loss = (1.0 - smoothing) * (lse - x_true) + smoothing * (lse - sx / V)
+    tl.store(loss_ptr + row, loss / n_valid)
+
+    # ---- pass 2: dlogits = (p - target) / N, in place over the logits ----
+    inv_l = 1.0 / l
+    for off in range(0, V, BLOCK_V):
+        cols = off + tl.arange(0, BLOCK_V)
+        x = tl.load(base + cols, mask=cols &lt; V, other=0.0).to(tl.float32)
+        p = tl.exp(x - m) * inv_l                              # softmax from (m, l)
+        g = p - (1.0 - smoothing) * tl.where(cols == label, 1.0, 0.0) - smoothing / V
+        tl.store(base + cols, (g / n_valid).to(logits_ptr.dtype.element_ty), mask=cols &lt; V)</code></pre>
+<p>Four things an interviewer looks for:</p>
+<ul>
+  <li><strong><code>other=-float('inf')</code> on the pass-1 load.</strong> Masked lanes past V must not win the max, so they load the identity of max; the logit sum then masks them out explicitly.</li>
+  <li><strong>fp32 accumulators.</strong> Every load is upcast before any <code>exp</code> or reduction, and <code>m</code>, <code>l</code>, <code>sx</code> are fp32. A bf16 running sum over 128k terms drops the small contributions.</li>
+  <li><strong>The gradient is recomputed, not stored.</strong> Pass 1 keeps three scalars. Pass 2 re-derives <span class="math">p = exp(x − m)/ℓ</span> and overwrites the logits with the gradient. No probs tensor ever exists.</li>
+  <li><strong><code>other=0.0</code> on the pass-2 load.</strong> Those lanes are never stored; 0.0 just avoids computing <code>exp(-inf)</code> in them.</li>
+</ul>
+<p>Bandwidth check, H100 at 3.35 TB/s: for the 8192 × 128256 bf16 logits, the kernel reads the 2.10 GB buffer twice and writes it once, ≈ 6.3 GB of traffic, so ≈ 6.3 / 3,350 ≈ <strong>1.9 ms</strong> at the roofline — no tensor cores involved.</p>
+
+<h3>The chunked loop around it</h3>
+<p>Fusing the lm-head is a host-side loop over token chunks: one small GEMM produces a chunk's logits, the row kernel turns them into loss and <span class="math">dlogits</span> in place, and the two-GEMM backward of lesson 26 pushes them through <span class="math">W</span> before the chunk is freed. The one subtle line is the divisor: <span class="math">N</span> counts the non-ignored tokens of the <em>whole</em> batch, so it is computed once, outside the loop. Computing it per chunk weights each chunk's tokens by a different <span class="math">1/N</span> and silently changes the loss.</p>
+<pre><code># X: [B*T, d] bf16, W: [V, d] bf16 lm-head. CHUNK rows at a time.
+n_valid = (labels != ignore_index).sum().item()     # global divisor, once (one host sync)
+dX = torch.empty_like(X)
+dW = torch.zeros(W.shape, device=W.device, dtype=torch.float32)   # fp32 running sum
+row_loss = torch.empty(X.shape[0], device=X.device, dtype=torch.float32)
+V = W.shape[0]
+BLOCK_V = min(16384, triton.next_power_of_2(V))
+for c0 in range(0, X.shape[0], CHUNK):
+    c1 = min(c0 + CHUNK, X.shape[0])
+    Xc = X[c0:c1]
+    logits_c = Xc @ W.T                              # [rows, V] — the only big transient
+    ce_fused_kernel[(c1 - c0,)](
+        logits_c, labels[c0:c1], row_loss[c0:c1], logits_c.stride(0),
+        V, n_valid, ignore_index, smoothing,
+        BLOCK_V=BLOCK_V, num_warps=8,
+    )                                                # logits_c now holds dlogits_c
+    dX[c0:c1] = logits_c @ W                         # dXc = dlogits_c · W
+    dW += (logits_c.T @ Xc).float()                  # dW += dlogits_cᵀ · Xc
+    del logits_c
+loss = row_loss.sum()</code></pre>
+<p>Wrapped in an <code>autograd.Function</code> (lesson 25), <code>forward</code> runs this loop and saves <code>dX</code> and <code>dW</code>; <code>backward</code> multiplies them by the incoming gradient of the scalar loss (1.0 in the usual case) and returns them.</p>
 
 <h2>Numerical traps</h2>
 <table><thead><tr><th>Trap</th><th>Symptom</th><th>Fix</th></tr></thead><tbody>
 <tr><td>exp without max-subtraction</td><td>inf/NaN at large logits</td><td>online running-max (logsumexp), lesson 12</td></tr>
 <tr><td>fp32 loss/grad accumulation skipped</td><td>loss drifts vs reference; grad noise</td><td>accumulate loss and dW in fp32</td></tr>
 <tr><td>label smoothing / ignore_index dropped</td><td>subtly wrong loss; padded tokens contribute</td><td>fold the smoothing term and the mask into the same fused pass</td></tr>
+<tr><td>ignored rows counted in N, or N counted per chunk</td><td>loss scaled by the wrong divisor; changes with CHUNK</td><td>exclude ignore_index from n_valid and count it once over the whole batch</td></tr>
 <tr><td>chunk too large</td><td>still spills to HBM / register spill</td><td>size the chunk so one chunk's logits fit on chip; autotune it</td></tr>
 </tbody></table>
 
@@ -97,7 +187,7 @@ dlogits = (p − y) / N</div>
 </div><canvas id="ce-canvas" class="dist-canvas" height="210"></canvas><p class="hint" id="ce-note"></p></div>
 
 <h2>What this sets up</h2>
-<p>You've seen the two structural moves of memory-efficient backward kernels: fuse a reduction so the intermediate never lands, and recompute on the way out instead of storing. The next lesson applies the recompute idea to the normalization layers — where the saved statistic is one scalar per row and recomputing it beats reading it back.</p>
+<p>You've seen the two structural moves of memory-efficient backward kernels: fuse a reduction so the intermediate never lands (probs and dlogits share a buffer; the online recurrence keeps three scalars), and recompute instead of storing (<span class="math">p</span> from <span class="math">(m, ℓ)</span>; whole chunks of logits in the save-<span class="math">(m, ℓ)</span> variant). The next lesson applies the recompute idea to the normalization layers — where the saved statistic is one scalar per row and recomputing it beats reading it back.</p>
 
 <script>
 (function(){
@@ -128,7 +218,7 @@ dlogits = (p − y) / N</div>
     ctx.fillText('fully-fused peak is '+cut.toFixed(1)+'× smaller than naive',12,176);
     note.textContent = chunk>=T
       ? 'Chunk ≥ batch: you are back to materializing the full logits — no streaming benefit. Shrink the chunk.'
-      : 'One chunk of logits ('+(fused).toFixed(2)+' GB) replaces the 6+ GB naive peak. The lm-head GEMM is recomputed per chunk in the backward — cheap, because you were memory-bound here, not compute-bound.';
+      : 'One chunk of logits ('+(fused).toFixed(2)+' GB) replaces the '+naive.toFixed(2)+' GB naive peak. Each chunk\'s gradients are produced in the same pass, so the only price is many small GEMMs instead of one big one — cheap, because the loss is memory-bound, not compute-bound.';
   }
   Object.values(e).forEach(x=>x.addEventListener('input',draw));draw();
 })();

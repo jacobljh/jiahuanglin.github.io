@@ -1,0 +1,282 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 12: decode reads every weight to produce one token per request. Draft several tokens cheaply (a small model, n-grams, EAGLE heads, or the model's own multi-token-prediction head), verify them in one forward pass, and keep or resample each with a rejection rule that leaves the output distribution exactly the target's. Expected tokens per verify step: (1 − α^(K+1)) / (1 − α).">
+<title>12 · Speculative decoding | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">12 · Speculative decoding</span><span class="step-pill">lesson 12 / 19</span></div></header>
+<main>
+
+<h1>Speculative decoding</h1>
+<p class="subtitle">At small batch a decode step streams every weight through the GPU to produce one token per request, and the arithmetic units mostly wait. Checking several tokens costs almost the same as producing one, so guess a few cheaply and check them all at once. A rejection rule decides which guesses survive, and it is built so that the tokens that come out have exactly the distribution the model alone would have sampled. The whole question is then economic: how many guesses survive per check, and what the guessing costs.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Speculative decoding trades idle FLOPs for fewer weight reads, without changing the output. Its gain is one formula, the expected number of tokens per verify step, <span class="math">(1 − α<sup>K+1</sup>) / (1 − α)</span>, divided by the cost of a round. Everything else in the lesson (which drafter, how long a draft, at what batch size the trick stops paying) is that ratio under different values of acceptance α, draft length K, draft cost c and batch size.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 11</b>Decode is still one token per weight read; the only way to get more tokens per read is to guess them.</span>
+  <span class="this"><b>This step</b>Draft several tokens cheaply (a small model, EAGLE heads, or the model's own multi-token-prediction head) and verify them in one forward pass with rejection sampling that keeps the output distribution exact.</span>
+  <span><b>Forces 13</b>Some outputs must also obey a format, and sampling token by token can wander out of it.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Show from the roofline why checking K + 1 tokens costs about as much as producing one, and when it stops. (2) State the rejection rule and prove it leaves the output distribution unchanged. (3) Derive the expected tokens per verify step, and correct a formula that overcounts. (4) Put in the costs: draft time, batch size, cache slots. (5) Survey the drafters in use: draft models, n-grams, Medusa and EAGLE heads, multi-token prediction. (6) Note what speculation must respect in the rest of the engine.
+</div>
+
+<h2>1 · A check is almost free</h2>
+
+<p>Lesson 1's roofline, for a model with <span class="math">N</span> parameters in BF16 on an H100: processing <span class="math">n</span> tokens in one forward pass takes about</p>
+
+<p class="math block">t(n) ≈ max( 2N bytes / 3.35 TB/s ,  2N · n FLOPs / 989 TFLOPS )</p>
+
+<p>The two terms cross at <span class="math">n</span> = 989 / 3.35 ≈ 295 tokens. Below that, a forward pass costs one read of the weights whatever <span class="math">n</span> is. A decode step at batch <span class="math">B</span> processes <span class="math">B</span> tokens; if each request also carries <span class="math">K</span> guessed tokens, the step processes <span class="math">B · (K + 1)</span>, and as long as that stays under about 295 the step takes the same time. At batch 1, checking six tokens costs what producing one does. (Each request's cache is also read once per step, whatever the number of query tokens, so the attention part does not change the argument.)</p>
+
+<p>The verify pass computes the target model's distribution at every guessed position at once: position <span class="math">i</span> sees the context plus guesses 1 to <span class="math">i − 1</span>. That is exactly what prefill does for a prompt, so a verify step is a short prefill appended to each request, and lesson 7's unified scheduler already represents it: a request contributes <span class="math">K + 1</span> tokens to the step's budget instead of one.</p>
+
+<h2>2 · The rule that keeps the output exact</h2>
+
+<p>Let <span class="math">q</span> be the drafter's distribution and <span class="math">p</span> the target's at some position. One round, as in Leviathan, Kalman and Matias (and, concurrently, Chen et al. at DeepMind):</p>
+<ol>
+<li><strong>Draft</strong> <span class="math">K</span> tokens <span class="math">x<sub>1</sub>, …, x<sub>K</sub></span> from the drafter, each conditioned on the earlier guesses.</li>
+<li><strong>Verify</strong> in one target forward over the <span class="math">K + 1</span> positions, giving <span class="math">p<sub>1</sub>, …, p<sub>K+1</sub></span>.</li>
+<li>For <span class="math">i</span> = 1, 2, …: <strong>accept</strong> <span class="math">x<sub>i</sub></span> with probability <span class="math">min(1, p<sub>i</sub>(x<sub>i</sub>) / q<sub>i</sub>(x<sub>i</sub>))</span>.</li>
+<li>At the first <strong>rejection</strong>, discard the rest of the draft and sample a replacement from the residual <span class="math">r(x) = max(0, p<sub>i</sub>(x) − q<sub>i</sub>(x)) / Z</span>, where <span class="math">Z = Σ<sub>x</sub> max(0, p<sub>i</sub>(x) − q<sub>i</sub>(x))</span>.</li>
+<li>If all <span class="math">K</span> are accepted, sample one <strong>bonus</strong> token from <span class="math">p<sub>K+1</sub></span>, which the verify pass computed anyway.</li>
+</ol>
+
+<p><strong>Why the output is exactly p.</strong> At one position, the emitted token is <span class="math">x</span> either because <span class="math">x</span> was proposed and accepted, or because something was rejected and <span class="math">x</span> was resampled:</p>
+<p class="math block">P(x proposed and accepted) = q(x) · min(1, p(x)/q(x)) = min(q(x), p(x))</p>
+<p class="math block">P(rejection) = Σ<sub>y</sub> q(y) · (1 − min(1, p(y)/q(y))) = Σ<sub>y</sub> max(0, q(y) − p(y)) = Z</p>
+<p>The last equality holds because both sums equal <span class="math">1 − Σ min(p, q)</span>. So <span class="math">P(rejection and x resampled) = Z · max(0, p(x) − q(x)) / Z = max(0, p(x) − q(x))</span>, and</p>
+<table>
+<tr><th>case</th><th>min(q(x), p(x))</th><th>max(0, p(x) − q(x))</th><th>sum</th></tr>
+<tr><td>p(x) ≥ q(x)</td><td>q(x)</td><td>p(x) − q(x)</td><td><strong>p(x)</strong></td></tr>
+<tr><td>p(x) &lt; q(x)</td><td>p(x)</td><td>0</td><td><strong>p(x)</strong></td></tr>
+</table>
+<p>The emitted token has distribution <span class="math">p</span>; conditioning on it and repeating the argument covers the next position. The drafter changes how many target passes are needed, never what comes out. The probability that a single guess survives is <span class="math">β = Σ<sub>x</sub> min(p(x), q(x))</span> (one minus the total-variation distance between the two), and its average over positions is the <strong>acceptance rate</strong> α.</p>
+
+<p>Two special cases are worth knowing. With greedy decoding (temperature 0), <span class="math">p</span> is a point mass and the rule reduces to "accept while the guess equals the target's argmax". With a <em>greedy drafter</em> (<span class="math">q</span> a point mass on its top token <span class="math">x</span>) the rule accepts with probability <span class="math">p(x)</span> and otherwise resamples from <span class="math">p</span> with <span class="math">x</span> removed and renormalised: still exact, and the drafter's probabilities are not needed at all. vLLM (v0.34.0) defaults to this "greedy" draft sampling ("target-only acceptance for random requests") and offers "probabilistic" to keep the drafter's full distribution for probability-ratio acceptance. Its documentation calls the standard rejection sampler "theoretically lossless up to the precision limits of hardware numerics"; batch-size-dependent numerics can still change logprobs slightly. Not every verifier is exact: Medusa's "typical acceptance" and vLLM's optional FLy verifier relax the rule for speed and do not preserve the distribution.</p>
+
+<h2>3 · How many tokens per verify step</h2>
+
+<p>Assume each guess is accepted independently with probability α (real acceptance tends to fall with depth; the assumption gives the standard formula). The first <span class="math">i</span> guesses all survive with probability <span class="math">α<sup>i</sup></span>, so</p>
+<p class="math block">E[accepted guesses] = Σ<sub>i=1..K</sub> α<sup>i</sup> = α (1 − α<sup>K</sup>) / (1 − α)</p>
+<p>and every round emits exactly one more token: the replacement after a rejection, or the bonus after a full accept. Hence</p>
+<p class="math block">E[tokens per verify step] = 1 + α (1 − α<sup>K</sup>) / (1 − α) = (1 − α<sup>K+1</sup>) / (1 − α)</p>
+<p>which is equation 1 of the Leviathan paper. It runs from 1 (α = 0) to <span class="math">K + 1</span> (α = 1) and, for large <span class="math">K</span>, approaches <span class="math">1 / (1 − α)</span>: 2.5 tokens at α = 0.6 however long the draft.</p>
+
+<div class="callout warn"><div class="label">A correction</div>A version of this formula in circulation, <span class="math">(1 − α<sup>K</sup>)/(1 − α) + 1</span>, starts the sum at <span class="math">α<sup>0</sup></span>: it counts the first guess as always accepted and then adds the extra token again, overcounting by <span class="math">1 − α<sup>K</sup></span>. At α = 0.7, K = 5 it gives 3.77 tokens per round instead of 2.94, and every speedup computed from it is too high.</div>
+
+<p>A round costs one verify pass plus <span class="math">K</span> sequential draft steps. If a draft step costs <span class="math">c</span> target decode steps, and the verify pass costs one (section 1, small batch), the speedup over plain decoding is the Leviathan paper's theorem 3.8:</p>
+<p class="math block">speedup = (1 − α<sup>K+1</sup>) / ((1 − α)(1 + K c))</p>
+
+<table>
+<tr><th>α</th><th>K</th><th>c</th><th>tokens per round</th><th>speedup</th><th>with the overcounting formula</th></tr>
+<tr><td>0.7</td><td>5</td><td>0.2</td><td>2.94</td><td><strong>1.47×</strong></td><td>1.89×</td></tr>
+<tr><td>0.6</td><td>4</td><td>0</td><td>2.31</td><td>2.31×</td><td>3.18×</td></tr>
+<tr><td>0.4</td><td>4</td><td>0.2</td><td>1.65</td><td><strong>0.92×</strong> (slower)</td><td>1.46×</td></tr>
+<tr><td>0.2</td><td>4</td><td>0.5</td><td>1.25</td><td>0.42×</td><td>0.75×</td></tr>
+</table>
+
+<p>Three lessons sit in this table. Speculation can make decoding <em>slower</em>: a mediocre drafter at α = 0.4 that costs a fifth of a target step loses 8%. Acceptance is the main lever and draft cost the second: at the same <span class="math">K</span> = 4 and <span class="math">c</span> = 0.2, raising α from 0.4 to 0.6 moves the speedup from 0.92× to 1.28×, and making the draft free as well (the second row) takes it to 2.31×. And longer drafts are not free: at α = 0.7 and <span class="math">c</span> = 0.2 the best draft length is 3 (1.58×), not 5; at α = 0.9 it is 7 (2.37×).</p>
+
+<h2>4 · What the check really costs</h2>
+
+<p><strong>Batch size.</strong> Section 1's free check holds while <span class="math">B · (K + 1)</span> is under the ridge. Above it the verify pass is compute-bound and costs <span class="math">B(K + 1) / 295</span> plain steps (for this roofline, where a plain step at <span class="math">B</span> &lt; 295 costs one weight read). With α = 0.7, K = 5, c = 0.2: batch 32 still gets 1.47× (192 tokens per step), batch 64 gets 1.28× (384 tokens: verify costs 1.30 steps), and batch 128 is slower than not speculating at all (0.82×). A busy server is already turning weight reads into tokens by batching, so there are fewer idle FLOPs for guesses to use. vLLM's documentation positions speculative decoding for exactly this regime: reducing inter-token latency "under medium-to-low QPS (queries per second), memory-bound workloads". The EAGLE-3 authors still report a 1.38× throughput gain at batch 64 in SGLang, with their drafter's high acceptance.</p>
+
+<p><strong>Cache slots.</strong> The verify pass writes keys and values for all <span class="math">K + 1</span> positions before knowing which survive, so each request needs room for <span class="math">K</span> extra tokens of cache every step (vLLM's cache manager reserves them as <code>num_lookahead_tokens</code>, "the number of speculative tokens to allocate"). Rejected positions are simply overwritten next round. Near the memory limit of lesson 8 this headroom can be what triggers a preemption.</p>
+
+<p><strong>Graphs and scheduling.</strong> A verify batch is a uniform batch of query length <span class="math">1 + K</span>, not 1, so lesson 11's decode CUDA graphs must be captured for that shape too; vLLM's graph dispatcher keys uniform decode graphs by request count at that query length. Rounds vary in length (1 to <span class="math">K + 1</span> tokens), so the scheduler must handle requests advancing by different amounts per step, which lesson 7's <code>{request: tokens}</code> representation already does. A round in which every guess is rejected is not a step lost: it still emits the replacement token, exactly what a plain decode step would have produced, so the only waste is the draft time and the extra verify rows. The extra rows also raise the step's arithmetic intensity (<span class="math">K + 1</span> query rows per request against the same weights and cache), moving decode a little toward prefill on lesson 1's roofline, which is the same fact as section 1's free check seen from the kernel's side.</p>
+
+<p><strong>The drafter itself.</strong> A separate draft model needs its own weights and its own KV cache, and its <span class="math">K</span> steps run in sequence; heads attached to the target (next section) avoid most of that, which is why they dominate in practice.</p>
+
+<div class="widget" id="w12">
+  <div class="title">Guess, check, and count</div>
+  <div class="hint">Slide the acceptance rate α. Left: expected tokens per verify step against draft length K (solid: the formula; dashed: the overcounting version; dot: a seeded simulation of 20,000 rounds at your K) and the speedup at your draft cost and batch size. Right: for a toy vocabulary of 8 tokens, the target p, the draft q built to have acceptance α, and the tokens the simulation actually emitted (green: accepted guesses; amber: replacements and bonus tokens). The emitted bars match p at every α.</div>
+  <div class="controls">
+    <label class="inline">acceptance α <input type="range" id="w12-a" min="0.2" max="0.95" step="0.05" value="0.7"> <span class="val" id="w12-a-v">0.70</span></label>
+    <label class="inline">draft length K <input type="range" id="w12-k" min="1" max="10" step="1" value="5"> <span class="val" id="w12-k-v">5</span></label>
+    <label class="inline">draft cost c <input type="range" id="w12-c" min="0" max="0.5" step="0.05" value="0.2"> <span class="val" id="w12-c-v">0.20</span></label>
+    <label class="inline">batch <input type="range" id="w12-b" min="0" max="9" step="1" value="0"> <span class="val" id="w12-b-v">1</span></label>
+  </div>
+  <canvas id="w12-canvas" style="height:360px" aria-label="Expected tokens per verify step against draft length, and target, draft and emitted token distributions"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">tokens per verify step</div><div class="v" id="w12-e">—</div></div>
+    <div class="metric"><div class="k">simulated</div><div class="v" id="w12-sim">—</div></div>
+    <div class="metric"><div class="k">round cost (plain steps)</div><div class="v" id="w12-cost">—</div></div>
+    <div class="metric"><div class="k">speedup</div><div class="v" id="w12-sp">—</div></div>
+    <div class="metric"><div class="k">best K here</div><div class="v" id="w12-best">—</div></div>
+    <div class="metric"><div class="k">L1(emitted, p)</div><div class="v" id="w12-l1">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>function etok12(a, K) { return (1 - Math.pow(a, K + 1)) / (1 - a); }        // E[tokens per verify step]
+function cost12(K, c, B) { return Math.max(B * (K + 1), 295) / Math.max(B, 295) + K * c; } // verify + K drafts
+// one round of the exact rule, at every position: draft x ~ q, keep it with prob min(1, p/q)
+for (j = 0; j &lt; K &amp;&amp; !done; j++) {
+  var x = pick12(q, r());
+  if (r() &lt; Math.min(1, p[x] / q[x])) { counts[x]++; tokens++; }          // accepted guess
+  else { counts[pick12(residual, r())]++; tokens++; done = true; }        // resample from max(0, p − q)/Z
+}
+if (!done) { counts[pick12(p, r())]++; tokens++; }                         // all K accepted: bonus token</code></pre>
+  </details>
+</div>
+
+<p>At the default setting (α = 0.7, K = 5, c = 0.2, batch 1) the formula gives 2.94 tokens per verify step and the simulation 2.94 over 20,000 rounds; the round costs 2.0 plain steps, a 1.47× speedup, and the best draft length would be 3. Raise the batch to 64 and the speedup falls to 1.28×, to 128 and it is 0.82×. Drop α to 0.4 and K = 4 is a slowdown (0.92×); the best this drafter can do is a single guess per round, 1.17×. Whatever you set, the emitted bars track <span class="math">p</span> (the L1 gap is sampling noise and shrinks with more rounds): the drafter decides the speed, never the distribution.</p>
+
+<h2>5 · Where the guesses come from</h2>
+
+<p>A drafter needs high α at low <span class="math">c</span>. Five families are in use; vLLM v0.34.0 ships EAGLE, multi-token prediction (MTP), draft models, n-gram and suffix decoding among its methods, and its own guide rates the model-based ones (EAGLE, MTP, draft models) as the best for latency and the model-free ones as "modest speedups without increasing workload during peak traffic".</p>
+
+<table>
+<tr><th>drafter</th><th>how it guesses</th><th>reported gains (each against its own baseline)</th></tr>
+<tr><td><strong>draft model</strong></td><td>a smaller model with the same tokenizer, run <span class="math">K</span> times; its own weights and KV cache</td><td>T5-XXL (11B): 2–3× with identical outputs (Leviathan et al.); Chinchilla 70B: 2–2.5× in a distributed setup (Chen et al.)</td></tr>
+<tr><td><strong>n-gram / prompt lookup</strong></td><td>no model: find the last few tokens earlier in the prompt and propose what followed them (vLLM's <code>ngram</code> method, with <code>prompt_lookup_max</code>); suffix decoding also matches earlier responses</td><td>no FLOPs at all, so <span class="math">c</span> ≈ 0; α is high only when outputs copy inputs (editing, extraction, code)</td></tr>
+<tr><td><strong>Medusa heads</strong></td><td>extra decoding heads on the target, each predicting a token further ahead; candidates verified as a tree</td><td>over 2.2× with heads trained on a frozen backbone (Medusa-1); 2.3–2.8× trained jointly (Medusa-2); its typical acceptance is not exact</td></tr>
+<tr><td><strong>EAGLE, EAGLE-2</strong></td><td>a one-layer autoregressive head (one FC layer plus one decoder layer) that predicts the target's next second-to-top-layer <em>feature</em> from the current features and the token sequence advanced by one, reusing the target's embedding and LM head; 0.24 B trainable parameters for a 7B target, 0.99 B for 70B</td><td>EAGLE: 2.7–3.5× latency on LLaMA2-Chat 70B, static draft tree. EAGLE-2: a dynamic tree grown where draft confidence (a proxy for acceptance) is high, 3.05–4.26×, 20–40% faster than EAGLE</td></tr>
+<tr><td><strong>EAGLE-3</strong></td><td>drops feature prediction for direct token prediction, from a fusion of low-, middle- and high-level features of the target, trained with "training-time test"; keeps improving with more training data</td><td>up to 6.5×, about 1.4× over EAGLE-2; 1.38× throughput at batch 64 in SGLang</td></tr>
+<tr><td><strong>MTP head</strong></td><td>the model was trained with a multi-token-prediction module that predicts one token beyond the main head; at inference that module proposes the second token ahead, which the next forward verifies</td><td>DeepSeek-V3 (MTP depth 1): second-token acceptance 85–90%, 1.8× tokens per second</td></tr>
+</table>
+
+<p>Two rows deserve a closer look. EAGLE's insight is that the target's own features already contain most of what the next token needs, so a single layer reading them predicts far better than a separate small model reading only tokens; EAGLE-3 then found that predicting tokens directly from several layers' features beats predicting the next feature. The MTP row checks against section 3: with one guess (<span class="math">K</span> = 1) a round yields <span class="math">1 + α</span> tokens, 1.85–1.90 at the reported acceptance, so a 1.8× gain in tokens per second implies a drafting overhead of only a few percent, which is what a head that shares the target's forward pass should cost.</p>
+
+<p><strong>Trees.</strong> A linear draft wastes everything after the first rejection. Medusa and EAGLE instead propose a small tree (several candidates at uncertain positions) and verify all branches in one pass, using an attention mask in which each node sees only its ancestors; the longest accepted path wins. More candidates per pass raise the expected accepted length at the same depth, at the cost of more verify tokens, which spends the same idle-FLOP budget as section 4's batch argument. Other schemes (Lookahead decoding, Sequoia) are named here for completeness.</p>
+
+<h2>6 · What speculation must respect</h2>
+
+<p>The exactness proof assumes the <span class="math">p</span> in the rule is the distribution the request is supposed to sample from. So every per-request transformation (temperature, top-k, top-p, penalties) must be applied to the target's logits at each verified position before the rule runs, and <span class="math">q</span> must be the distribution the guess was actually drawn from (a guess sampled at one temperature and scored at another breaks the proof). The prefix cache is unaffected: accepted tokens enter the cache like any others. And a request whose output must follow a grammar needs the grammar's mask applied to the verify logits too, or a guess that breaks the format can be accepted.</p>
+
+<h2>Where this points next</h2>
+
+<p>The engine now produces tokens as fast as the hardware allows: the cache is compact and shared, the batch full, the loop overlapped, and several tokens come out of each weight read. But a token from the right distribution is not always a usable token. Applications ask for JSON that parses, a function call that matches a schema, an answer from a fixed list, and a model sampled one token at a time gives a small, compounding chance of leaving the format at every step. Some outputs must also obey a format, and sampling token by token can wander out of it. Lesson 13 turns a grammar into a mask over the vocabulary, applied before sampling (and before section 2's rule), and makes it cheap enough to compute every step.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Below the ridge (about 295 tokens per step for BF16 on an H100) verifying <span class="math">K + 1</span> tokens costs one weight read. The rejection rule (accept with min(1, p/q), else resample from max(0, p − q)) makes the output <strong>exactly the target's distribution</strong>. Expected tokens per verify step are <strong>(1 − α<sup>K+1</sup>) / (1 − α)</strong>, and speedup divides that by <span class="math">1 + Kc</span>: α = 0.7, K = 5, c = 0.2 gives <strong>1.47×</strong>, not the 1.89× an overcounting formula gives, and α = 0.4 gives a slowdown. Large batches spend the idle FLOPs speculation needs. EAGLE-style heads and MTP modules win because they reach high α at almost no draft cost.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does verifying K + 1 tokens cost about the same as decoding one, and when does that stop? <em>(§1 — below the ridge (~295 tokens per step on H100 BF16) a forward pass costs one weight read; once B(K+1) exceeds it, verify is compute-bound.)</em></li>
+<li>Prove that speculative sampling emits tokens with the target distribution. <em>(§2 — P(x) = min(p, q) from accepts + max(0, p − q) from resampling = p(x) in both cases.)</em></li>
+<li>Derive the expected tokens per verify step. <em>(§3 — Σ<sub>i=1..K</sub> α<sup>i</sup> accepted plus one replacement or bonus token = (1 − α<sup>K+1</sup>)/(1 − α).)</em></li>
+<li>What is wrong with (1 − α<sup>K</sup>)/(1 − α) + 1? <em>(§3 — it starts the sum at α<sup>0</sup>, overcounting by 1 − α<sup>K</sup>: 3.77 instead of 2.94 at α = 0.7, K = 5, so 1.89× instead of 1.47×.)</em></li>
+<li>Can speculative decoding slow a server down? Give numbers. <em>(§3, §4 — yes: α = 0.4, K = 4, c = 0.2 gives 0.92×; α = 0.7, K = 5 at batch 128 gives 0.82×.)</em></li>
+<li>Why is the optimal draft length finite? <em>(§3 — each extra guess costs c for sure but adds only α<sup>K+1</sup> expected tokens; at α = 0.7, c = 0.2 the best K is 3.)</em></li>
+<li>What does EAGLE-3 change relative to EAGLE? <em>(§5 — it predicts tokens directly instead of next-layer features, from fused low/mid/high-level features, trained with training-time test; EAGLE-2 had made the tree dynamic.)</em></li>
+<li>DeepSeek-V3 reports 85–90% acceptance for its MTP token and 1.8× tokens per second. Is that consistent? <em>(§5 — with K = 1 a round yields 1 + α = 1.85–1.90 tokens, so the drafting overhead is a few percent.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+The rule and the formulas: <a href="https://arxiv.org/abs/2211.17192">Leviathan, Kalman, Matias, Fast Inference from Transformers via Speculative Decoding</a> (ICML 2023); <a href="https://arxiv.org/abs/2302.01318">Chen et al., Accelerating LLM Decoding with Speculative Sampling</a>. Drafters: <a href="https://arxiv.org/abs/2401.10774">Medusa</a> (ICML 2024); <a href="https://arxiv.org/abs/2401.15077">EAGLE</a>; <a href="https://arxiv.org/abs/2406.16858">EAGLE-2</a>; <a href="https://arxiv.org/abs/2503.01840">EAGLE-3</a>; multi-token prediction in the <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> (§5.4.3). vLLM: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/speculative_decoding/README.md">speculative decoding guide (v0.34.0)</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/speculative_decoding/n_gram.md">n-gram method</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/cuda_graphs.md">CUDA graphs for verify batches</a>. Hardware: <a href="https://www.nvidia.com/en-us/data-center/h100/">H100 datasheet</a>.
+</div>
+
+<footer class="lesson-nav"><a href="11_the_step_loop.html"><span class="dir">Previous</span><span class="ttl">11 · The step loop</span></a><a class="next" href="13_structured_output.html"><span class="dir">Next</span><span class="ttl">13 · Structured output</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w12-canvas');
+  if (!cv) return;
+/*SIM*/
+var P12 = [0.05, 0.20, 0.20, 0.18, 0.04, 0.16, 0.12, 0.05];
+var Q12 = [0.45, 0.01, 0.01, 0.01, 0.45, 0.01, 0.01, 0.05];
+function accept12(p, q) { var s = 0; for (var i = 0; i < p.length; i++) s += Math.min(p[i], q[i]); return s; }
+function draft12(alpha) { var a0 = accept12(P12, Q12), l = Math.max(0, (alpha - a0) / (1 - a0)); return P12.map(function (p, i) { return l * p + (1 - l) * Q12[i]; }); }
+function etok12(a, K) { return a >= 1 ? K + 1 : (1 - Math.pow(a, K + 1)) / (1 - a); }
+function etokOld12(a, K) { return a >= 1 ? K + 1 : (1 - Math.pow(a, K)) / (1 - a) + 1; }
+function cost12(K, c, B) { var ridge = 295; return Math.max(B * (K + 1), ridge) / Math.max(B, ridge) + K * c; }
+function speedup12(a, K, c, B) { return etok12(a, K) / cost12(K, c, B); }
+function rng12(seed) { var s = seed >>> 0; return function () { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+function pick12(d, u) { var acc = 0; for (var i = 0; i < d.length; i++) { acc += d[i]; if (u < acc) return i; } return d.length - 1; }
+function simulate12(p, q, K, R, seed) {
+  var r = rng12(seed), resid = p.map(function (pi, i) { return Math.max(0, pi - q[i]); }), Z = resid.reduce(function (s, x) { return s + x; }, 0);
+  var residual = Z > 0 ? resid.map(function (v) { return v / Z; }) : p;
+  var counts = p.map(function () { return 0; }), viaAccept = counts.slice(), tokens = 0, n = 0;
+  for (var round = 0; round < R; round++) {
+    var j, done = false;
+    for (j = 0; j < K && !done; j++) {
+      var x = pick12(q, r());
+      if (r() < Math.min(1, p[x] / q[x])) { counts[x]++; viaAccept[x]++; tokens++; }
+      else { counts[pick12(residual, r())]++; tokens++; done = true; }
+    }
+    if (!done) { counts[pick12(p, r())]++; tokens++; }
+    n++;
+  }
+  var total = counts.reduce(function (s, x) { return s + x; }, 0), l1 = 0;
+  for (var i = 0; i < p.length; i++) l1 += Math.abs(counts[i] / total - p[i]);
+  return { meanTokens: tokens / n, freq: counts.map(function (c) { return c / total; }), viaAccept: viaAccept.map(function (c) { return c / total; }), l1: l1 };
+}
+var BATCH12 = [1, 8, 16, 32, 48, 64, 96, 128, 256, 512];
+/*ENDSIM*/
+  var cache = {};
+  function $(id) { return document.getElementById(id); }
+  function css(n, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(n) : ''; return (v && v.trim()) || fb; }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 360;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); return { g: g, w: w, h: h };
+  }
+  function sim(a, K) { var k = a.toFixed(2) + '/' + K; if (!cache[k]) cache[k] = simulate12(P12, draft12(a), K, 20000, 7); return cache[k]; }
+  function draw(a, K, c, B, S) {
+    var C = fit(), g = C.g, w = C.w, h = C.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), green = '#16a34a', amber = '#d97706';
+    g.clearRect(0, 0, w, h);
+    var L = 44, T = 16, PW = w * 0.5 - L - 16, PH = h - T - 46, ymax = 11;
+    function X(k) { return L + (k - 1) / 9 * PW; }
+    function Y(v) { return T + PH - v / ymax * PH; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(L, T); g.lineTo(L, T + PH); g.lineTo(L + PW, T + PH); g.stroke();
+    g.font = '11px sans-serif'; g.fillStyle = mute; g.textAlign = 'right';
+    [0, 2, 4, 6, 8, 10].forEach(function (v) { g.fillText(String(v), L - 6, Y(v) + 4); });
+    g.textAlign = 'center'; for (var k = 1; k <= 10; k++) g.fillText(String(k), X(k), T + PH + 14);
+    g.fillText('draft length K', L + PW / 2, T + PH + 28);
+    g.strokeStyle = mute; g.setLineDash([2, 3]); g.beginPath(); for (k = 1; k <= 10; k++) { if (k === 1) g.moveTo(X(k), Y(k + 1)); else g.lineTo(X(k), Y(k + 1)); } g.stroke();
+    g.setLineDash([6, 4]); g.strokeStyle = amber; g.beginPath(); for (k = 1; k <= 10; k++) { if (k === 1) g.moveTo(X(k), Y(etokOld12(a, k))); else g.lineTo(X(k), Y(etokOld12(a, k))); } g.stroke(); g.setLineDash([]);
+    g.strokeStyle = acc; g.lineWidth = 2.5; g.beginPath(); for (k = 1; k <= 10; k++) { if (k === 1) g.moveTo(X(k), Y(etok12(a, k))); else g.lineTo(X(k), Y(etok12(a, k))); } g.stroke();
+    g.strokeStyle = green; g.lineWidth = 1.5; g.beginPath(); for (k = 1; k <= 10; k++) { if (k === 1) g.moveTo(X(k), Y(speedup12(a, k, c, B))); else g.lineTo(X(k), Y(speedup12(a, k, c, B))); } g.stroke();
+    g.strokeStyle = mute; g.lineWidth = 1; g.setLineDash([1, 3]); g.beginPath(); g.moveTo(L, Y(1)); g.lineTo(L + PW, Y(1)); g.stroke(); g.setLineDash([]);
+    g.fillStyle = ink; g.beginPath(); g.arc(X(K), Y(S.meanTokens), 5, 0, 2 * Math.PI); g.fill();
+    g.textAlign = 'left';
+    g.fillStyle = acc; g.fillText('tokens per verify step', L + 6, T + 10);
+    g.fillStyle = amber; g.fillText('overcounting formula', L + 6, T + 24);
+    g.fillStyle = green; g.fillText('speedup (c, batch)', L + 6, T + 38);
+    g.fillStyle = mute; g.fillText('K + 1 (every guess accepted)', L + 6, T + 52);
+    // right: p, q, emitted
+    var L2 = w * 0.5 + 16, PW2 = w - L2 - 12, n = P12.length, cw = PW2 / n, q = draft12(a), m = 0.5;
+    function Y2(v) { return T + PH - v / m * PH; }
+    g.strokeStyle = mute; g.beginPath(); g.moveTo(L2, T + PH); g.lineTo(L2 + PW2, T + PH); g.stroke();
+    for (var i = 0; i < n; i++) {
+      var x0 = L2 + i * cw + cw * 0.1, bw = cw * 0.26;
+      g.fillStyle = acc; g.fillRect(x0, Y2(P12[i]), bw, T + PH - Y2(P12[i]));
+      g.fillStyle = mute; g.fillRect(x0 + bw, Y2(q[i]), bw, T + PH - Y2(q[i]));
+      var fa = S.viaAccept[i], fr = S.freq[i] - fa;
+      g.fillStyle = green; g.fillRect(x0 + 2 * bw, Y2(fa), bw, T + PH - Y2(fa));
+      g.fillStyle = amber; g.fillRect(x0 + 2 * bw, Y2(fa + fr), bw, Y2(fa) - Y2(fa + fr));
+      g.fillStyle = mute; g.textAlign = 'center'; g.fillText('ABCDEFGH'.charAt(i), x0 + 1.5 * bw, T + PH + 14);
+    }
+    g.textAlign = 'left'; g.fillStyle = acc; g.fillText('p (target)', L2 + 4, T + 10); g.fillStyle = mute; g.fillText('q (draft)', L2 + 74, T + 10);
+    g.fillStyle = green; g.fillText('emitted', L2 + 138, T + 10);
+    g.fillStyle = mute; g.textAlign = 'center'; g.fillText('toy vocabulary: target, draft, emitted', L2 + PW2 / 2, T + PH + 28);
+  }
+  function update() {
+    var a = +$('w12-a').value, K = +$('w12-k').value, c = +$('w12-c').value, B = BATCH12[+$('w12-b').value], S = sim(a, K);
+    $('w12-a-v').textContent = a.toFixed(2); $('w12-k-v').textContent = String(K); $('w12-c-v').textContent = c.toFixed(2); $('w12-b-v').textContent = String(B);
+    $('w12-e').textContent = etok12(a, K).toFixed(2);
+    $('w12-sim').textContent = S.meanTokens.toFixed(2);
+    $('w12-cost').textContent = cost12(K, c, B).toFixed(2);
+    $('w12-sp').textContent = speedup12(a, K, c, B).toFixed(2) + '×';
+    var best = 1, bs = 0; for (var k = 1; k <= 10; k++) { var s = speedup12(a, k, c, B); if (s > bs) { bs = s; best = k; } }
+    $('w12-best').textContent = 'K = ' + best + ' (' + bs.toFixed(2) + '×)';
+    $('w12-l1').textContent = S.l1.toFixed(3);
+    draw(a, K, c, B, S);
+  }
+  ['w12-a', 'w12-k', 'w12-c', 'w12-b'].forEach(function (id) { $(id).addEventListener('input', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

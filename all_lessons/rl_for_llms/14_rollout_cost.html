@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="RL for LLMs lesson 14: rollout is serving. Price it: a decode step rereads the weights and every sequence's KV cache, so the batch size the cache allows sets throughput; paging and prefix sharing for K samples raise it; training memory decides what fits beside it; and the long tail of answer lengths decides when the step ends.">
+<title>14 · Rollout cost | RL for LLMs, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">RL for LLMs</a><span class="crumb">/</span><span class="crumb">14 · Rollout cost</span><span class="step-pill">lesson 14 / 20</span></div></header>
+<main>
+
+<h1>Rollout cost</h1>
+<p class="subtitle">Generation is most of an RL step, and generation is serving: a decode step rereads every weight and every live sequence's cache to produce one token per sequence. So rollout speed is set by how many sequences fit in memory at once, how well the engine keeps them batched, and how long the slowest answer runs. This lesson prices each with numbers, then shows that the last one, the long tail, usually dominates.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A decode step costs about (weight bytes + Σ context · KV bytes per token) ÷ memory bandwidth, whatever the batch, so tokens per second grow with the number of sequences in flight until the KV cache fills memory. Paging the cache and sharing the prompt of K samples let more sequences fit; training state competes for the same memory when the engines share GPUs. But a synchronous step ends only when its longest answer ends, and answer lengths are heavy-tailed: the batch shrinks to a handful of sequences while the GPU pays the full weight read for each token. The cost of rollout is a memory problem in the bulk and a latency problem in the tail.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 13</b>Rollout takes most of the wall-clock, and its cost is the cost of serving: memory, batching and the long tail.</span>
+  <span class="this"><b>This step</b>Price rollouts with the serving model: KV memory and paging, scheduling, and the long tail where a few very long answers hold the whole batch.</span>
+  <span><b>Forces 15</b>Put the pieces into one equation: what sets samples per second for the whole loop?</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Cost one decode step and see why batch size is everything. (2) Size the KV cache, which caps the batch. (3) Page the cache and share the prompt across K samples. (4) Schedule: continuous batching, chunked prefill, preemption, and why speculative decoding is awkward here. (5) Check that training state fits beside it. (6) Model the long tail, and see how much of the step it takes.
+</div>
+
+<h2>1 · One decode step, and why batch size is everything</h2>
+
+<p>Seer measured the share of a synchronous RL step spent generating: 84% for Moonlight, 87% for Kimi K2, 63% for Qwen2-VL-72B. The OpenRLHF authors put inference "often" above 90% of RLHF runtime. Generation has two phases. <strong>Prefill</strong> runs the prompt through the model in one pass: big matrix multiplies, limited by arithmetic, the same shape as training. <strong>Decode</strong> then produces one token per sequence per step, and each step has to read every weight and every live sequence's cached keys and values from memory:</p>
+
+<p class="math block">t<sub>step</sub> ≈ (weight bytes + Σ<sub>live sequences</sub> context · KV bytes per token) ÷ HBM bandwidth</p>
+
+<p>Take an 8B model of the Llama-3-8B shape on one H100 (about 3.35 TB/s, 989 dense BF16 TFLOPS). Its BF16 weights are 16.06 GB, so no decode step can take less than 4.79 ms. With one sequence that is at most 209 tokens per second, and the arithmetic is idle: a token needs about 2 FLOPs per parameter while the weights cost 2 bytes per parameter, so the work per byte read equals the batch size, and the H100 only becomes compute-bound near 295 FLOPs per byte. With 128 sequences at 2,048 tokens of context, the step reads 16.06 GB of weights plus 34.36 GB of cache: 15.05 ms for 128 tokens, about 8,500 tokens per second, while the matrix multiplies alone would take 2.08 ms. Decode stays memory-bound by about 7×, and every extra sequence in the batch is nearly free until the cache runs out of room. The serving track derives this in full: <a href="../llm_serving/01_the_workload.html">LLM Serving · 01</a> and <a href="../llm_serving/02_the_kv_cache.html">02</a>.</p>
+
+<h2>2 · The KV cache caps the batch</h2>
+
+<p>Every layer stores a key and a value vector per KV head for every token:</p>
+
+<p class="math block">KV bytes per token = 2 · layers · KV heads · head dim · bytes per element</p>
+
+<table>
+<tr><th>model</th><th>layers</th><th>KV heads × dim</th><th>KV per token (BF16)</th><th>with full multi-head attention</th></tr>
+<tr><td>Llama-3-8B</td><td>32</td><td>8 × 128</td><td>131,072 B = 128 KiB</td><td>512 KiB (32 heads, 4×)</td></tr>
+<tr><td>Llama-3-70B</td><td>80</td><td>8 × 128</td><td>327,680 B = 320 KiB</td><td>2.5 MiB (64 heads, 8×)</td></tr>
+<tr><td>Qwen2.5-7B</td><td>28</td><td>4 × 128</td><td>57,344 B = 56 KiB</td><td>—</td></tr>
+</table>
+
+<p>Grouped-query attention, which shares each key-value head among several query heads, is why these numbers are 4–8× smaller than the multi-head alternative; <a href="../llm_serving/03_shrinking_the_cache.html">LLM Serving · 03</a> covers it and the other ways to shrink the cache. Even so, 256 sequences of 8,192 tokens on Llama-3-70B need 687 GB (640 GiB) of cache, more than eight H100s hold beside the weights. On one H100 serving the 8B model, about 60 GB is left for cache after the weights and working space: room for 457,763 tokens, so 223 sequences at 2,048 tokens of context or 55 at 8,192. Reasoning RL wants long answers and many samples per prompt, so the cache limit is hit early, and every lost sequence of batch is lost throughput.</p>
+
+<h2>3 · Paging, and sharing the prompt across K samples</h2>
+
+<p>Older engines gave each sequence a contiguous slab sized for the longest possible answer. Most answers finished early, the slabs fragmented, and two samples of the same prompt each held their own copy of it. The vLLM authors measured that existing systems used only 20.4–38.2% of their KV memory for actual token states. <strong>PagedAttention</strong> stores the cache in fixed blocks (16 tokens in the paper, 64 in current vLLM) and gives each sequence a block table mapping its positions to physical blocks, as an operating system pages memory: no reservation for tokens not yet written, no fragmentation, and blocks that two sequences can point to at once. With waste near zero, vLLM reported 2–4× the throughput of earlier systems at the same latency. (<a href="../llm_serving/04_paged_attention.html">LLM Serving · 04</a> is the full treatment.)</p>
+
+<p>The sharing matters more in RL than in serving, because group methods sample K answers to every prompt. With the prompt's blocks shared, a group's cache costs prompt + K · completion instead of K · (prompt + completion), and the prompt is prefilled once instead of K times:</p>
+
+<table>
+<tr><th>group</th><th>tokens cached, unshared</th><th>shared</th><th>saving</th></tr>
+<tr><td>K = 16, 1,024-token maths prompt, 4,096-token answers</td><td>81,920</td><td>66,560</td><td>19% of memory; 16× less prefill</td></tr>
+<tr><td>K = 16, 8,192-token agent context, 1,024-token turns</td><td>147,456</td><td>24,576</td><td>6.0× less memory</td></tr>
+</table>
+
+<p>vLLM's V1 engine does this automatically: prefix caching, on by default, hashes blocks by their content and history and reuses any block already computed. SGLang's RadixAttention keeps a radix tree of token sequences, so any shared prefix is found, which helps most when multi-turn agents share several earlier turns (<a href="../llm_serving/09_prefix_caching.html">LLM Serving · 09</a>). One RL-specific duty follows from lesson 13: after a weight update, every cached block was computed by the old policy and must be dropped.</p>
+
+<h2>4 · Scheduling the batch</h2>
+
+<p><strong>Continuous batching</strong> rebuilds the batch at every step: finished sequences leave, waiting ones join, so nobody pads to the longest member (<a href="../llm_serving/06_continuous_batching.html">LLM Serving · 06</a>). In serving, new requests keep arriving to fill the gaps. In a synchronous RL step they do not: all B · K requests arrive together at the start, and once the queue is empty, every finished answer shrinks the batch for good. Continuous batching removes the padding but cannot refill what the step itself never supplies; section 6 is the consequence.</p>
+
+<p>Three more serving mechanisms carry over. <strong>Chunked prefill</strong>: the V1 scheduler gives every step one token budget shared by decodes and pieces of prompts, so a long prompt (a 32k-token agent context, say) never stalls a hundred decoding sequences. <strong>Preemption by recompute</strong>: when answers grow until the cache is full, the newest sequence is evicted and its cache rebuilt later by a prefill, which is cheap because prefill runs at arithmetic speed. <strong>Speculative decoding</strong> drafts several tokens cheaply and verifies them in one pass of the big model, accepting each with probability min(1, p<sub>target</sub>/p<sub>draft</sub>) so samples still follow the target distribution exactly (<a href="../llm_serving/12_speculative_decoding.html">LLM Serving · 12</a>). It fits RL awkwardly for two reasons: RL samples at temperature 1, where the target spreads probability and a drafter's guesses are accepted less often, and the target changes every step, so a separately trained drafter falls behind the policy. Seer's answer is adaptive grouped speculative decoding, drafting from the other answers to the same prompt. Exact in distribution is not exact in numerics: the engine's log-probabilities can still differ from the trainer's, which lesson 17 measures.</p>
+
+<p>Both open engines sit inside RL frameworks: verl integrates vLLM and SGLang, OpenRLHF builds on vLLM, slime on SGLang. For single-turn reasoning RL either works; tree-structured multi-turn prefixes favour a radix cache.</p>
+
+<h2>5 · Does it fit beside training?</h2>
+
+<p>When the engines share GPUs (lesson 13), the rollout engine's weights and cache compete with the trainer's state. Mixed-precision Adam, as counted in the ZeRO paper, needs 16 bytes per parameter:</p>
+
+<table>
+<tr><th>what</th><th>bytes per parameter</th></tr>
+<tr><td>BF16 weights</td><td>2</td></tr>
+<tr><td>BF16 gradients</td><td>2</td></tr>
+<tr><td>FP32 master weights, Adam momentum, Adam variance</td><td>4 + 4 + 4 = 12</td></tr>
+<tr><td><strong>model states for training</strong></td><td><strong>16</strong> (18 only if gradients are also kept in FP32)</td></tr>
+</table>
+
+<p>So 8B needs 128 GB and 70B needs 1.12 TB of model states, of which the optimizer alone is 840 GB. RL adds copies: a frozen reference (2 bytes per parameter, if the recipe keeps a KL term), the rollout engine's weights (2, or 1 in FP8) plus its cache, and in asynchronous setups an older snapshot. A 70B policy therefore does not fit colocated on one node of eight H100s: 1.12 TB of training state alone exceeds the node's 640 GB, and needs at least 14 GPUs before the reference, the rollout copy or a single activation. It needs offloading to CPU memory, LoRA adapters instead of full fine-tuning, or more GPUs. At 7B the same arithmetic gives 112 GB, comfortably shardable over four GPUs at 28 GB each.</p>
+
+<p>Activations are the other half. Per layer, without recomputation, a Transformer stores about s · b · h · (34 + 5 · a · s/h) bytes (Korthikanti et al.), where s is sequence length, b batch, h width and a heads; the second term is the attention-score matrix. For one 8,192-token sequence through 32 layers of width 4,096 and 32 heads, that is 380 GB, almost all of it the score term. Recomputing attention (which FlashAttention-style kernels do anyway) removes it, leaving 36.5 GB; checkpointing whole layers keeps only each layer's input, 2.1 GB, at the cost of one more forward pass. Long reasoning answers make activation memory, not parameters, the binding constraint on the trainer's micro-batch; when even one sequence does not fit, sequence parallelism splits it across GPUs.</p>
+
+<h2>6 · The long tail</h2>
+
+<p>A group method needs all K answers of a prompt before it can compute the group's baseline, and a synchronous step needs all B · K before it can train. So the rollout phase lasts as long as its longest answer:</p>
+
+<p class="math block">τ<sub>R</sub> = max over the B · K answers of their generation time</p>
+
+<p>Answer lengths are heavy-tailed: at temperature 1 the same prompt can end in 500 tokens or 5,000. Model them as log-normal with mean μ and coefficient of variation c (standard deviation over mean); on the log scale the spread is s = √(ln(1 + c²)). The extreme-value approximation for the largest of K draws is</p>
+
+<p class="math block">max<sub>K</sub> ≈ μ · exp( s · √(2 ln K) − s²/2 )</p>
+
+<table>
+<tr><th>K</th><th>c = 0.5</th><th>c = 1.0</th><th>c = 2.0</th></tr>
+<tr><td>4</td><td>2.0 μ</td><td>2.8 μ</td><td>3.7 μ</td></tr>
+<tr><td>16</td><td>2.7 μ</td><td>5.0 μ</td><td>8.9 μ</td></tr>
+<tr><td>64</td><td>3.5 μ</td><td>7.8 μ</td><td>17.4 μ</td></tr>
+<tr><td>256</td><td>4.3 μ</td><td>11.3 μ</td><td>30.6 μ</td></tr>
+</table>
+
+<p>Read the table along both axes. Doubling K from 16 to 32 lengthens the expected longest answer by 14% at c = 0.5, 26% at c = 1 and 42% at c = 2: growth like √(ln K), slow. Doubling c from 1 to 2 at K = 16 multiplies it by 1.77. The tail width, not the sample count, is the lever. It also decides how concentrated the work is: the longest 5% of answers hold 12% of all tokens at c = 0.5, 21% at c = 1 and 35% at c = 2.</p>
+
+<p>Now add the engine. While many sequences are live, each step costs about the same (the weight read dominates) and produces one token per sequence. As answers finish, the batch shrinks, but a step with three live sequences still reads all 16 GB of weights. Seer measured the result in production: the last 10% of requests can take up to 50% of rollout time. The widget runs one H100's share of a step (8 prompts × K samples, 512-token prompts shared, the Llama-3-8B shape above) through a continuous-batching engine with the bandwidth formula of section 1, including preemption when the cache fills.</p>
+
+<div class="widget" id="w14">
+  <div class="title">One GPU's rollout step: the bulk and the tail</div>
+  <div class="hint">Left: how many sequences are live at each moment of the step (the batch). Right: the answer lengths (log scale). Times are the memory-bandwidth floor for an 8B model on one H100: real engines are slower, but the shape is the point. Widen the tail and watch the batch collapse to a few sequences long before the step ends. Lengths come from a fixed seed, so the same settings give the same picture.</div>
+  <div class="controls">
+    <label class="inline">tail width c <input type="range" id="w14-c" min="0.25" max="2" step="0.25" value="1"> <span class="val" id="w14-c-v">1.00</span></label>
+    <label class="inline">mean answer <input type="range" id="w14-mu" min="500" max="8000" step="500" value="2000"> <span class="val" id="w14-mu-v">2000</span></label>
+    <label class="inline">samples per prompt K <input type="range" id="w14-k" min="0" max="4" step="1" value="2"> <span class="val" id="w14-k-v">16</span></label>
+    <label class="inline">length cap <select id="w14-cap"><option value="0" selected>none</option><option value="16384">16,384</option><option value="8192">8,192</option><option value="4096">4,096</option></select></label>
+    <label class="inline"><input type="checkbox" id="w14-part"> partial rollouts (end the step at 90% done)</label>
+  </div>
+  <canvas id="w14-canvas" style="height:330px" aria-label="Live batch size over the rollout step, and a histogram of answer lengths"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">step ends at</div><div class="v" id="w14-t">—</div></div>
+    <div class="metric"><div class="k">90% of answers done at</div><div class="v" id="w14-t90">—</div></div>
+    <div class="metric"><div class="k">time spent on the last 10%</div><div class="v" id="w14-tail">—</div></div>
+    <div class="metric"><div class="k">mean batch ÷ peak batch</div><div class="v" id="w14-occ">—</div></div>
+    <div class="metric"><div class="k">tokens per second</div><div class="v" id="w14-tps">—</div></div>
+    <div class="metric"><div class="k">preemptions</div><div class="v" id="w14-pre">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// one decode step: read all weights plus every live sequence's cache; each live sequence gains one token
+while (waiting.length || live.length) {
+  admitWhileCacheHasRoom();                                 // continuous batching (prompt cached once per prompt)
+  var ctx = 0;
+  for (var a = 0; a &lt; live.length; a++) ctx += PROMPT + gen[live[a]];
+  var dt = (WEIGHT_BYTES + ctx * KV_BYTES) / HBM_BW;        // memory-bound: about 4.8 ms floor for 8B on H100
+  t += dt;
+  for (a = live.length - 1; a &gt;= 0; a--)
+    if (++gen[live[a]] &gt;= target[live[a]]) { finish.push(t); live.splice(a, 1); }   // the batch only shrinks
+  while (cacheUsed() &gt; CAPACITY) preemptNewest();            // recompute it later by a prefill
+}
+var tau = t, t90 = sorted(finish)[Math.ceil(0.9 * N) - 1];   // the step ends with the LAST answer</code></pre>
+  </details>
+</div>
+
+<p>In this bandwidth-floor model, at the defaults (c = 1, mean 2,000 tokens, K = 16, so 128 answers on this GPU), the step ends at 115 s, but 90% of the answers are done by 38 s: two thirds of the step is spent on the last 12 answers, and over the whole step the batch averages 16% of its peak. Narrow the tail to c = 0.5 and the step ends at 55 s; widen it to c = 2 and it runs to 276 s while 90% are still done by 39 s. Push K to 64 with 4,000-token answers and the 512 answers no longer fit in the cache at once: the engine preempts 141 times, rebuilding each evicted answer's cache when it returns. Three fixes follow, each with a price.</p>
+
+<ul>
+<li><strong>Cap the length.</strong> A cap at 8,192 tokens ends the step at 63 s instead of 115. The cap is also a learning signal: truncated answers must be scored somehow, which is the overlong shaping of <a href="05_fixing_grpo.html">lesson 5</a> and the budgets of <a href="12_length_and_budgets.html">lesson 12</a>. Too tight a cap cuts off exactly the long reasoning the run is trying to learn.</li>
+<li><strong>Partial rollouts.</strong> End the step when most answers are done and carry the rest over. Kimi k1.5 gives each iteration a fixed output-token budget, stores unfinished answers and continues them in later iterations; Kimi K2 pauses long-tail agentic trajectories and resumes them in the next RL iteration. With the box ticked, the step ends at 38 s and the GPU produces about 6,200 tokens per second instead of 2,400 (the carried answers come back next step, so the steady-state gain is smaller than this one-step ratio). The price: a carried answer finishes under newer weights, so part of it comes from an older policy. That is lesson 16's subject.</li>
+<li><strong>Schedule the tail.</strong> Seer starts from the observation that answers to the same prompt have similar lengths and patterns: it splits groups into smaller requests for load balancing, schedules with what a group's answers reveal about their lengths, and drafts speculatively from the group: up to 2.04× rollout throughput and 72–94% less long-tail latency than synchronous baselines.</li>
+</ul>
+
+<div class="callout bad"><div class="label">Two tempting fixes that bias the gradient</div>
+<strong>Killing stragglers.</strong> Ending the step by discarding unfinished answers keeps exactly the short ones. The group's baseline and the gradient then come from a sample biased toward brevity, and the policy learns that short answers score. Carrying the unfinished answers over (partial rollouts) or capping with an explicit, scored penalty avoids this; silently dropping does not. <strong>Normalising packed sequences per answer.</strong> On the trainer side, packing variable-length answers into one long sequence (variable-length attention with cumulative offsets) removes padding. The loss normalisation is a separate choice, and DAPO and Dr. GRPO argue for token-level or constant normalisation precisely so that long answers are not under-weighted (lesson 5). Packing must not quietly switch it back to a per-answer average.
+</div>
+
+<p>One more lever is precision. Decode time is mostly weight bytes, so FP8 weights read half as much. slime trains in BF16 and quantises block-wise to FP8 at every policy update for its rollouts; with the importance correction of lesson 17, FP8 and INT8 rollouts have matched BF16 ones. Without it, the cheaper sampler is a different policy from the one being trained.</p>
+
+<h2>Where this points next</h2>
+
+<p>Rollout now has a price: a memory-bound step whose throughput grows with the batch the cache allows, prompt sharing that cuts a group's memory and prefill, training state that decides what can share the GPUs, and a tail that decides when the step ends. The trainer has its own price (6 FLOPs per parameter per token at whatever fraction of peak it reaches), and so do the reference pass, the reward workers and the weight sync. These terms are not independent: the trainer cannot start until the tail ends, and the rollout cannot restart until the sync finishes. Put the pieces into one equation: what sets samples per second for the whole loop? Lesson 15 writes it.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A decode step costs about <strong>(weight bytes + Σ context · KV bytes) ÷ bandwidth</strong>, so throughput grows with the batch until the KV cache fills memory: 4.79 ms floor and 209 tokens/s for an 8B model alone, about 8,500 tokens/s at batch 128. KV per token is 128 KiB for Llama-3-8B and 320 KiB for 70B; paging (2–4× throughput) and sharing the prompt across K samples raise the batch. Training needs <strong>16 bytes per parameter</strong>, so 70B (1.12 TB) does not fit colocated on 8 H100s. A synchronous step ends with its <strong>longest answer</strong>: the expected maximum grows slowly in K (+26% from 16 to 32 at c = 1) and fast in tail width, and Seer measured the last 10% of requests taking up to half of rollout time.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Estimate the minimum decode step time and the batch-1 throughput of an 8B BF16 model on one H100. <em>(§1 — 16 GB ÷ 3.35 TB/s ≈ 4.8 ms, about 209 tokens/s.)</em></li>
+<li>Why does decode throughput grow almost linearly with batch size, and what stops it? <em>(§1, §2 — the weight read is shared by the batch and work per byte equals the batch size; the KV cache fills memory.)</em></li>
+<li>Compute the KV cache of 256 sequences of 8,192 tokens on Llama-3-70B. <em>(§2 — 2 · 80 · 8 · 128 · 2 = 320 KiB per token; 687 GB.)</em></li>
+<li>What does PagedAttention change, and why does it matter more for GRPO than for chat serving? <em>(§3 — block tables remove waste and allow sharing; K samples share one prompt, so cache is prompt + K · completion and prefill happens once.)</em></li>
+<li>How many bytes per parameter does mixed-precision Adam need, and does a 70B policy fit colocated on 8 H100s? <em>(§5 — 16 (2 + 2 + 12); 1.12 TB of states against 640 GB, so no, without offload, LoRA or more GPUs.)</em></li>
+<li>Why does rollout time depend on the maximum answer length, and how does it scale with K and with tail width? <em>(§6 — the group and the step wait for every answer; max ≈ μ · exp(s√(2 ln K) − s²/2): +26% for K 16→32 at c = 1, ×1.77 for c 1→2.)</em></li>
+<li>Why is continuous batching less effective in a synchronous RL step than in serving? <em>(§4 — all requests arrive at once, so finished answers are never replaced and the batch shrinks through the tail.)</em></li>
+<li>Why not end the step early by discarding unfinished answers? <em>(§6 — it keeps the short answers and biases the baseline and gradient toward brevity; carry them over or cap with a scored penalty.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Step-time shares and tail: <a href="https://arxiv.org/abs/2511.14617">Qin et al., Seer</a>; <a href="https://arxiv.org/abs/2405.11143">Hu et al., OpenRLHF</a>. Paging: <a href="https://arxiv.org/abs/2309.06180">Kwon et al., Efficient Memory Management for LLM Serving with PagedAttention</a>. Model shapes: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>, <a href="https://arxiv.org/abs/2412.15115">Qwen2.5 Technical Report</a>. Training memory: <a href="https://arxiv.org/abs/1910.02054">Rajbhandari et al., ZeRO</a>; activations: <a href="https://arxiv.org/abs/2205.05198">Korthikanti et al., Reducing Activation Recomputation in Large Transformer Models</a>. Partial rollouts: <a href="https://arxiv.org/abs/2501.12599">Kimi k1.5</a>, <a href="https://arxiv.org/abs/2507.20534">Kimi K2</a>. FP8 rollouts: <a href="https://arxiv.org/abs/2508.06471">GLM-4.5</a> and <a href="https://github.com/THUDM/slime">slime</a>; <a href="https://verl.readthedocs.io/en/latest/algo/rollout_corr.html">verl rollout correction</a>. Loss normalisation: <a href="https://arxiv.org/abs/2503.14476">DAPO</a>. The serving detail: <a href="../llm_serving/index.html">LLM Serving, from first principles</a>.
+</div>
+
+<footer class="lesson-nav"><a href="13_the_system.html"><span class="dir">Previous</span><span class="ttl">13 · The system</span></a><a class="next" href="15_the_throughput_equation.html"><span class="dir">Next</span><span class="ttl">15 · The throughput equation</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w14-canvas');
+  if (!cv) return;
+  var BW = 3.35e12, PEAK = 989e12, PARAMS = 8.03e9, WB = 2 * PARAMS, KV = 131072, CAPB = 60e9, PROMPT = 512, KS = [4, 8, 16, 32, 64];
+  function $(id) { return document.getElementById(id); }
+  function rng(seed) { return function () { seed = (seed + 0x6D2B79F5) | 0; var t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  function normals(n, seed) { var r = rng(seed), z = []; while (z.length < n) { var u = Math.max(r(), 1e-12), v = r(); z.push(Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v)); } return z; }
+  function lengths(N, mu, c) { var s = Math.sqrt(Math.log(1 + c * c)), z = normals(N, 7); return z.map(function (x) { return Math.max(1, Math.round(mu * Math.exp(s * x - s * s / 2))); }); }
+  var cache = {};
+  function simulate(K, mu, c, cap) {
+    var key = [K, mu, c, cap].join('|');
+    if (cache[key]) return cache[key];
+    var N = 8 * K, Ls = lengths(N, mu, c), target = Ls.map(function (L) { return cap > 0 ? Math.min(L, cap) : L; });
+    var capTok = Math.floor(CAPB / KV), prefill = 2 * PARAMS / (0.5 * PEAK);
+    var waiting = [], active = [], gen = [], seen = {}, live = {}, used = 0, t = 0, pre = 0, i;
+    for (i = 0; i < N; i++) { waiting.push(i); gen.push(0); }
+    var finish = [], trace = [], tok = 0, peak = 0, bt = 0;
+    while (waiting.length || active.length) {
+      while (waiting.length) {
+        var j = waiting[0], p = Math.floor(j / K), need = gen[j] + (live[p] ? 0 : PROMPT) + 1;
+        if (used + need > 0.95 * capTok && active.length) break;
+        waiting.shift(); active.push(j);
+        t += prefill * ((seen[p] ? 0 : PROMPT) + gen[j]);
+        seen[p] = 1; used += need - 1; live[p] = (live[p] || 0) + 1;
+      }
+      var b = active.length, ctx = 0, a;
+      for (a = 0; a < b; a++) ctx += PROMPT + gen[active[a]];
+      var dt = (WB + ctx * KV) / BW;
+      t += dt; bt += b * dt; tok += b; used += b; if (b > peak) peak = b;
+      trace.push([t, b]);
+      for (a = b - 1; a >= 0; a--) {
+        var k = active[a]; gen[k]++;
+        if (gen[k] >= target[k]) { active.splice(a, 1); finish.push(t); var q = Math.floor(k / K); used -= gen[k]; if (--live[q] === 0) used -= PROMPT; }
+      }
+      while (used > capTok && active.length > 1) {
+        var v = active.pop(), q2 = Math.floor(v / K); used -= gen[v]; if (--live[q2] === 0) used -= PROMPT; waiting.unshift(v); pre++;
+      }
+    }
+    finish.sort(function (x, y) { return x - y; });
+    var t90 = finish[Math.ceil(0.9 * N) - 1], tok90 = 0, m;
+    for (m = 0; m < trace.length && trace[m][0] <= t90; m++) tok90 += trace[m][1];
+    cache[key] = { N: N, L: Ls, target: target, tau: t, t90: t90, tok: tok, tok90: tok90, peak: peak, occ: bt / (t * peak), pre: pre, trace: trace };
+    return cache[key];
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 330;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function draw(r, cap, partial) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = '#2a6fdb', bad = '#c0392b';
+    g.clearRect(0, 0, w, h);
+    var L = 46, T = 16, PW = w * 0.6 - L, PH = h - 56;
+    var X = function (t) { return L + t / r.tau * PW; }, Y = function (b) { return T + PH - b / r.peak * PH; };
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(L, T); g.lineTo(L, T + PH); g.lineTo(L + PW, T + PH); g.stroke();
+    g.fillStyle = acc; g.globalAlpha = 0.5; g.beginPath(); g.moveTo(L, T + PH);
+    var prevT = 0, step = Math.max(1, Math.floor(r.trace.length / 900)), i;
+    for (i = 0; i < r.trace.length; i += step) { g.lineTo(X(prevT), Y(r.trace[i][1])); g.lineTo(X(r.trace[i][0]), Y(r.trace[i][1])); prevT = r.trace[i][0]; }
+    g.lineTo(X(r.tau), T + PH); g.closePath(); g.fill(); g.globalAlpha = 1;
+    if (partial) { g.fillStyle = mute; g.globalAlpha = 0.18; g.fillRect(X(r.t90), T, X(r.tau) - X(r.t90), PH); g.globalAlpha = 1; }
+    g.strokeStyle = bad; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(X(r.t90), T); g.lineTo(X(r.t90), T + PH); g.stroke(); g.setLineDash([]);
+    g.fillStyle = bad; g.font = '11px sans-serif'; g.textAlign = 'left'; g.fillText('90% done', X(r.t90) + 4, T + 12);
+    g.fillStyle = mute; g.textAlign = 'center';
+    g.fillText('0', L, T + PH + 14); g.fillText(r.tau.toFixed(0) + ' s', L + PW, T + PH + 14);
+    g.fillText(partial ? 'time in the step (shaded part carried to the next step)' : 'time in the step', L + PW / 2, T + PH + 30);
+    g.textAlign = 'right'; g.fillText(String(r.peak), L - 4, T + 8); g.fillText('0', L - 4, T + PH);
+    g.save(); g.translate(12, T + PH / 2); g.rotate(-Math.PI / 2); g.textAlign = 'center'; g.fillText('live sequences', 0, 0); g.restore();
+    // right: histogram of lengths, log2 bins from 64 to 65536
+    var HX = w * 0.6 + 30, HW = w - HX - 10, bins = 10, cnt = [], lo = 6, hi = 16, mx = 1;
+    for (i = 0; i < bins; i++) cnt.push(0);
+    r.L.forEach(function (v) { var k = Math.floor((Math.log(v) / Math.LN2 - lo) / (hi - lo) * bins); k = Math.max(0, Math.min(bins - 1, k)); cnt[k]++; });
+    cnt.forEach(function (v) { if (v > mx) mx = v; });
+    var bw = HW / bins;
+    for (i = 0; i < bins; i++) { g.fillStyle = ink; g.globalAlpha = 0.55; g.fillRect(HX + i * bw + 1, T + PH - cnt[i] / mx * PH, bw - 2, cnt[i] / mx * PH); }
+    g.globalAlpha = 1;
+    if (cap > 0) { var cx = HX + (Math.log(cap) / Math.LN2 - lo) / (hi - lo) * HW; g.strokeStyle = bad; g.beginPath(); g.moveTo(cx, T); g.lineTo(cx, T + PH); g.stroke(); g.fillStyle = bad; g.textAlign = 'right'; g.fillText('cap', cx - 3, T + 12); }
+    g.fillStyle = mute; g.textAlign = 'center'; g.font = '11px sans-serif';
+    g.fillText('64', HX, T + PH + 14); g.fillText('1k', HX + 4 / 10 * HW, T + PH + 14); g.fillText('64k', HX + HW, T + PH + 14);
+    g.fillText('answer length (log scale)', HX + HW / 2, T + PH + 30);
+  }
+  function update() {
+    var c = +$('w14-c').value, mu = +$('w14-mu').value, K = KS[+$('w14-k').value], cap = +$('w14-cap').value, partial = $('w14-part').checked;
+    $('w14-c-v').textContent = c.toFixed(2); $('w14-mu-v').textContent = String(mu); $('w14-k-v').textContent = String(K);
+    var r = simulate(K, mu, c, cap);
+    var end = partial ? r.t90 : r.tau, tok = partial ? r.tok90 : r.tok;
+    $('w14-t').textContent = end.toFixed(0) + ' s' + (partial ? ' (partial)' : '');
+    $('w14-t90').textContent = r.t90.toFixed(0) + ' s';
+    $('w14-tail').textContent = Math.round(100 * (r.tau - r.t90) / r.tau) + '%';
+    $('w14-occ').textContent = Math.round(100 * r.occ) + '% of ' + r.peak;
+    $('w14-tps').textContent = Math.round(tok / end).toLocaleString('en-US');
+    $('w14-pre').textContent = String(r.pre);
+    draw(r, cap, partial);
+  }
+  ['w14-c', 'w14-mu', 'w14-k'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w14-cap').addEventListener('change', update);
+  $('w14-part').addEventListener('change', update);
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 4: stop reserving each request's maximum length. Allocate the KV cache in fixed-size blocks through a per-request block table, as virtual memory does: waste falls from most of the memory to under one block per request, and sharing becomes a reference count.">
+<title>04 · Paged attention | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">04 · Paged attention</span><span class="step-pill">lesson 4 / 19</span></div></header>
+<main>
+
+<h1>Paged attention</h1>
+<p class="subtitle">An engine that reserves each request's maximum length up front leaves most of its cache memory empty: the PagedAttention paper measured 20.4% to 38.2% of it holding real tokens in earlier systems. Allocating the cache in small fixed-size blocks, found through a per-request block table, does for the KV cache what pages do for a process: waste falls to under one block per request, about 3.7% in the paper, and a shared prefix becomes a reference count instead of a copy.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>The size of a request's cache is unknown until the request ends, and memory reserved for tokens that never come is lost as surely as memory full of them. Operating systems solved the same problem decades ago: hand out fixed-size pages on demand and translate addresses through a table. Applied to the KV cache, the only waste left is the unfilled tail of each request's last block, sharing falls out of the same table, and the bill arrives in one place: the attention kernel now reads through an indirection.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 03</b>Even small caches are allocated badly: reserving each request's maximum length wastes most of the memory.</span>
+  <span class="this"><b>This step</b>Allocate the cache in fixed-size blocks through a per-request block table, as virtual memory does with pages: waste falls to under one block per request.</span>
+  <span><b>Forces 05</b>Attention now has to read keys and values scattered across blocks, at decode, without losing bandwidth.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Measure what contiguous reservation wastes, and name its three kinds of waste. (2) Replace it with blocks and a block table, and bound the waste. (3) Write the block manager. (4) Get sharing for free: reference counts, copy-on-write, and the hook lesson 9's prefix caching hangs on. (5) Pay the price: what paging costs the attention kernel, and what it buys end to end. (6) Choose a block size, and see how vLLM's V1 engine sets it today.
+</div>
+
+<h2>1 · Reserving the maximum</h2>
+
+<p>The simplest cache layout gives each request one contiguous buffer, so the attention kernel can walk it with a single stride. Because the answer's length is unknown, the buffer must be sized for the longest the request could become. Orca, the 2022 system that introduced iteration-level scheduling (lesson 6), does exactly this: it reserves <code>max_tokens</code> slots for each request when the request is first scheduled.</p>
+
+<p>The PagedAttention paper (Kwon et al., SOSP 2023) names three ways this loses memory:</p>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">reserved</div><div class="v">Slots for future tokens</div><div class="s">Room set aside for tokens not yet generated. Needed eventually, but held from the first step, so other requests cannot use it in the meantime.</div></div>
+<div class="topic-card"><div class="k">internal fragmentation</div><div class="v">Slots never used</div><div class="s">The request stops before reaching its maximum. A 300-token answer in a 2,048-token slot leaves 1,748 slots that were never going to be filled.</div></div>
+<div class="topic-card"><div class="k">external fragmentation</div><div class="v">Holes between buffers</div><div class="s">Buffers of different sizes come and go, leaving free gaps too small for the next request's contiguous buffer even when the total free memory would fit it.</div></div>
+</div>
+
+<p>The paper measured how much of the cache memory held actual token states, averaged over its traces: 20.4% for Orca reserving the maximum length, 26.8% rounding reservations up to a power of two, and 38.2% even for an "oracle" variant that knew each answer's true length in advance. <strong>Between 61.8% and 79.6% of the memory was wasted</strong> (the vLLM launch blog rounds this to "60% – 80%"). Lessons 2 and 3 fought for every byte per token; reservation throws most of them away again.</p>
+
+<p>In bytes: on Llama-3.1-70B, reserving 8,192 tokens for a request that ends at 1,000 leaves 7,192 empty slots of 320 KiB each, <strong>2.36 GB</strong> of HBM holding nothing, for one request.</p>
+
+<h2>2 · Blocks and a block table</h2>
+
+<p>An operating system never gives a process one contiguous piece of physical memory. It hands out fixed-size pages on demand and keeps a page table per process mapping virtual pages to physical frames. Every free frame is interchangeable, so the allocator never refuses a request because the holes are the wrong shape, and two processes can map the same frame. PagedAttention is the same design, one level up:</p>
+
+<table>
+<tr><th>operating system</th><th>paged KV cache</th></tr>
+<tr><td>process</td><td>request (one sequence)</td></tr>
+<tr><td>virtual page</td><td>logical block: B consecutive tokens' keys and values</td></tr>
+<tr><td>physical frame</td><td>physical block in a pool preallocated in HBM</td></tr>
+<tr><td>page table</td><td>block table: a list of physical block ids</td></tr>
+<tr><td>fork + copy-on-write</td><td>parallel samples and shared prefixes + copy-on-write</td></tr>
+</table>
+
+<p>A request starts with no blocks. Prefill takes <span class="math">⌈P ÷ B⌉</span> blocks for a <span class="math">P</span>-token prompt; after that, a new block is taken only when the last one fills. Finding token <span class="math">t</span> is one division and one lookup:</p>
+
+<p class="math block">block = block_table[ ⌊ t ÷ B ⌋ ],   offset = t mod B,   k<sub>t</sub> = K_pool[block][offset]</p>
+
+<p>The three wastes collapse. Nothing is reserved for future tokens. Every block is the same size, so there is no external fragmentation. Internal fragmentation is confined to the last block of each request: <strong>at most B − 1 empty slots, about B ÷ 2 on average</strong>. At B = 16 on the 70B model that is at most 15 × 320 KiB ≈ 4.9 MB per request, against 2.36 GB for the reservation above. The paper measured vLLM's caches at 96.3% occupied, <strong>about 3.7% waste</strong> (the blog: "under 4%").</p>
+
+<p>The bookkeeping is small: a 2,048-token request at B = 16 has a block table of 128 integers, at B = 64 of 32. Because blocks are allocated as each request grows, and requests grow in lockstep one token per step, one request's blocks end up scattered all over the pool, interleaved with everyone else's. That scattering is harmless for the allocator and the whole problem for the kernel (section 5).</p>
+
+<h2>3 · The block manager</h2>
+
+<p>Two objects carry the mechanism: a pool that owns the physical blocks and counts references to them, and a per-request block table that points into it.</p>
+
+<pre><code>class BlockPool:
+    def __init__(self, num_blocks):
+        self.free = deque(range(num_blocks))    # every free block is interchangeable
+        self.ref  = [0] * num_blocks
+
+    def allocate(self):
+        b = self.free.popleft()                 # empty pool: preempt someone (lesson 8)
+        self.ref[b] = 1
+        return b
+
+    def share(self, b):                         # map the same block into another table
+        self.ref[b] += 1
+        return b
+
+    def release(self, b):
+        self.ref[b] -= 1
+        if self.ref[b] == 0:
+            self.free.append(b)
+
+class Sequence:
+    def __init__(self, pool, B):
+        self.pool, self.B = pool, B
+        self.block_table, self.length = [], 0
+
+    def append_token(self):
+        if self.length % self.B == 0:           # last block full (or none yet)
+            self.block_table.append(self.pool.allocate())
+        self.length += 1</code></pre>
+
+<p>That is the whole allocator: a free list, a reference count per block and a list of integers per request. There is no compaction and no search for a hole, because fixed-size blocks cannot fragment externally.</p>
+
+<h2>4 · Sharing: reference counts and copy-on-write</h2>
+
+<p>Paging fixes waste. The block table also makes sharing nearly free. To fork a request (a second sample of the same prompt, a new beam), copy its block table, not its blocks, and raise each block's reference count:</p>
+
+<pre><code>def fork(self, parent):
+    self.block_table = [self.pool.share(b) for b in parent.block_table]
+    self.length = parent.length
+
+def before_write_to_last_block(self):
+    last = self.block_table[-1]
+    if self.pool.ref[last] &gt; 1:                # shared: copy before writing
+        fresh = self.pool.allocate()
+        copy_block(fresh, last)                 # one block, not the whole prompt
+        self.pool.release(last)
+        self.block_table[-1] = fresh</code></pre>
+
+<p>Both requests now read the same physical blocks, which is correct as long as neither writes to them. Full blocks are never written again. Only a partially filled last block can be written, and the first write to a shared one triggers <strong>copy-on-write</strong>: allocate a fresh block, copy the shared one into it, drop this request's reference to the old one, point the table at the copy. The other request keeps the original; exactly one block was copied.</p>
+
+<p>A small worked case: a 64-token prompt at B = 16 is 4 full blocks. Four beams each add 10 tokens. With private copies that is 4 beams × 5 blocks = 20 blocks; with sharing, 4 shared prompt blocks plus one new block per beam, 8 blocks. (Counting only the prompt, 16 blocks become 4.) The saving grows with prompt length and the number of forks. The paper measured it on real traces: parallel sampling saved 6.1% to 9.8% of blocks on Alpaca and 16.2% to 30.5% on ShareGPT; beam search saved 37.6% to 55.2% and 44.3% to 66.3%. On a translation workload with a shared few-shot prefix, throughput rose 1.67× (one-shot) and 3.58× (five-shot) over Orca with oracle reservations.</p>
+
+<p><strong>The hook for prefix caching.</strong> A fork knows which blocks it shares because it copied its parent's table. Two unrelated requests that send the same system prompt could share blocks by the same reference count, but only if the engine can <em>find</em> a block that someone else computed: paging gives two block tables a way to point at one physical block, not an index that says which block holds which tokens. That index is lesson 9's subject: vLLM's chained hash of each full block and SGLang's radix tree, why only a prefix starting at token 0 can be reused, what block alignment costs, and the ways a shared cache fails. For this lesson, what matters is that both indexes hand the kernel exactly what it always gets, a block table, some of whose entries already hold the prefix, plus a shorter suffix of new tokens to prefill, and that the free list and reference counts above are all the memory management they need.</p>
+
+<div class="widget" id="w04">
+  <div class="title">A pool of 16,384 cache slots</div>
+  <div class="hint">Forty requests (seeded, prompts of 40–600 tokens, answers of 20–900) arrive in order and are admitted while their cache fits. Each small square row is part of the pool; colour is the owning request, solid where a slot holds a token, pale where it is allocated but empty, dark grey where a block is shared by several samples. Slide the block size, how far the answers have progressed, and the number of samples per prompt; switch the allocator to compare with reserving 2,048 slots per sequence.</div>
+  <div class="controls">
+    <label class="inline">block size <input type="range" id="w04-bs" min="0" max="8" step="1" value="4"> <span class="val" id="w04-bs-v">16</span></label>
+    <label class="inline">answers generated <input type="range" id="w04-p" min="0" max="100" step="5" value="100"> <span class="val" id="w04-p-v">100%</span></label>
+    <label class="inline">samples per prompt <input type="range" id="w04-n" min="1" max="4" step="1" value="1"> <span class="val" id="w04-n-v">1</span></label>
+    <label class="inline">allocator <select id="w04-a"><option value="paged" selected>paged (blocks on demand)</option><option value="contig">contiguous (reserve 2,048)</option></select></label>
+  </div>
+  <canvas id="w04-canvas" style="height:330px" aria-label="The cache pool drawn slot by slot, coloured by owning request, showing held, allocated-but-empty, shared and free slots"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">requests running</div><div class="v" id="w04-r">—</div></div>
+    <div class="metric"><div class="k">pool allocated</div><div class="v" id="w04-al">—</div></div>
+    <div class="metric"><div class="k">allocated slots holding KV</div><div class="v" id="w04-u">—</div></div>
+    <div class="metric"><div class="k">empty slots per sequence</div><div class="v" id="w04-w">—</div></div>
+    <div class="metric"><div class="k">shared blocks</div><div class="v" id="w04-sh">—</div></div>
+    <div class="metric"><div class="k">request 1's block table</div><div class="v" id="w04-bt">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// paged: a block is taken from the free list only when a sequence's last block fills
+function appendToken(seq) {
+  if ((seq.len - seq.sharedTokens) % B === 0) {   // tail block full, or no tail yet
+    seq.table.push(free.shift());                 // any free block will do: blocks scatter
+  }
+  seq.len += 1;
+}
+// a request with n samples: full prompt blocks are shared, each sample owns its tail
+function blocksNeeded(P, gen, n) {
+  var shared = Math.floor(P / B);                 // refcount n, stored once
+  var tail = Math.ceil((P - shared * B + gen) / B);  // partial prompt block copied on write
+  return shared + n * tail;
+}
+// contiguous: every sequence reserves its maximum up front
+function slotsReserved(n) { return n * 2048; }
+// reading token t of a sequence: one division, one lookup
+function locate(seq, t) { return seq.table[Math.floor(t / B)] * B + (t % B); }</code></pre>
+  </details>
+</div>
+
+<p>At block size 16 with every answer finished, the paged pool runs 23 requests and 98.9% of the allocated slots hold keys and values; reserving 2,048 slots per request runs 8, and only 31.1% of what they reserve is used, inside the paper's 20–38% range. Drop the progress slider to 30% and the reservation looks worse (16.7% used), because the slots for tokens not yet generated sit empty from the first step, while the paged pool simply holds all 40 requests. Push the block size to 256 and paging's tail waste reappears: 85.8% used, 19 requests. Set four samples per prompt: 105 prompt blocks turn grey (shared, stored once), and the paged pool runs 8 requests, 32 sequences, where contiguous copies run 2 requests. Request 1's block table shows its prompt blocks, allocated together at prefill, followed by decode blocks scattered across the pool.</p>
+
+<h2>5 · The price: attention through a table</h2>
+
+<p>Paging moved the complexity out of the allocator and into the kernel. A decode attention kernel used to stream one request's keys from one base address. Now it walks the block table:</p>
+
+<pre><code>for j in range(num_blocks(seq)):
+    blk = block_table[seq][j]          # one small integer read per block
+    K = K_pool[layer][blk]             # B tokens × h_kv × d_h: one contiguous chunk
+    V = V_pool[layer][blk]
+    update the running softmax with q · Kᵀ and the weighted V   # lesson 5</code></pre>
+
+<p>Each block is one contiguous read, the table is tiny, and the bytes read are the same as before. But the reads land at scattered addresses, the kernel does extra index arithmetic, and the sequence's length is no longer a compile-time stride. The paper measured the cost honestly: its paged attention kernel had <strong>20–26% higher attention-kernel latency</strong> than the highly optimised FasterTransformer kernel it compared against. Paging does not make attention faster; it makes attention a little slower.</p>
+
+<p>What it buys is batch size. With waste near 4% instead of 60–80%, two to four times as many requests fit, and lesson 1 showed decode throughput rises almost linearly with the batch. End to end, on A100 GPUs, the paper reports throughput "2-4×" higher than FasterTransformer and Orca at the same latency. On ShareGPT traces vLLM sustained 1.7–2.7× the request rate of Orca with oracle reservations and 2.7–8× that of Orca reserving the maximum; on OPT-13B it batched 2.2× more requests than Orca (Oracle) and 4.3× more than Orca (Max). Attention is only part of each step, so a 20–26% slower attention kernel inside a 2–4× larger batch is a large net win. (The widely quoted "24×" is from the 2023 launch blog and is against Hugging Face Transformers, a library not built for serving; against TGI the blog reported 2.2–2.5×.)</p>
+
+<h2>6 · Block size, and vLLM's V1 engine today</h2>
+
+<p>Block size trades the two costs against each other. Smaller blocks waste less in each request's last block (about B ÷ 2 slots on average). Larger blocks make each gather a bigger contiguous read, need fewer table entries and less index work: for Llama-3.1-8B one block's keys for one layer are 2 KiB at B = 1 and 32 KiB at B = 16. The paper, on A100s, found the best throughput at block sizes of 16–128 on ShareGPT and 16–32 on Alpaca, whose sequences are shorter, and chose 16 as large enough to use the GPU well and small enough to avoid significant internal fragmentation.</p>
+
+<p>The default has since moved. In vLLM, whose V1 engine has been the only engine since v0.11.0 (Oct 2025), the default block size was 16 through v0.32.0 and is <strong>64 as of v0.34.0 (Nov 2026)</strong>; attention backends can impose their own page size (DeepSeek's FlashMLA kernel used 64-token pages at its 2025 release). At 64 the tail waste per request is up to 63 slots, about 20 MB on the 70B model, still noise next to a reservation. The pool itself is sized from memory: as of v0.34.0 V1 measures what is actually free after warm-up and fills it with blocks. For Llama-3.1-8B on one H100 with lesson 2's 58 GB, that is 27,656 blocks of 16 tokens or 6,914 blocks of 64.</p>
+
+<p>Paging is the substrate the rest of the V1 engine stands on. Prefix caching, on by default, is an index over these blocks (lesson 9). Its unified scheduler hands out tokens and blocks in one budget (lesson 7). When a running request needs a block and the free list is empty, V1 preempts the most recently admitted request (under the default first-come-first-served policy), frees its blocks and recomputes them later (lesson 8). None of that works without blocks that any request can use.</p>
+
+<h2>Where this points next</h2>
+
+<p>The allocator is now nearly perfect: waste under one block per request, sharing by reference count, a pool sized to the GPU. The cost moved to the one place the scattered layout is visible. A decode step for a batch of requests must read every request's keys and values, at every layer, out of blocks that sit wherever the free list happened to put them, through a table the kernel cannot know in advance, and decode is the memory-bound phase where every lost byte per second is lost throughput. Attention now has to read keys and values scattered across blocks, at decode, without losing bandwidth. Lesson 5 builds the kernels that do it.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Reserving each request's maximum length left <strong>61.8–79.6%</strong> of the cache memory empty in the systems the PagedAttention paper measured. Fixed-size <strong>blocks found through a per-request block table</strong> remove reserved slots and external fragmentation and cap internal fragmentation at <strong>B − 1 slots per request</strong>: about <strong>3.7%</strong> waste in the paper, 2.36 GB of empty reservation becoming at most 4.9 MB on a 70B model at B = 16. Forks share blocks by <strong>reference count with copy-on-write</strong>, the same mechanism lesson 9's prefix cache uses to share blocks across requests. The price is a <strong>20–26% slower attention kernel</strong>; the reward is <strong>2–4× throughput</strong>, because the batch grows. vLLM's default block size is 64 as of v0.34.0 (16 until v0.32.0).
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Name the three kinds of memory waste in a contiguous, max-length KV cache. <em>(§1 — reserved slots for future tokens, internal fragmentation from requests that stop early, external fragmentation between buffers.)</em></li>
+<li>How much of the cache did earlier systems actually use, and how much does paging use? <em>(§1–2 — 20.4–38.2% for Orca variants; 96.3% for vLLM, about 3.7% waste.)</em></li>
+<li>Walk through translating token t of a request to a physical address. <em>(§2 — block = table[t ÷ B], offset = t mod B; one division, one lookup.)</em></li>
+<li>What is the worst-case waste per request with block size B, and why is there no external fragmentation? <em>(§2 — B − 1 slots in the last block; all blocks are the same size, so any free block fits any request.)</em></li>
+<li>How does copy-on-write let parallel samples share a prompt? <em>(§4 — forks copy the block table and bump reference counts; the first write to a shared partial block copies that one block.)</em></li>
+<li>Four beams fork a 64-token prompt at B = 16 and each adds 10 tokens. How many blocks with private copies, and with sharing? <em>(§4 — 20 private (4 × 5); 8 shared (4 prompt blocks stored once plus one new block per beam).)</em></li>
+<li>Does PagedAttention make attention faster? <em>(§5 — no: the paper measured 20–26% higher kernel latency than FasterTransformer; throughput rose 2–4× because more requests fit.)</em></li>
+<li>What sets the block size, and what is vLLM's default? <em>(§6 — tail waste vs gather size and index overhead; the paper chose 16; vLLM's default is 64 as of v0.34.0, 16 through v0.32.0.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> (Kwon et al., SOSP 2023): waste measurements, sharing savings, kernel overhead, block-size study. <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2023-06-20-vllm.md">vLLM launch blog</a> (June 2023). <a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca</a> (Yu et al., OSDI 2022): per-request max-length reservation. vLLM V1 today: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/prefix_caching.md">prefix caching design</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py">cache config at v0.34.0</a>, <a href="https://github.com/vllm-project/vllm/releases/tag/v0.34.0">v0.34.0</a> and <a href="https://github.com/vllm-project/vllm/releases/tag/v0.11.0">v0.11.0</a> release notes. FlashMLA's page size: <a href="https://github.com/deepseek-ai/FlashMLA">deepseek-ai/FlashMLA</a>.
+</div>
+
+<footer class="lesson-nav"><a href="03_shrinking_the_cache.html"><span class="dir">Previous</span><span class="ttl">03 · Shrinking the cache per token</span></a><a class="next" href="05_attention_kernels_for_serving.html"><span class="dir">Next</span><span class="ttl">05 · Attention kernels for serving</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w04-canvas');
+  if (!cv) return;
+  var POOL = 16384, RES = 2048, NREQ = 40, COLS = 128;
+  var BS = [1, 2, 4, 8, 16, 32, 64, 128, 256];
+  function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; var t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  var rng = mulberry32(2023), REQ = [];
+  for (var i = 0; i < NREQ; i++) { var u = rng(), v = rng(); REQ.push({ P: 40 + Math.floor(u * u * 561), out: 20 + Math.floor(Math.pow(v, 1.5) * 881) }); }
+  function $(id) { return document.getElementById(id); }
+  function simulate(B, prog, n, mode) {
+    var owner = new Int16Array(POOL).fill(-1), kind = new Uint8Array(POOL); // 1 held, 2 empty, 3 shared
+    var gens = REQ.map(function (r) { return Math.round(prog / 100 * r.out); });
+    var adm = [], held = 0, alloc = 0, sharedBlocks = 0, table0 = [];
+    if (mode === 'contig') {
+      var at = 0;
+      for (var i = 0; i < NREQ; i++) {
+        if (at + n * RES > POOL) break;
+        adm.push(i);
+        for (var s = 0; s < n; s++) {
+          var len = REQ[i].P + gens[i];
+          for (var k = 0; k < RES; k++) { owner[at + k] = i; kind[at + k] = k < len ? 1 : 2; }
+          if (i === 0 && s === 0) table0 = ['slots ' + at + '–' + (at + RES - 1)];
+          held += len; alloc += RES; at += RES;
+        }
+      }
+    } else {
+      var nb = Math.floor(POOL / B), used = 0;
+      for (i = 0; i < NREQ; i++) {
+        var sh = Math.floor(REQ[i].P / B), tail = Math.ceil((REQ[i].P - sh * B + gens[i]) / B);
+        var need = sh + n * tail;
+        if (used + need > nb) break;
+        used += need; adm.push(i);
+      }
+      var free = 0, seqs = [];
+      function take() { return free++; }
+      function mark(blk, own, tokens, shared) {
+        for (var k = 0; k < B; k++) { owner[blk * B + k] = own; kind[blk * B + k] = shared ? 3 : (k < tokens ? 1 : 2); }
+      }
+      adm.forEach(function (i) {
+        var r = REQ[i], sh = Math.floor(r.P / B), rem = r.P - sh * B, shared = [];
+        for (var j = 0; j < sh; j++) { var b = take(); shared.push(b); mark(b, i, B, n > 1); if (n > 1) sharedBlocks++; }
+        for (var s = 0; s < n; s++) {
+          var seq = { i: i, s: s, table: shared.slice(), tailLen: 0 };
+          if (rem > 0) { var t = take(); seq.table.push(t); seq.tailLen = rem; mark(t, i, rem, false); }
+          seqs.push(seq);
+        }
+      });
+      var maxGen = 0; adm.forEach(function (i) { if (gens[i] > maxGen) maxGen = gens[i]; });
+      for (var step = 1; step <= maxGen; step++) {
+        for (var q = 0; q < seqs.length; q++) {
+          var sq = seqs[q];
+          if (gens[sq.i] < step) continue;
+          if (sq.tailLen % B === 0) { var nbk = take(); sq.table.push(nbk); mark(nbk, sq.i, 0, false); }
+          var last = sq.table[sq.table.length - 1], off = sq.tailLen % B;
+          kind[last * B + off] = 1; sq.tailLen += 1;
+        }
+      }
+      seqs.forEach(function (sq) { if (sq.i === 0 && sq.s === 0) table0 = sq.table.slice(); });
+      alloc = free * B;
+      for (var x = 0; x < POOL; x++) if (kind[x] === 1 || kind[x] === 3) held++;
+    }
+    var nseq = adm.length * n;
+    return { owner: owner, kind: kind, adm: adm.length, nseq: nseq, held: held, alloc: alloc, shared: sharedBlocks, table0: table0 };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 330;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function color(own, k) {
+    if (k === 3) return '#4b5163';
+    var hue = (own * 47) % 360;
+    return k === 1 ? 'hsl(' + hue + ',62%,52%)' : 'hsl(' + hue + ',62%,86%)';
+  }
+  function draw(r) {
+    var c = fit(), g = c.g, w = c.w, rows = POOL / COLS;
+    g.clearRect(0, 0, w, c.h);
+    var x0 = 10, y0 = 10, cw = (w - 20) / COLS, ch = (c.h - 52) / rows;
+    g.fillStyle = '#f4f5f9'; g.fillRect(x0, y0, cw * COLS, ch * rows);
+    for (var row = 0; row < rows; row++) {
+      var start = 0;
+      for (var col = 1; col <= COLS; col++) {
+        var a = row * COLS + start, b = row * COLS + col;
+        if (col < COLS && r.owner[b] === r.owner[a] && r.kind[b] === r.kind[a]) continue;
+        if (r.owner[a] >= 0) { g.fillStyle = color(r.owner[a], r.kind[a]); g.fillRect(x0 + start * cw, y0 + row * ch, (col - start) * cw, ch); }
+        start = col;
+      }
+    }
+    g.font = '11px sans-serif'; g.fillStyle = '#1f2430'; g.textAlign = 'left';
+    var ly = c.h - 22, lx = x0;
+    [['holds a token', color(3, 1)], ['allocated, empty', color(3, 2)], ['shared block', '#4b5163'], ['free', '#f4f5f9']].forEach(function (l) {
+      g.fillStyle = l[1]; g.fillRect(lx, ly - 9, 10, 10); g.strokeStyle = '#c9ccd6'; g.strokeRect(lx, ly - 9, 10, 10);
+      g.fillStyle = '#1f2430'; g.fillText(l[0], lx + 14, ly); lx += g.measureText(l[0]).width + 34;
+    });
+    g.fillStyle = '#8a8f9c'; g.fillText('one row = 128 slots; ' + POOL.toLocaleString('en-US') + ' slots in all', lx, ly);
+  }
+  function update() {
+    var B = BS[+$('w04-bs').value], prog = +$('w04-p').value, n = +$('w04-n').value, mode = $('w04-a').value === 'contig' ? 'contig' : 'paged';
+    var r = simulate(B, prog, n, mode);
+    $('w04-bs-v').textContent = String(B);
+    $('w04-p-v').textContent = prog + '%';
+    $('w04-n-v').textContent = String(n);
+    $('w04-r').textContent = r.adm + (n > 1 ? ' (' + r.nseq + ' seq)' : '');
+    $('w04-al').textContent = (100 * r.alloc / POOL).toFixed(1) + '%';
+    $('w04-u').textContent = r.alloc ? (100 * r.held / r.alloc).toFixed(1) + '%' : '—';
+    $('w04-w').textContent = r.nseq ? ((r.alloc - r.held) / r.nseq).toFixed(1) : '—';
+    $('w04-sh').textContent = String(r.shared);
+    var t = r.table0;
+    $('w04-bt').textContent = mode === 'contig' ? (t[0] || '—') : (t.length > 6 ? '[' + t.slice(0, 2).join(', ') + ', …, ' + t.slice(-3).join(', ') + '] ' + t.length + ' blocks' : '[' + t.join(', ') + ']');
+    draw(r);
+  }
+  ['w04-bs', 'w04-p', 'w04-n', 'w04-a'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

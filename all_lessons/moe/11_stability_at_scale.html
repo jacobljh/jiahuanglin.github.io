@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Mixture of Experts lesson 11: top-k is a discrete choice, and when two experts' logits are closer than the rounding step of bfloat16, rounding decides which one wins. Measure how often that happens, then the fixes that became standard: a router kept in float32, a z-loss that keeps logits small, a smaller initialisation, low precision everywhere except the router, a good starting point, and the numbers to watch.">
+<title>11 · Stability at scale | Mixture of Experts, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">Mixture of Experts</a><span class="crumb">/</span><span class="crumb">11 · Stability at scale</span><span class="step-pill">lesson 11 / 14</span></div></header>
+<main>
+
+<h1>Stability at scale</h1>
+<p class="subtitle">Most of a neural network is continuous: a rounding error of 0.4% in an input becomes an error of about 0.4% in the output. The router is not. It compares numbers and keeps the largest k, so an error smaller than the gap between two experts changes nothing and an error larger than it sends the token to a different expert. In bfloat16 the rounding step grows with the size of the logit, and with hundreds of fine-grained experts the gaps are small. This lesson measures how often rounding makes the choice, and assembles the fixes that frontier labs converged on.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A discrete decision turns a small numerical error into a large functional one. Lessons 2–10 built a router that learns, balances and runs across thousands of GPUs; each of those steps assumed that the same token, with the same weights, picks the same experts. In low precision that assumption fails exactly where the router is least sure, and it fails more often the more experts there are. So the router is treated as the one part of the network that must be computed precisely and kept in a numerically comfortable range, while everything around it is pushed to lower precision.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 10</b>At this scale and in low precision, tiny numerical errors in the router flip discrete choices.</span>
+  <span class="this"><b>This step</b>Keep the router in full precision, keep its logits small, monitor load per expert, and start from a good initialisation.</span>
+  <span><b>Forces 12</b>A trained MoE has to be served, where decoding is memory-bound and every expert must stay in memory.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Derive the rounding step of bfloat16 and compare it with the gap that decides a top-k choice. (2) Measure the flip rate on seeded logits: against logit size, expert count and precision. (3) The three fixes that became standard: a float32 router, a z-loss, a smaller initialisation. (4) Push everything else down to FP8 or 4 bits and keep the router out of it. (5) Start well: sparse upcycling, and the evidence against it. (6) What to monitor while it trains.
+</div>
+
+<h2>1 · Rounding decides the close calls</h2>
+
+<p>A floating-point number stores a fixed number of significant bits and an exponent. bfloat16 keeps float32's 8 exponent bits but only 7 stored mantissa bits (8 significant bits with the implicit leading one). Between 2<sup>e</sup> and 2<sup>e+1</sup> it can represent 128 evenly spaced values, so the spacing is</p>
+
+<p class="math block">spacing near x = 2<sup>e − 7</sup>,   where 2<sup>e</sup> ≤ |x| &lt; 2<sup>e+1</sup></p>
+
+<p>Rounding to the nearest representable value moves <span class="math">x</span> by at most half a spacing, <span class="math">2<sup>e − 8</sup> ≤ 2<sup>−8</sup>·|x|</span>. The relative error is at most 2<sup>−8</sup> ≈ 0.39%. For float16 (10 mantissa bits) it is 2<sup>−11</sup> ≈ 0.049%; for float32 (23 bits) 2<sup>−24</sup> ≈ 6·10<sup>−8</sup>. The important word is <em>relative</em>: the absolute step grows with the number. A bfloat16 logit between 1 and 2 is stored to within 0.0039; one between 8 and 16 to within 0.031, because the spacing there is 0.0625.</p>
+
+<p>Now look at what top-k compares. The token keeps experts 1…k in sorted order and drops expert k+1. Whether that decision survives rounding depends on one number, the <strong>boundary gap</strong> <span class="math">z<sub>(k)</sub> − z<sub>(k+1)</sub></span> between the last expert in and the first one out. If the rounding errors of the two logits can differ by more than the gap, rounding can swap them.</p>
+
+<p>Two things shrink the gap. More experts crowd the top of the distribution: with logits that vary by about 1 between experts, the median gap between the 2nd and 3rd of 16 is 0.215, while between the 8th and 9th of 256 it is 0.040. And larger k moves the boundary from the tail of the distribution into its denser shoulder. Fine-grained MoEs (lesson 5) do both. Meanwhile the size of the logit sets the error. So what matters is the ratio</p>
+
+<p class="math block">flip risk ∝ (size of the logits × 2<sup>−8</sup>) ÷ (boundary gap)</p>
+
+<p>One consequence is easy to miss: scaling every logit by the same factor does not change the flip rate. For a power of two this is exact (only the exponent moves, so the rounded values scale too). For any other constant it holds only roughly: sizes and gaps grow together, but the relative step depends on where a value sits between two powers of two (2<sup>−8</sup> just below a power of two, nearly 2<sup>−7</sup> just above one), so the rate wobbles up and down with the factor without trending. What hurts is size the router does not use: a large common level shared by all experts (which softmax ignores, since it depends only on differences) or a spread so large that the decisive differences are a small fraction of the values. That is exactly the growth the z-loss of lesson 3 penalises.</p>
+
+<p>Why care about a swapped 8th and 9th expert, whose gates are small anyway? Because a flip is not a small error. A continuous operation with a 0.4% error gives a 0.4% wrong answer. A flip replaces one expert's entire contribution with a different expert's: the token's output changes by a full gated expert output, and so does the gradient that expert receives. And it is inconsistent: any two places that compute the same logits differently (a recomputation in the backward pass, a different kernel, a different engine) can disagree. Lesson 13 meets the worst case of that.</p>
+
+<h2>2 · Measure it: the flip rate</h2>
+
+<p>The widget below needs no training. It draws 4,096 tokens of router logits from a fixed seed: each token's logit for expert <span class="math">e</span> is a shared level plus an expert-specific part,</p>
+
+<p class="math block">z<sub>t,e</sub> = s · m<sub>t</sub> + g<sub>t,e</sub>,   m<sub>t</sub> ~ 1 + 0.25·N(0, 1),   g<sub>t,e</sub> ~ N(0, 1)</p>
+
+<p>so the experts differ by about 1 and the slider <span class="math">s</span> sets how large the logits are overall. Note what <span class="math">s</span> scales: only the shared level <span class="math">m<sub>t</sub></span>, the part softmax ignores, while the expert-specific spread stays at 1. By section 1 that is exactly the kind of size that hurts; scaling the whole logit would leave the curve where it is. The exact top-k comes from float64. Then each logit is cast to float32 and rounded to fewer mantissa bits by clearing the low bits of its bit pattern, with ties rounded to even (the same rule hardware uses), and the top-k is taken again. A token is <strong>flipped</strong> if its set of k experts changed. This rounds only the final logits; a real bfloat16 router also rounds its input and weights and accumulates in finite precision, so it can only be worse.</p>
+
+<div class="widget" id="w11">
+  <div class="title">When rounding picks the expert</div>
+  <div class="hint">The curves are the share of 4,096 tokens whose top-k set changes when the logits are rounded, against the size s of the logits' shared level (log scale). The solid curve is the precision you selected; the dot is the current size. Drag the size, then change the expert count and k (each recomputes the curves, under a second).</div>
+  <div class="controls">
+    <label class="inline">logit size s <input type="range" id="w11-s" min="0" max="8" step="1" value="5"> <span class="val" id="w11-s-v">8</span></label>
+    <label class="inline">experts E <input type="range" id="w11-e" min="0" max="4" step="1" value="4"> <span class="val" id="w11-e-v">256</span></label>
+    <label class="inline">top-k <input type="range" id="w11-k" min="1" max="8" step="1" value="8"> <span class="val" id="w11-k-v">8</span></label>
+    <label class="inline">router precision <select id="w11-p"><option value="bf16" selected>bfloat16</option><option value="fp16">float16</option><option value="fp32">float32</option></select></label>
+  </div>
+  <canvas id="w11-canvas" style="height:330px" aria-label="Share of tokens whose top-k set changes after rounding, against logit size, for bfloat16, float16 and float32"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">tokens flipped</div><div class="v" id="w11-f">—</div></div>
+    <div class="metric"><div class="k">boundary logit (median)</div><div class="v" id="w11-z">—</div></div>
+    <div class="metric"><div class="k">spacing there</div><div class="v" id="w11-st">—</div></div>
+    <div class="metric"><div class="k">boundary gap (median)</div><div class="v" id="w11-g">—</div></div>
+    <div class="metric"><div class="k">spacing ÷ gap</div><div class="v" id="w11-r">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// round a number to `keep` mantissa bits (bf16: 7, fp16: 10), ties to even, via its float32 bit pattern
+var f32 = new Float32Array(1), i32 = new Int32Array(f32.buffer);
+function roundTo(x, keep) {
+  f32[0] = x; if (keep &gt;= 23) return f32[0];
+  var drop = 23 - keep, half = 1 &lt;&lt; (drop - 1), u = i32[0], rem = u &amp; ((half &lt;&lt; 1) - 1);
+  u -= rem;                                                       // cut the low bits ...
+  if (rem &gt; half || (rem === half &amp;&amp; (u &gt;&gt; drop) &amp; 1)) u += half &lt;&lt; 1;  // ... round half to even
+  i32[0] = u; return f32[0];
+}
+// a token flips if, after rounding, some expert outside the exact top-k beats one inside it
+for (e = 0; e &lt; E; e++) {
+  var v = roundTo(s * m[t] + g[t * E + e], keep);
+  if (inTopK[t * E + e]) lowestIn = Math.min(lowestIn, v); else highestOut = Math.max(highestOut, v);
+}
+if (lowestIn &lt; highestOut /* or tied, and the outsider has the lower index */) flipped++;</code></pre>
+  </details>
+</div>
+
+<p>With the defaults (256 experts, top-8, the shape of DeepSeek-V3's routed layer) the median boundary gap is 0.040. Read the bfloat16 curve from left to right:</p>
+
+<table>
+<tr><th>logit size s</th><th>median boundary logit</th><th>bf16 spacing there</th><th>bf16 flipped</th><th>fp16 flipped</th><th>fp32 flipped</th></tr>
+<tr><td>0.25</td><td>2.13</td><td>0.0156</td><td>6.0%</td><td>0.6%</td><td>0.00%</td></tr>
+<tr><td>1</td><td>2.89</td><td>0.0156</td><td>7.0%</td><td>0.8%</td><td>0.00%</td></tr>
+<tr><td>4</td><td>5.87</td><td>0.0313</td><td>13.1%</td><td>1.5%</td><td>0.00%</td></tr>
+<tr><td>8</td><td>9.83</td><td>0.0625</td><td>21.7%</td><td>2.5%</td><td>0.00%</td></tr>
+<tr><td>16</td><td>17.76</td><td>0.125</td><td>36.5%</td><td>5.4%</td><td>0.00%</td></tr>
+<tr><td>64</td><td>65.31</td><td>0.5</td><td>75.2%</td><td>18.9%</td><td>0.00%</td></tr>
+</table>
+
+<p>Three readings. <strong>Even small logits flip some tokens</strong>: at <span class="math">s</span> = 0.25 the logits near the boundary are about 2, where the bfloat16 spacing (0.0156) is already 40% of the median gap, and 6% of tokens change their expert set. <strong>Growth is the danger</strong>: every doubling of the shared level doubles the step while the gaps stay put, and by the time the boundary logits are near 10, one token in five is routed by rounding. <strong>Precision buys orders of magnitude</strong>: float16's three extra bits cut the rate eight- to tenfold until the curves saturate, and float32 rounding flipped none of the 4,096 tokens at any size.</p>
+
+<p>Now set E = 16 and k = 2, a coarse-grained router. The median gap is 0.215, five times larger, and at <span class="math">s</span> = 8 only 4.1% of tokens flip instead of 21.7%. Fine-grained routing (lesson 5) bought expressiveness by packing more experts near the top, and paid for it in numerical fragility. Megatron-Core's documentation draws the practical conclusion: it recommends keeping router logits in FP32 at high expert counts.</p>
+
+<h2>3 · Three fixes that became standard</h2>
+
+<p><strong>A router in float32.</strong> The Switch Transformer team called it <em>selective precision</em>: cast the router's input to float32 inside the router only, compute the logits and softmax there, and cast the result back to bfloat16. The router is a single <span class="math">E × d</span> matrix per layer (under half a percent of a layer's FLOPs in DeepSeek-V3, lesson 1), so doing it in float32 is nearly free. In the widget, that is the float32 curve: flat at zero. Megatron-Core exposes it as a flag (<code>--moe-router-dtype fp32</code>).</p>
+
+<p><strong>A z-loss to keep logits small.</strong> Lesson 3 introduced it: <span class="math">c<sub>z</sub> · mean (log Σ<sub>j</sub> e<sup>z<sub>j</sub></sup>)²</span> with <span class="math">c<sub>z</sub></span> = 0.001. Section 1 says why it matters for precision: it penalises the log-sum-exp, which rises with both the shared level of the logits and their spread, so it holds the logits in the range where the rounding step is small. It is not the same fix as float32: the ST-MoE team found that a float32 router alone was insufficient at their largest scale, and in their stability study the z-loss made 3 of 3 runs stable. Lesson 3 gave the evidence (ST-MoE's stability table, and OLMoE's price of about 2% in throughput); what this lesson adds is the reason the size of the logits matters at all.</p>
+
+<p><strong>A smaller initialisation.</strong> The Switch team also reduced the initialisation scale tenfold (a scale factor of 0.1) for stability. Smaller initial weights mean smaller initial logits and activations, so training starts in the comfortable part of the widget's curve rather than having to be pulled back into it.</p>
+
+<p>Note what is <em>not</em> on the list. Update clipping was tried as a stability fix; ST-MoE found it made runs stable by wrecking quality (lesson 3). Noisy top-k gating from the 2017 paper, which adds noise to the logits on purpose, appears in no frontier decoder found in the published reports. The fixes that stuck are cheap and local to the router.</p>
+
+<h2>4 · Low precision everywhere else</h2>
+
+<p>The reason to protect the router so carefully is that everything around it is moving to lower precision, because MoE layers are mostly expert matmuls and those are where the FLOPs and the bytes are.</p>
+
+<p><strong>FP8 training.</strong> DeepSeek-V3 trained with FP8 mixed precision, which its report says was validated at extremely large scale for the first time, with a relative loss error against BF16 that stayed below 0.25%. The same report lists what it kept out of FP8: the embedding module, the output head, the <em>MoE gating modules</em>, normalisation and attention stay in their original precision (BF16 or FP32), and master weights, gradients and optimizer states are stored in higher precision. The expert matmuls go to FP8; the decision of which expert to use does not.</p>
+
+<p><strong>4-bit experts.</strong> gpt-oss quantised its MoE weights, over 90% of its parameters, to MXFP4 (4.25 bits per parameter) and post-trained with that quantisation, so the 120b model fits on one 80 GB GPU. The released checkpoint's quantisation settings list the modules left unconverted: the attention layers, the embeddings, the output head, and every layer's <code>mlp.router</code>. The experts are in 4 bits; the router is not.</p>
+
+<p><strong>The optimizer side.</strong> Kimi K2 attacked stability from a different direction: it was pre-trained on 15.5T tokens "with zero loss spike" using MuonClip (the Muon optimizer with weight decay, RMS matching and QK-Clip with τ = 100). That is a fix in the optimizer rather than in the router; it does not replace the router fixes above and its report is not a statement about router precision.</p>
+
+<div class="callout"><div class="label">The pattern</div>Low precision is accepted where errors stay proportional (matmuls: a 0.4% error in, a fraction of a percent out) and refused where a small error can become a discrete jump (the router's top-k), or where an exponential amplifies it (softmax, attention, the loss). That is why the published recipes above pair low-precision experts with a router kept in higher precision.</div>
+
+<h2>5 · A good start: sparse upcycling</h2>
+
+<p>Training stability also depends on where training starts. <strong>Sparse upcycling</strong> starts an MoE from a trained dense model: every non-router weight is copied, each expert begins as a copy of the original MLP, and only the router is new. Komatsuzaki et al. upcycled T5 and ViT models (replacing half of the MLP layers with MoE layers) and beat continued dense training using about 50% of the original dense pre-training cost, and beat MoEs trained from scratch on 100% of that budget.</p>
+
+<p>Look at the start from the router's side. At step 0 every expert in a layer is the same function, so whichever k the router picks, the layer's output is identical (with normalised gates). The router's choice does nothing yet; the experts diverge only as training sends them different tokens. The upcycled model begins dense-quality and must learn to become a mixture.</p>
+
+<p>The counter-evidence is serious. The OLMoE team upcycled OLMo-1B (trained on 2T tokens) into 8 experts with top-2 and compared it with an MoE trained from scratch: the from-scratch model caught up after about 500B tokens and overtook it at about 600B, roughly 25% of the dense budget, far less than the 120% Komatsuzaki et al. reported. OLMoE lists the differences: the original work used expert-choice routing in encoder-decoder models, theirs was token-choice and decoder-only, and their dense start was heavily overtrained. The honest summary: upcycling is a good start when the MoE run is short relative to the dense model's training; in OLMoE's test, a from-scratch run needed only a quarter of the dense budget to catch up, so for a long run the head start is spent early. (A frequently repeated claim that Mixtral 8x7B was upcycled from Mistral 7B is not stated in the Mixtral paper; do not rely on it.)</p>
+
+<h2>6 · What to monitor</h2>
+
+<p>A router fails quietly: the loss can look fine while half the experts are idle or routing is decided by rounding. These are the numbers worth plotting per MoE layer, each one tied to a failure from earlier lessons.</p>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">balance</div><div class="v">Load per expert</div><div class="s">The share f<sub>i</sub> of tokens each expert receives (lesson 3), per layer. The busiest expert sets the step time.</div></div>
+<div class="topic-card"><div class="k">balance</div><div class="v">Max violation</div><div class="s">(max<sub>i</sub> load<sub>i</sub> − mean load) ÷ mean load. The loss-free-balancing paper reports it over the validation set (MaxVio<sub>global</sub>: 0.72 with an aux loss, 0.04 with bias balancing, 1B model) and per training batch.</div></div>
+<div class="topic-card"><div class="k">collapse</div><div class="v">Dead experts</div><div class="s">Experts with zero or near-zero load over a window. OLMoE without a balance loss saw most experts in layer 1 go unused.</div></div>
+<div class="topic-card"><div class="k">precision</div><div class="v">Router logit size</div><div class="s">The z-loss value (mean log-sum-exp squared) and the largest logit. Growth here is what moves the widget's curve to the right.</div></div>
+<div class="topic-card"><div class="k">precision</div><div class="v">Flip rate on a probe batch</div><div class="s">Route a fixed batch with the production router and with a float64 copy; count tokens whose top-k set differs. It measures section 2 on the real model.</div></div>
+<div class="topic-card"><div class="k">stability</div><div class="v">Loss spikes</div><div class="s">The symptom the fixes above were built against; the ST-MoE table counts runs that diverged.</div></div>
+</div>
+
+<p>None of these needs new machinery: they are counts and norms the training loop already has. Their value is that each points at a cause. A rising max violation means the balancer is losing; rising logit size predicts flips before they show up as spikes.</p>
+
+<h2>Where this points next</h2>
+
+<p>The model now trains: balanced, numerically protected where a choice is made, cheap where it is not, and watched. Training ends and the bill changes shape. A training step processes millions of tokens at once, so every expert gets a large block of work. Generating text is different: each step adds one token per sequence, and every expert that any of those tokens chose has to have its weights read from memory for that step. A trained MoE has to be served, where decoding is memory-bound and every expert must stay in memory. Lesson 12 counts what that costs and why serving an MoE well means very large batches spread over many GPUs.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+bfloat16 rounds a number to within <strong>2<sup>−8</sup> ≈ 0.39% of its size</strong>, so the absolute error grows with the logit, while top-k is decided by the <strong>boundary gap</strong>, which shrinks as experts get more numerous. With 256 experts and top-8 the median gap is 0.040, and rounding alone changes the expert set of 6% of tokens at small logits and 22% when the boundary logits are near 10; float32 changes none. The standard fixes: <strong>a float32 router</strong> (Switch's selective precision; Megatron-Core's recommendation at high expert counts), <strong>a z-loss</strong> to keep logits small (a float32 router alone was not enough in ST-MoE), <strong>a smaller initialisation</strong>, low precision for experts but not for gating (DeepSeek-V3's FP8, gpt-oss's MXFP4), and a dashboard of load, max violation, dead experts and logit size.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>What is bfloat16's worst-case relative rounding error, and why does the absolute error depend on the logit's size? <em>(§1 — 8 significant bits, so at most 2<sup>−8</sup> ≈ 0.39% of |x|; the spacing is 2<sup>e−7</sup> for values in [2<sup>e</sup>, 2<sup>e+1</sup>).)</em></li>
+<li>Why is a router more sensitive to rounding than a matmul? <em>(§1 — top-k is discontinuous: an error larger than the boundary gap swaps an expert, changing the output by a whole expert's contribution, not by 0.4%.)</em></li>
+<li>Why do fine-grained MoEs flip more often? <em>(§1, §2 — more experts and larger k shrink the gap between the k-th and (k+1)-th logit: 0.215 for 2 of 16, 0.040 for 8 of 256; at the same logit size 4.1% vs 21.7% flip.)</em></li>
+<li>Scaling all router logits by 2 changes how many flips? <em>(§1 — none: sizes and gaps scale together; only size the router does not use, a shared level or excess spread, raises the rate.)</em></li>
+<li>If the router is already in float32, why add a z-loss? <em>(§3 — ST-MoE found float32 alone insufficient at its largest scale; the z-loss keeps the logits where the rounding step is small and made 3 of 3 runs stable.)</em></li>
+<li>DeepSeek-V3 trained in FP8. Which parts did it keep in higher precision? <em>(§4 — embedding, output head, MoE gating, normalisation, attention; master weights, gradients and optimizer states too.)</em></li>
+<li>When is sparse upcycling a good idea? <em>(§5 — for runs short relative to the dense model's training; OLMoE's from-scratch MoE overtook the upcycled one after about 600B tokens.)</em></li>
+<li>Name four numbers you would plot per MoE layer during training. <em>(§6 — load per expert, max violation, dead experts, router logit size or z-loss; optionally the flip rate against a float64 copy.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Selective precision and the reduced initialisation: <a href="https://arxiv.org/abs/2101.03961">Switch Transformers</a>. Router z-loss, the stability table, float32 insufficient: <a href="https://arxiv.org/abs/2202.08906">ST-MoE</a>. FP8 training and what stayed in higher precision (§3.3): <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a>. MXFP4 experts: <a href="https://arxiv.org/abs/2508.10925">gpt-oss model card</a> and the <a href="https://huggingface.co/openai/gpt-oss-120b/blob/main/config.json">released config</a> (<code>modules_to_not_convert</code>). MuonClip: <a href="https://arxiv.org/abs/2507.20534">Kimi K2</a>. FP32 router recommendation: <a href="https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/README.md">Megatron-Core MoE README</a>. Upcycling: <a href="https://arxiv.org/abs/2212.05055">Sparse Upcycling</a>; the counter-result, z-loss cost and dead experts: <a href="https://arxiv.org/abs/2409.02060">OLMoE</a>. MaxVio: <a href="https://arxiv.org/abs/2408.15664">Auxiliary-Loss-Free Load Balancing</a>.
+</div>
+
+<footer class="lesson-nav"><a href="10_hiding_the_all_to_all.html"><span class="dir">Previous</span><span class="ttl">10 · Hiding the all-to-all</span></a><a class="next" href="12_serving_moe.html"><span class="dir">Next</span><span class="ttl">12 · Serving MoE</span></a></footer>
+</main>
+
+<script src="moe_lab.js"></script>
+<script>
+(function () {
+  var cv = document.getElementById('w11-canvas');
+  if (!cv || !window.MOE) return;
+  /* core:begin */
+  var f32 = new Float32Array(1), i32 = new Int32Array(f32.buffer);
+  var KEEP = { bf16: 7, fp16: 10, fp32: 23 };            // stored mantissa bits (fp16 emulated: exact inside its normal range)
+  function roundTo(x, keep) {                             // float64 -> float32 -> keep bits, round half to even
+    f32[0] = x; if (keep >= 23) return f32[0];
+    var drop = 23 - keep, half = 1 << (drop - 1), u = i32[0], rem = u & ((half << 1) - 1);
+    u -= rem;
+    if (rem > half || (rem === half && (u >> drop) & 1)) u += half << 1;
+    i32[0] = u; return f32[0];
+  }
+  var T = 4096, SS = [], ES = [16, 32, 64, 128, 256];
+  for (var i = -2; i <= 6; i++) SS.push(Math.pow(2, i));         // logit size 0.25, 0.5, 1, ... 64
+  function makeLogits(E) {                                 // z[t][e] = s*m[t] + g[t][e]
+    var r = MOE.rng(1100 + E), m = new Float64Array(T), g = new Float64Array(T * E);
+    for (var t = 0; t < T; t++) { m[t] = 1 + 0.25 * MOE.gauss(r); for (var e = 0; e < E; e++) g[t * E + e] = MOE.gauss(r); }
+    return { E: E, m: m, g: g };
+  }
+  function refSets(Wd, k) {                                // exact top-k: depends on g only (m is shared by all experts)
+    var E = Wd.E, inS = new Uint8Array(T * E), gap = new Float64Array(T), kth = new Float64Array(T);
+    for (var t = 0; t < T; t++) {
+      var o = t * E, top = [];                             // the k+1 largest, kept sorted
+      for (var e = 0; e < E; e++) {
+        var v = Wd.g[o + e];
+        if (top.length <= k || v > Wd.g[o + top[k]]) {
+          var j = Math.min(top.length, k); while (j > 0 && Wd.g[o + top[j - 1]] < v) j--;
+          top.splice(j, 0, e); if (top.length > k + 1) top.pop();
+        }
+      }
+      for (var j2 = 0; j2 < k; j2++) inS[o + top[j2]] = 1;
+      kth[t] = Wd.g[o + top[k - 1]]; gap[t] = kth[t] - Wd.g[o + top[k]];
+    }
+    return { inS: inS, gap: gap, kth: kth };
+  }
+  function flipFrac(Wd, ref, s, keep) {                    // share of tokens whose top-k set changes after rounding
+    var E = Wd.E, n = 0;
+    for (var t = 0; t < T; t++) {
+      var o = t * E, lo = Infinity, loI = -1, hi = -Infinity, hiI = E, base = s * Wd.m[t];
+      for (var e = 0; e < E; e++) {
+        var v = roundTo(base + Wd.g[o + e], keep);
+        if (ref.inS[o + e]) { if (v < lo || (v === lo && e > loI)) { lo = v; loI = e; } }
+        else if (v > hi || (v === hi && e < hiI)) { hi = v; hiI = e; }
+      }
+      if (lo < hi || (lo === hi && loI > hiI)) n++;       // an outsider now beats an insider (ties: lower index wins)
+    }
+    return n / T;
+  }
+  function median(a) { var b = Array.prototype.slice.call(a).sort(function (x, y) { return x - y; }); return b[b.length >> 1]; }
+  function spacing(x, keep) { return Math.pow(2, Math.floor(Math.log2(Math.abs(x))) - keep); }
+  function boundaryLogit(Wd, ref, s) { var b = new Float64Array(T); for (var t = 0; t < T; t++) b[t] = s * Wd.m[t] + ref.kth[t]; return median(b); }
+  /* core:end */
+  var worlds = {}, curves = {};
+  function $(id) { return document.getElementById(id); }
+  function curve(E, k) {
+    var key = E + ':' + k;
+    if (!curves[key]) {
+      if (!worlds[E]) worlds[E] = makeLogits(E);
+      var W = worlds[E], R = refSets(W, k), c = { W: W, R: R, gap: median(R.gap), bf16: [], fp16: [], fp32: [] };
+      SS.forEach(function (s) { ['bf16', 'fp16', 'fp32'].forEach(function (p) { c[p].push(flipFrac(W, R, s, KEEP[p])); }); });
+      curves[key] = c;
+    }
+    return curves[key];
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 330;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function pct(x) { return (100 * x).toFixed(x < 0.01 ? 2 : 1) + '%'; }
+  function draw(c, si, prec) {
+    var o = fit(), g = o.g, w = o.w, h = o.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#6d4aff'), cyan = css('--cyan', '#0891b2'), green = css('--green', '#15935a');
+    var col = { bf16: acc, fp16: cyan, fp32: green }, name = { bf16: 'bfloat16', fp16: 'float16', fp32: 'float32' };
+    g.clearRect(0, 0, w, h);
+    var L = 54, T0 = 18, PW = w - L - 20, PH = h - 62;
+    function X(i) { return L + i * PW / (SS.length - 1); }
+    function Y(v) { return T0 + PH - v * PH; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(L, T0); g.lineTo(L, T0 + PH); g.lineTo(L + PW, T0 + PH); g.stroke();
+    g.font = '12px sans-serif'; g.fillStyle = mute; g.textAlign = 'right';
+    [0, 0.25, 0.5, 0.75, 1].forEach(function (v) { g.fillText((v * 100) + '%', L - 6, Y(v) + 4); g.globalAlpha = 0.15; g.beginPath(); g.moveTo(L, Y(v)); g.lineTo(L + PW, Y(v)); g.stroke(); g.globalAlpha = 1; });
+    g.textAlign = 'center';
+    SS.forEach(function (s, i) { g.fillText(s < 1 ? String(s) : String(s), X(i), T0 + PH + 16); });
+    g.fillText('logit size s (log scale)', L + PW / 2, T0 + PH + 34);
+    g.save(); g.translate(14, T0 + PH / 2); g.rotate(-Math.PI / 2); g.fillText('tokens whose top-k changed', 0, 0); g.restore();
+    g.strokeStyle = mute; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(X(si), T0); g.lineTo(X(si), T0 + PH); g.stroke(); g.setLineDash([]);
+    ['fp32', 'fp16', 'bf16'].forEach(function (p) {
+      g.strokeStyle = col[p]; g.lineWidth = p === prec ? 2.5 : 1.2; g.globalAlpha = p === prec ? 1 : 0.55;
+      g.beginPath(); c[p].forEach(function (v, i) { if (i) g.lineTo(X(i), Y(v)); else g.moveTo(X(i), Y(v)); }); g.stroke();
+      g.globalAlpha = 1; g.fillStyle = col[p]; g.textAlign = 'left';
+      var last = c[p][SS.length - 1]; g.fillText(name[p], L + PW - 64, Math.min(Y(last) - 6, T0 + PH - 6) - (p === 'fp32' ? 0 : 0));
+    });
+    g.fillStyle = ink; g.beginPath(); g.arc(X(si), Y(c[prec][si]), 6, 0, 2 * Math.PI); g.fill();
+    g.textAlign = 'left'; g.fillText(pct(c[prec][si]), Math.min(X(si) + 10, L + PW - 50), Y(c[prec][si]) - 8);
+  }
+  function update() {
+    var si = +$('w11-s').value, E = ES[+$('w11-e').value], k = +$('w11-k').value, prec = $('w11-p').value, s = SS[si];
+    $('w11-s-v').textContent = String(s);
+    $('w11-e-v').textContent = String(E); $('w11-k-v').textContent = String(k);
+    var c = curve(E, k), z = boundaryLogit(c.W, c.R, s), st = spacing(z, KEEP[prec]);
+    $('w11-f').textContent = pct(c[prec][si]);
+    $('w11-z').textContent = z.toFixed(2);
+    $('w11-st').textContent = st < 1e-4 ? st.toExponential(1) : String(+st.toPrecision(3));
+    $('w11-g').textContent = c.gap.toFixed(3);
+    $('w11-r').textContent = (st / c.gap < 0.001 ? (st / c.gap).toExponential(1) : (st / c.gap).toFixed(2));
+    draw(c, si, prec);
+  }
+  function label() { $('w11-e-v').textContent = String(ES[+$('w11-e').value]); $('w11-k-v').textContent = $('w11-k').value; }
+  $('w11-s').addEventListener('input', update);
+  $('w11-e').addEventListener('input', label); $('w11-e').addEventListener('change', update);
+  $('w11-k').addEventListener('input', label); $('w11-k').addEventListener('change', update);
+  $('w11-p').addEventListener('change', update);
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

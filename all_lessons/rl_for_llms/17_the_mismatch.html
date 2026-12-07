@@ -1,0 +1,311 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="RL for LLMs lesson 17: the rollout engine and the trainer compute different probabilities for the same tokens even with identical weights. Measure the gap, see why recomputing log-probs does not remove it, and correct it with truncated importance sampling, an FP32 LM head, batch-invariant kernels and, for MoE, routing replay.">
+<title>17 · The training–inference mismatch | RL for LLMs, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">RL for LLMs</a><span class="crumb">/</span><span class="crumb">17 · The training–inference mismatch</span><span class="step-pill">lesson 17 / 20</span></div></header>
+<main>
+
+<h1>The training–inference mismatch</h1>
+<p class="subtitle">Lesson 16 bounded how old the sampling policy may be. Set that bound to zero and a gap remains: the rollout engine and the trainer hold the same weights, run them through different kernels at different precisions in different batches, and return different probabilities for the same token. The gap is not a rounding error at the fourth decimal; in one published run a single token's probability differed by 1.0 between the two engines. This lesson measures the gap, shows that recomputing log-probs in the trainer leaves the gradient biased, and builds the four fixes now in use.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>"On-policy" is a claim about which distribution the samples came from. In an RL system the samples come from the rollout engine, and the gradient is computed with the trainer. Those are two implementations of one policy, and they disagree. Every policy-gradient estimator in this track is an expectation under the policy being trained; when the samples come from a slightly different one, the estimator needs the same correction lesson 4 used for reused batches and lesson 16 used for stale ones: an importance weight. The other fixes make the weight closer to 1 (higher precision where it matters, kernels whose numbers do not depend on the batch) or remove a discrete source of disagreement (routing replay in mixture-of-experts models).</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 16</b>Even with no staleness, the sampler and the trainer compute different probabilities for the same tokens.</span>
+  <span class="this"><b>This step</b>Measure the mismatch (kernels, precision, batch-dependent numerics; for MoE, different expert choices), correct it with truncated importance sampling, and for MoE replay the rollout's routing.</span>
+  <span><b>Forces 18</b>Real tasks are not one answer but many turns with tools, where an episode is a conversation with an environment.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Name the three probabilities an RL step really has, not two. (2) List where the sampler and trainer diverge, numeric and categorical. (3) Measure it: the published numbers, and a seeded two-engine toy that shows why a small average hides a large maximum. (4) Derive the bias that remains after the trainer recomputes log-probs, and why the PPO clip is the wrong tool for it. (5) The fixes: truncated importance sampling, an FP32 LM head, batch-invariant kernels, routing replay. (6) The trainer's log-prob pass itself: what it costs in memory and how fused, chunked kernels pay for it.
+</div>
+
+<h2>1 · Three probabilities, not two</h2>
+
+<p>Lesson 4 wrote the PPO ratio as <span class="math">π<sub>θ</sub>(y<sub>t</sub>) ÷ π<sub>old</sub>(y<sub>t</sub>)</span>, the policy being trained over the policy that sampled. In a running system "the policy that sampled" exists twice. For every generated token there are three log-probabilities:</p>
+
+<table>
+<tr><th>symbol</th><th>computed by</th><th>when</th><th>what it is for</th></tr>
+<tr><td><span class="math">π<sub>rollout</sub>(y<sub>t</sub>)</span></td><td>the inference engine (vLLM, SGLang), with its kernels, its batch and its precision</td><td>at sampling time</td><td>the distribution the token was <em>actually drawn from</em></td></tr>
+<tr><td><span class="math">π<sub>old</sub>(y<sub>t</sub>)</span></td><td>the trainer (FSDP, Megatron), same weights, recomputed</td><td>before the first update on this batch</td><td>the anchor for the PPO ratio and clip</td></tr>
+<tr><td><span class="math">π<sub>θ</sub>(y<sub>t</sub>)</span></td><td>the trainer, current weights</td><td>at every update</td><td>the thing the gradient moves</td></tr>
+</table>
+
+<p>With identical weights and no staleness, <span class="math">π<sub>old</sub></span> and <span class="math">π<sub>rollout</sub></span> should be equal. They are not, and the difference has a name in the literature: the rollout–training mismatch, the title of Yao and colleagues' workshop paper. They showed that even with identical weights vLLM and FSDP give different token probabilities, so samples that the algorithm treats as on-policy are in fact slightly off-policy.</p>
+
+<h2>2 · Where the two engines diverge</h2>
+
+<p>Floating-point addition is not associative: <span class="math">(a + b) + c</span> and <span class="math">a + (b + c)</span> round differently. Two programs that compute the same mathematical function in a different order, tile or precision return different bits. A 32-layer forward pass compounds that through thousands of reductions. The sources, roughly in order of how often they bite:</p>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">kernels</div><div class="v">Different code, same math</div><div class="s">The inference engine uses paged-attention and decode-shaped matmul kernels; the trainer uses kernels built for long packed sequences and a backward pass. Reduction orders differ, so the hidden states differ in their last bits, and the differences grow with depth.</div></div>
+<div class="topic-card"><div class="k">precision</div><div class="v">Where bits are dropped</div><div class="s">Both engines usually run BF16, which keeps 8 significant bits. The LM head turns a hidden state into logits as large as 10–30; at that size one BF16 step is 0.06–0.125 in logit, and a logit error is a log-prob error. Lower-precision rollouts (FP8, INT8 weights or KV cache) widen the gap further.</div></div>
+<div class="topic-card"><div class="k">batch</div><div class="v">Your numbers depend on your neighbours</div><div class="s">Many kernels pick a different tiling or split-reduction for a different batch size. The same request decoded next to 3 others or next to 300 gets different bits. Thinking Machines showed this lack of batch invariance, not GPU atomics, is the main reason inference is not reproducible at temperature 0.</div></div>
+<div class="topic-card"><div class="k">routing</div><div class="v">MoE turns bits into choices</div><div class="s">In a mixture-of-experts model a last-bit difference in a router logit can change which experts a token visits. Then the two engines compute different sparse networks, not the same one with noise. Covered in depth in MoE lesson 13.</div></div>
+</div>
+
+<p>Some mismatches are not numeric at all, and they are worse because they are systematic. They are engineering checks rather than research results, and every framework has met them:</p>
+<ul>
+<li><strong>Temperature.</strong> The sampler draws from <span class="math">softmax(z / T)</span>. If it reports that log-prob and the trainer recomputes <span class="math">log softmax(z)</span> at temperature 1, the ratio is biased for every token, more for tokens far from the mode. The trainer must divide the logits by the same <span class="math">T</span>.</li>
+<li><strong>Tokens, not text.</strong> If the rollout's text is decoded and re-tokenized for training, a different BOS, whitespace or merge produces different token IDs: the trainer scores tokens nobody sampled. Keep the sampler's token IDs end to end.</li>
+<li><strong>The end of the answer.</strong> The engine may or may not include the EOS or stop string in what it returns. The trainer has to rebuild exactly the sampled sequence and mask exactly the same positions, or the last token's ratio drifts and phantom tokens past EOS get gradient.</li>
+</ul>
+
+<h2>3 · How large it is</h2>
+
+<p>The old rule of thumb was "about 10<sup>−4</sup> in log-prob, harmless". The measurements say otherwise.</p>
+
+<table>
+<tr><th>measurement</th><th>what was found</th></tr>
+<tr><td>Yao et al., vLLM sampler vs FSDP trainer, DAPO on a 32B model</td><td>the largest per-token probability difference between the engines reached <strong>1.0</strong>: a token one engine treated as certain, the other as impossible</td></tr>
+<tr><td>MiniMax-M1 (lightning attention, 456B MoE)</td><td>the correlation between training and inference token probabilities was only about 0.9x; moving the LM head to FP32 raised it from 0.987 to 0.997</td></tr>
+<tr><td>Thinking Machines, Qwen3-235B, 1,000 samples at temperature 0</td><td><strong>80 unique completions</strong>; the first divergence at token 103, which they traced to batch-dependent kernels</td></tr>
+<tr><td>R3 (rollout routing replay), Qwen3-30B-A3B MoE vs Qwen3-8B dense, SGLang vs Megatron</td><td>training–inference KL of about 1.5 × 10<sup>−3</sup> for the MoE against 6.4 × 10<sup>−4</sup> for the dense model</td></tr>
+</table>
+
+<p>The pattern behind these numbers is that the <em>average</em> gap is small and the <em>maximum</em> is not. Most tokens sit at high-confidence positions, where a tiny logit error barely moves a probability near 1. A few sit at forks, where two or three continuations are close, and there the same error moves a lot of probability. Over a long answer, an RL batch contains many forks. The widget shows this with a seeded toy: 4,096 sampled positions over a 32-token vocabulary, each engine adding its own error to shared logits. The error size varies across positions (most small, a few large), because in a real network the accumulated error is uneven too. All its numbers are illustrative; they show the shape, not a measurement.</p>
+
+<div class="widget" id="w17">
+  <div class="title">Two engines, one set of weights</div>
+  <div class="hint">Both engines start from the same logits. Each adds its own kernel error of typical size ε (scaled per position, so a few positions get much more), and with a BF16 LM head each also rounds its logits at BF16 precision in its own way. Left: every sampled token, the sampler's probability (x) against the trainer's (y); on the diagonal they agree. Right: the per-token log-ratio log(π<sub>trainer</sub> ÷ π<sub>rollout</sub>), counts on a log scale, with the PPO clip band [0.8, 1.28] and the truncation cap C = 2. Batch-invariant kernels make both engines run identical arithmetic.</div>
+  <div class="controls">
+    <label class="inline">kernel error ε <input type="range" id="w17-e" min="0" max="7" step="1" value="4"> <span class="val" id="w17-e-v">0.02</span></label>
+    <label class="inline">LM head <select id="w17-h"><option value="bf16" selected>BF16</option><option value="fp32">FP32</option></select></label>
+    <label class="inline">kernels <select id="w17-k"><option value="dep" selected>batch-dependent</option><option value="inv">batch-invariant</option></select></label>
+  </div>
+  <canvas id="w17-canvas" style="height:330px" aria-label="Scatter of sampler versus trainer token probabilities, and a histogram of per-token log-ratios with the clip band and truncation cap"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">KL(sampler ‖ trainer)</div><div class="v" id="w17-kl">—</div></div>
+    <div class="metric"><div class="k">mean |log-ratio|</div><div class="v" id="w17-mean">—</div></div>
+    <div class="metric"><div class="k">largest |Δp| on a sampled token</div><div class="v" id="w17-max">—</div></div>
+    <div class="metric"><div class="k">tokens outside [0.8, 1.28]</div><div class="v" id="w17-clip">—</div></div>
+    <div class="metric"><div class="k">tokens with ratio &gt; C = 2</div><div class="v" id="w17-tr">—</div></div>
+    <div class="metric"><div class="k">gradient error, recompute only</div><div class="v" id="w17-bn">—</div></div>
+    <div class="metric"><div class="k">gradient error, with TIS (C = 2)</div><div class="v" id="w17-bt">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// each engine: shared logits z, plus its own kernel error, plus its own BF16 rounding of the head
+zt[v] = z[v] + eps * noiseT[t][v];   zs[v] = z[v] + eps * (invariant ? noiseT[t][v] : noiseS[t][v]);
+if (head === 'bf16') { zt[v] += 0.5 * ulp(zt[v]) * roundT[t][v];  zs[v] += 0.5 * ulp(zs[v]) * (invariant ? roundT[t][v] : roundS[t][v]); }
+var pt = softmax(zt), ps = softmax(zs);
+var y = sampleFrom(ps, u[t]);                       // the token is drawn by the ROLLOUT engine
+var logRatio = Math.log(pt[y]) - Math.log(ps[y]);   // trainer over rollout
+// expected gradient (w.r.t. the trainer's logits) of E[f(y)] under three estimators
+for (v = 0; v &lt; V; v++) {
+  gTrue[v] = pt[v] * f[v] - pt[v] * sum_w(pt[w] * f[w]);                       // what on-policy would give
+  gRecompute[v] = ps[v] * f[v] - pt[v] * sum_w(ps[w] * f[w]);                  // samples from ps, log-probs from pt
+  var c = Math.min(pt[v] / ps[v], C);
+  gTIS[v] = ps[v] * c * f[v] - pt[v] * sum_w(ps[w] * min(pt[w]/ps[w], C) * f[w]); // truncated importance weight
+}
+error = norm(gEstimator - gTrue) / norm(gTrue);    // summed over all 4,096 positions</code></pre>
+  </details>
+</div>
+
+<p>At the default settings (ε = 0.02, BF16 head, batch-dependent kernels) the KL between the engines is 1.7 × 10<sup>−3</sup>, the same order as the published measurements, and the mean |log-ratio| is 0.026. Yet the largest probability gap on a sampled token is 0.20, and 0.95% of tokens already have a ratio outside the clip band before any update. Push ε to 0.1 and the largest gap reaches 0.92 while the mean is still 0.11: a handful of fork tokens carry the damage. Set ε to 0 and the BF16 head alone leaves a floor (KL 2.5 × 10<sup>−4</sup>, largest gap 0.089); switch the head to FP32 and that floor disappears. Choose batch-invariant kernels and every number is exactly zero, because the two engines now perform the same arithmetic.</p>
+
+<h2>4 · What recomputing log-probs does not fix</h2>
+
+<p>The first response most frameworks had was to ignore the sampler's log-probs and recompute them in the trainer, so <span class="math">π<sub>old</sub></span> comes from the same code as <span class="math">π<sub>θ</sub></span>. That makes the PPO ratio consistent: at the first update it is exactly 1 for every token. It does not change where the tokens came from. Write the gradient the algorithm wants and the one it gets:</p>
+
+<p class="math block">wanted:  Σ<sub>y</sub> π<sub>old</sub>(y) · A(y) · ∇ log π<sub>θ</sub>(y)<br>gets:  Σ<sub>y</sub> π<sub>rollout</sub>(y) · A(y) · ∇ log π<sub>θ</sub>(y)<br>bias = Σ<sub>y</sub> (π<sub>rollout</sub>(y) − π<sub>old</sub>(y)) · A(y) · ∇ log π<sub>θ</sub>(y)</p>
+
+<p>The bias is zero only if the two distributions are equal. Recompute moved the mismatch out of the ratio, where it was at least visible, into the sampling distribution, where nothing sees it. In the widget, "gradient error, recompute only" measures exactly this term against the true on-policy gradient, summed over all positions: 7.0% of the gradient's size at the defaults, 31% at ε = 0.1. The error is not random noise that averages out over steps. It is a fixed tilt toward whatever the sampler over-samples, applied at every step of a run of thousands.</p>
+
+<p>The opposite shortcut, using the sampler's log-probs as <span class="math">π<sub>old</sub></span>, does put the mismatch into the ratio. But then PPO's clip treats it as if the policy had already moved. A token whose ratio starts outside [1 − ε<sub>low</sub>, 1 + ε<sub>high</sub>] has its gradient zeroed (on the side the clip binds), for reasons unrelated to learning. In the widget that is the "tokens outside [0.8, 1.28]" readout, using DAPO's band. The two corrections are different jobs: the clip bounds how far the trainer moves from <span class="math">π<sub>old</sub></span>; something else has to account for the distance between <span class="math">π<sub>old</sub></span> and the sampler.</p>
+
+<div class="callout bad"><div class="label">How it shows up</div>Thinking Machines ran RL with a sampler and trainer that were numerically different and no importance weighting: reward collapsed around step 318. With importance weighting the KL between sampler and trainer stayed near 0.001 and training was stable; with a bitwise-identical sampler and trainer the KL was exactly 0. The symptoms practitioners report are consistent with this: a ratio histogram that is not centred on 1, a clip fraction that creeps up, reward that falls right after a change of inference engine or precision. Log the histogram of <span class="math">log π<sub>old</sub> − log π<sub>rollout</sub></span> every step, not just its mean.</div>
+
+<h2>5 · The fixes</h2>
+
+<h3>Truncated importance sampling</h3>
+
+<p>Lesson 16 met this tool for stale samples; here it corrects the engines. The textbook fix for sampling from the wrong distribution is to reweight: multiply each token's term by <span class="math">π<sub>old</sub>(y) ÷ π<sub>rollout</sub>(y)</span>. In expectation that turns the "gets" line back into the "wanted" line exactly. The trouble is variance: a token the sampler gave probability 0.01 and the trainer 0.5 gets weight 50, and one such token can dominate a batch. Truncated importance sampling (TIS) caps the weight:</p>
+
+<p class="math block">w<sub>t</sub> = min( π<sub>old</sub>(y<sub>t</sub>) ÷ π<sub>rollout</sub>(y<sub>t</sub>), C ),   loss<sub>t</sub> = sg(w<sub>t</sub>) · PPO-clip( π<sub>θ</sub>(y<sub>t</sub>) ÷ π<sub>old</sub>(y<sub>t</sub>), A<sub>t</sub> )</p>
+
+<p>The weight is a constant (stop-gradient, <span class="math">sg</span>) that sits outside the clipped ratio, so each correction does its own job: the clip governs the update, the weight governs the sampling gap. Truncation buys bounded variance at the price of a little bias, and only on tokens with <span class="math">w &gt; C</span>. In the widget, TIS cuts the gradient error from 7.0% to 0.59% at the defaults, while only 0.024% of tokens hit the cap. With TIS, Yao and colleagues found that 8-bit (INT8 or FP8) rollouts matched BF16 rollouts, so the fix also unlocks cheaper sampling.</p>
+
+<p>In verl this is called rollout correction: <span class="math">ρ<sub>t</sub> = π<sub>old</sub> ÷ π<sub>rollout</sub></span>, capped at a threshold whose default is 2.0, with no lower bound. Sequence-level variants (one weight per answer, as GSPO does for its ratio in lesson 6) and masking variants (drop tokens whose weight is extreme instead of capping) exist. It has one hard requirement: the rollout engine must return the log-probs of the tokens it sampled, computed on the distribution it actually sampled from.</p>
+
+<p>In lesson 16's notation, <span class="math">π<sub>old</sub></span> here plays the role of the proximal policy and <span class="math">π<sub>rollout</sub></span> is the behaviour policy as the engine reported it, so the decoupled objective and this correction are one formula, with the weight truncated at C. With an asynchronous pipeline the sampler is both versions behind and a different implementation; the weight <span class="math">π<sub>old</sub> ÷ π<sub>rollout</sub></span> absorbs both gaps, as long as the rollout log-probs are the engine's own, recorded at sampling time.</p>
+
+<h3>An FP32 LM head</h3>
+
+<p>MiniMax moved its LM head to FP32, raising the train–inference probability correlation from 0.987 to 0.997. The logic is visible in the widget: the head is the last operation before the softmax and produces the largest numbers in the network, so its BF16 step is the coarsest. Its cost is small (one matmul of hidden size × vocabulary per token). It narrows the gap; it does not close it, because the kernel differences upstream remain.</p>
+
+<h3>Batch-invariant kernels</h3>
+
+<p>The way to close the gap is to make the two engines run the same arithmetic. Thinking Machines wrote batch-invariant kernels for RMSNorm, matmul and attention, so a request's numbers no longer depend on what else is in the batch, and ran sampler and trainer with matching kernels: the KL between them was exactly 0, which they called true on-policy RL. It costs speed. On Qwen3-8B their default inference took 26 s, a naive deterministic version 55 s, and an improved deterministic version 42 s, so 1.6 times the default. verl has since announced a zero-mismatch rollout built on batch-invariant kernels. Whether 1.6× slower sampling beats TIS on fast but mismatched sampling depends on how much of the step is rollout (lesson 15) and how sensitive the run is.</p>
+
+<h3>For mixture-of-experts models: replay the routing</h3>
+
+<p>In an MoE the gap has a discrete part: a router logit that differs in its last bits can send the token to a different expert in each engine, and depth multiplies the chances. Then no importance weight is small, because the two engines computed different networks. Rollout Routing Replay (R3) records the experts the inference engine chose for every token and layer and makes the training forward pass use them, while still computing the gate values from the trainer's own logits so the router keeps its gradient. R3 reports the training–inference KL falling from about 1.5 × 10<sup>−3</sup> to 7.5 × 10<sup>−4</sup>, a slowdown of about 3.45%, and an average score rising from 66.76 with GSPO alone to 69.00 with GSPO plus R3; it combines with TIS. GSPO's sequence-level ratio (lesson 6) attacks the same noise from the other side by averaging it over a whole answer. The full derivation, with a two-engine MoE simulation, is <a href="../moe/13_moe_meets_rl.html">MoE lesson 13</a>; it is not repeated here.</p>
+
+<table>
+<tr><th>fix</th><th>what it changes</th><th>what it costs</th><th>what it leaves</th></tr>
+<tr><td>recompute log-probs in the trainer</td><td>makes the PPO ratio consistent</td><td>one extra trainer forward per batch</td><td>the whole sampling bias</td></tr>
+<tr><td>TIS / rollout correction (cap C, verl default 2.0)</td><td>reweights samples to the trainer's distribution</td><td>rollout log-probs must be returned; a little bias above C</td><td>bias on tokens above the cap</td></tr>
+<tr><td>FP32 LM head</td><td>removes the coarsest rounding</td><td>one higher-precision matmul per token</td><td>upstream kernel differences</td></tr>
+<tr><td>batch-invariant kernels in both engines</td><td>identical arithmetic: KL = 0</td><td>slower kernels (26 s → 42 s in one benchmark)</td><td>nothing, while both engines stay matched</td></tr>
+<tr><td>routing replay (MoE)</td><td>same experts in both engines</td><td>record and ship the routing; ~3.45% slower in R3</td><td>the dense part of the mismatch (use TIS too)</td></tr>
+</table>
+
+<h2>6 · The trainer's log-prob pass, and the kernels around it</h2>
+
+<p>Every fix above needs <span class="math">log π<sub>old</sub></span> for every rollout token, and the trainer computes it with a forward pass over the finished trajectories: logits, a log-softmax over the vocabulary, a gather of the sampled token. A training step costs about 6N FLOPs per token (forward plus backward) and the extra forward about 2N, so recomputing adds about a third of the trainer's compute, though not of the whole step, since rollout dominates it (lesson 15). Two kernel problems live in this pass and in the loss that follows it.</p>
+
+<p><strong>The logits tensor is the largest thing in the trainer.</strong> Pack 32,768 tokens into a micro-batch with a 131,072-entry vocabulary: the logits alone are 32,768 × 131,072 × 2 bytes = 8.6 GB in BF16, and an FP32 softmax of them another 17.2 GB, before any backward pass. A log-prob needs only one number per token, so materialising the whole tensor is waste. A chunked kernel walks the vocabulary in slices, keeps a running maximum and sum for the log-sum-exp (the same online-softmax trick FlashAttention uses), and picks out the sampled token's logit on the way. With 4,096-entry slices the live logits are 268 MB, 32 times less. The same idea, fused with the LM head's matmul, is the fused linear cross-entropy in LinkedIn's Liger Kernel; Megatron splits the vocabulary across tensor-parallel ranks instead. Where the head runs in FP32 (section 5), these kernels are also where that precision lives.</p>
+
+<p><strong>The loss is a handful of per-token tensors.</strong> For each token: <span class="math">log π<sub>θ</sub></span>, <span class="math">log π<sub>old</sub></span>, <span class="math">log π<sub>rollout</sub></span>, <span class="math">log π<sub>ref</sub></span> (if a KL term is used), the advantage, and a mask. A fused kernel computes the ratio <span class="math">exp(log π<sub>θ</sub> − log π<sub>old</sub>)</span>, the clip, the truncated weight, the KL estimator and the masked reduction in one pass, without writing the intermediates to memory. The mask deserves the most care: it must zero prompt tokens and, in the next lesson, every token the environment wrote, before any normalisation, and it must match the sampler's tokens exactly, or the off-by-one moves gradient onto the wrong positions. Packing variable-length trajectories into one sequence with offset tables (varlen attention) saves the padding FLOPs, and every per-token tensor has to follow the same packed layout.</p>
+
+<h2>Where this points next</h2>
+
+<p>The loop is now honest about its own numbers: the sampler and trainer either compute the same thing, or the difference is measured and reweighted, and in an MoE the routing is replayed. Everything so far has assumed the simplest episode: a prompt goes in, one answer comes out, one reward comes back. That is how reasoning RL on math and code works. It is not how a model fixes a bug in a repository, searches the web or uses a terminal. There the model acts, a program answers, the model acts again, and the answer at the end depends on everything in between. Real tasks are not one answer but many turns with tools, where an episode is a conversation with an environment. Lesson 18 extends the loop to those episodes and finds that the environment's words must not be trained on.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+An RL step has three log-probabilities per token: <strong>rollout</strong> (what the token was drawn from), <strong>old</strong> (the trainer's recompute) and <strong>θ</strong> (what moves). Different kernels, precision and batches make rollout ≠ old even with identical weights; the gap is small on average and large at fork tokens (one measured maximum: a probability difference of 1.0). <strong>Recomputing log-probs fixes the ratio, not the sampling bias.</strong> Correct it with a truncated importance weight <span class="math">min(π<sub>old</sub> ÷ π<sub>rollout</sub>, C)</span> (verl default C = 2.0) outside the clip; shrink it with an FP32 LM head; close it with batch-invariant kernels (KL = 0, at 1.6× the inference time in one benchmark); and in an MoE replay the rollout's routing (R3: KL 1.5 × 10<sup>−3</sup> → 7.5 × 10<sup>−4</sup>).
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Same weights in vLLM and in the trainer: why do the token probabilities differ? <em>(§2 — different kernels and reduction orders, BF16 rounding at the LM head, and batch-dependent tiling; in an MoE, different expert choices.)</em></li>
+<li>Is the mismatch about 10<sup>−4</sup> in log-prob? <em>(§3 — not as a rule: one measurement found a per-token probability gap of 1.0; the mean is small, the maximum at fork tokens is not.)</em></li>
+<li>The trainer recomputes log-probs. Why is the gradient still biased? <em>(§4 — the ratio becomes consistent, but samples still come from π<sub>rollout</sub>; bias = Σ (π<sub>rollout</sub> − π<sub>old</sub>) · A · ∇ log π<sub>θ</sub>.)</em></li>
+<li>Write the TIS-corrected PPO loss and say why the weight sits outside the clip. <em>(§5 — sg(min(π<sub>old</sub>/π<sub>rollout</sub>, C)) · PPO-clip(π<sub>θ</sub>/π<sub>old</sub>, A); the clip bounds the update, the weight corrects the sampling distribution, and mixing them lets the clip zero tokens for numeric reasons.)</em></li>
+<li>What does truncation at C trade? <em>(§5 — bounded variance for a little bias on tokens with weight above C; verl caps at 2.0 with no lower bound.)</em></li>
+<li>How do you get KL exactly zero between sampler and trainer, and what does it cost? <em>(§5 — batch-invariant kernels with matched numerics in both engines; Thinking Machines measured 26 s → 42 s on Qwen3-8B inference.)</em></li>
+<li>Your rewards drop after switching rollouts to FP8. What do you check first? <em>(§3, §5 — the histogram of log π<sub>old</sub> − log π<sub>rollout</sub>; add TIS, which let 8-bit rollouts match BF16 in Yao et al.)</em></li>
+<li>Derive the memory of the logits for 32k packed tokens and a 128k vocabulary, and how a chunked kernel avoids it. <em>(§6 — 32,768 × 131,072 × 2 B = 8.6 GB in BF16; online log-sum-exp over 4,096-entry slices keeps 268 MB live.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+The mismatch and TIS: Yao, Liu, Zhang, Dong, Shang, Gao, <a href="https://fengyao.notion.site/off-policy-rl">"Your Efficient RL Framework Secretly Brings You Off-Policy RL Training"</a> (2025; NeurIPS 2025 Efficient Reasoning workshop as "On the Rollout-Training Mismatch in Modern RL Systems"); verl <a href="https://verl.readthedocs.io/en/latest/algo/rollout_corr.html">rollout correction docs</a>. Batch invariance: Horace He and Thinking Machines Lab, <a href="https://thinkingmachines.ai/blog/defeating-nondeterminism-in-llm-inference/">"Defeating Nondeterminism in LLM Inference"</a> (2025); <a href="https://github.com/volcengine/verl">verl README</a>. FP32 LM head: MiniMax, <a href="https://arxiv.org/abs/2506.13585">MiniMax-M1</a>. Routing replay: Ma et al., <a href="https://arxiv.org/abs/2510.11370">R3</a>; GSPO, <a href="https://arxiv.org/abs/2507.18071">Zheng et al.</a>; the full treatment in <a href="../moe/13_moe_meets_rl.html">MoE lesson 13</a>. Kernels: <a href="https://github.com/linkedin/Liger-Kernel">Liger Kernel</a> (LinkedIn). DAPO's clip band: <a href="https://arxiv.org/abs/2503.14476">Yu et al.</a>
+</div>
+
+<footer class="lesson-nav"><a href="16_going_async.html"><span class="dir">Previous</span><span class="ttl">16 · Going async</span></a><a class="next" href="18_agentic_rl.html"><span class="dir">Next</span><span class="ttl">18 · Agentic RL</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w17-canvas');
+  if (!cv) return;
+  var V = 32, N = 4096, C = 2, EPS = [0, 0.001, 0.003, 0.01, 0.02, 0.03, 0.1, 0.3];
+  function $(id) { return document.getElementById(id); }
+  function rng(seed) { var a = seed >>> 0; return function () { a = (a + 0x6D2B79F5) >>> 0; var t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  function gauss(r) { var u = r() || 1e-12, v = r(); return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); }
+  function ulp(x) { var e = Math.floor(Math.log(Math.abs(x) || 1e-30) / Math.LN2); return Math.pow(2, e - 7); }
+  function softmax(z) { var m = -1e9, i, s = 0, p = new Array(z.length); for (i = 0; i < z.length; i++) if (z[i] > m) m = z[i]; for (i = 0; i < z.length; i++) { p[i] = Math.exp(z[i] - m); s += p[i]; } for (i = 0; i < z.length; i++) p[i] /= s; return p; }
+  // the world: shared logits, per-engine kernel noise (uneven across positions), per-engine rounding noise, a score per token
+  var Wd = (function () {
+    var r = rng(17), Z = [], F = [], NT = [], NS = [], HT = [], HS = [], U = [];
+    for (var t = 0; t < N; t++) {
+      var sc = Math.exp(1.5 + 0.6 * gauss(r)), ht = Math.exp(1.0 * gauss(r));
+      var z = [], f = [], a = [], b = [], c = [], d = [];
+      for (var v = 0; v < V; v++) { z.push(sc * gauss(r)); f.push(gauss(r)); a.push(gauss(r) * ht); b.push(gauss(r) * ht); c.push(gauss(r)); d.push(gauss(r)); }
+      Z.push(z); F.push(f); NT.push(a); NS.push(b); HT.push(c); HS.push(d);
+    }
+    for (t = 0; t < N; t++) U.push(r());
+    return { Z: Z, F: F, NT: NT, NS: NS, HT: HT, HS: HS, U: U };
+  })();
+  var cache = {};
+  function run(eps, head, inv) {
+    var key = eps + '|' + head + '|' + inv;
+    if (cache[key]) return cache[key];
+    var R = { maxdp: 0, sumabs: 0, kl: 0, clip: 0, trunc: 0, pts: [], lrs: [] }, e2t = 0, e2n = 0, e2g = 0;
+    for (var t = 0; t < N; t++) {
+      var z = Wd.Z[t], zt = new Array(V), zs = new Array(V), v;
+      for (v = 0; v < V; v++) {
+        var a = z[v] + eps * Wd.NT[t][v], b = z[v] + eps * (inv ? Wd.NT[t][v] : Wd.NS[t][v]);
+        if (head === 'bf16') { a = a + 0.5 * ulp(a) * Wd.HT[t][v]; b = b + 0.5 * ulp(b) * (inv ? Wd.HT[t][v] : Wd.HS[t][v]); }
+        zt[v] = a; zs[v] = b;
+      }
+      var pt = softmax(zt), ps = softmax(zs), c = 0, y = V - 1;
+      for (v = 0; v < V; v++) { c += ps[v]; if (Wd.U[t] < c) { y = v; break; } }
+      var dp = Math.abs(pt[y] - ps[y]); if (dp > R.maxdp) R.maxdp = dp;
+      var lr = Math.log(pt[y]) - Math.log(ps[y]); R.sumabs += Math.abs(lr); R.lrs.push(lr); R.pts.push(ps[y], pt[y]);
+      var ratio = Math.exp(lr); if (ratio < 0.8 || ratio > 1.28) R.clip++; if (ratio > C) R.trunc++;
+      for (v = 0; v < V; v++) R.kl += ps[v] * (Math.log(ps[v]) - Math.log(pt[v]));
+      var sT = 0, sN = 0, sG = 0, f = Wd.F[t];
+      for (v = 0; v < V; v++) { sT += pt[v] * f[v]; sN += ps[v] * f[v]; sG += ps[v] * Math.min(pt[v] / ps[v], C) * f[v]; }
+      for (v = 0; v < V; v++) {
+        var gt = pt[v] * f[v] - pt[v] * sT, gn = ps[v] * f[v] - pt[v] * sN, gg = ps[v] * Math.min(pt[v] / ps[v], C) * f[v] - pt[v] * sG;
+        e2t += gt * gt; e2n += (gn - gt) * (gn - gt); e2g += (gg - gt) * (gg - gt);
+      }
+    }
+    R.kl /= N; R.mean = R.sumabs / N; R.clip /= N; R.trunc /= N; R.bn = Math.sqrt(e2n / e2t); R.bt = Math.sqrt(e2g / e2t);
+    cache[key] = R; return R;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 330;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : ''; return (v && v.trim()) || fb; }
+  function sci(x) { if (x === 0) return '0'; var e = Math.floor(Math.log(x) / Math.LN10), m = x / Math.pow(10, e); return m.toFixed(1) + '×10^' + e; }
+  function pct(x) { return x === 0 ? '0%' : x < 0.001 ? (100 * x).toFixed(3) + '%' : x < 0.1 ? (100 * x).toFixed(2) + '%' : (100 * x).toFixed(1) + '%'; }
+  function draw(R) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), bad = css('--bad', '#c0392b');
+    g.clearRect(0, 0, w, h);
+    // left: scatter
+    var L = 46, T = 16, S = Math.min(h - 56, w * 0.45 - 60);
+    g.strokeStyle = mute; g.lineWidth = 1; g.strokeRect(L, T, S, S);
+    g.beginPath(); g.moveTo(L, T + S); g.lineTo(L + S, T); g.stroke();
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'center';
+    g.fillText('rollout probability of the sampled token', L + S / 2, T + S + 30);
+    ['0', '0.5', '1'].forEach(function (s, i) { g.fillText(s, L + i * S / 2, T + S + 14); });
+    g.save(); g.translate(12, T + S / 2); g.rotate(-Math.PI / 2); g.fillText('trainer probability', 0, 0); g.restore();
+    g.textAlign = 'right'; ['0', '0.5', '1'].forEach(function (s, i) { g.fillText(s, L - 4, T + S - i * S / 2 + 4); });
+    for (var i = 0; i < R.pts.length; i += 2) {
+      var x = R.pts[i], y = R.pts[i + 1], far = Math.abs(Math.log(y) - Math.log(x)) > Math.log(1.28);
+      g.fillStyle = far ? bad : acc; g.globalAlpha = far ? 0.9 : 0.35;
+      g.fillRect(L + x * S - 1.2, T + S - y * S - 1.2, 2.4, 2.4);
+    }
+    g.globalAlpha = 1;
+    // right: histogram of log-ratio, log counts
+    var HX = L + S + 50, HW = w - HX - 14, HH = S, lo = -0.8, hi = 0.8, NB = 64, bins = new Array(NB).fill(0);
+    R.lrs.forEach(function (v) { var k = Math.floor((Math.max(lo, Math.min(hi - 1e-9, v)) - lo) / (hi - lo) * NB); bins[k]++; });
+    function X(v) { return HX + (v - lo) / (hi - lo) * HW; }
+    var ymax = Math.log(N + 1) / Math.LN10;
+    function Y(cnt) { return T + HH - (cnt > 0 ? Math.log(cnt + 1) / Math.LN10 / ymax * HH : 0); }
+    g.strokeStyle = mute; g.beginPath(); g.moveTo(HX, T); g.lineTo(HX, T + HH); g.lineTo(HX + HW, T + HH); g.stroke();
+    g.fillStyle = 'rgba(42,111,219,0.10)'; g.fillRect(X(Math.log(0.8)), T, X(Math.log(1.28)) - X(Math.log(0.8)), HH);
+    g.fillStyle = acc;
+    for (var k = 0; k < NB; k++) { var x0 = HX + k * HW / NB; g.fillRect(x0, Y(bins[k]), HW / NB - 1, T + HH - Y(bins[k])); }
+    g.strokeStyle = bad; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(X(Math.log(C)), T); g.lineTo(X(Math.log(C)), T + HH); g.stroke(); g.setLineDash([]);
+    g.fillStyle = bad; g.textAlign = 'right'; g.fillText('cap C = 2', X(Math.log(C)) - 3, T + 12);
+    g.fillStyle = mute; g.textAlign = 'center';
+    [-0.8, -0.4, 0, 0.4, 0.8].forEach(function (v) { g.fillText(String(v), X(v), T + HH + 14); });
+    g.fillText('log(π trainer ÷ π rollout), clip band shaded', HX + HW / 2, T + HH + 30);
+    g.textAlign = 'right'; [1, 10, 100, 1000].forEach(function (n) { g.fillText(String(n), HX - 4, Y(n) + 4); });
+    g.fillStyle = ink; g.textAlign = 'left'; g.fillText('tokens (log scale)', HX + 4, T + 12);
+  }
+  function update() {
+    var eps = EPS[+$('w17-e').value], head = $('w17-h').value, inv = $('w17-k').value === 'inv';
+    var R = run(eps, head, inv);
+    $('w17-e-v').textContent = String(eps);
+    $('w17-kl').textContent = sci(R.kl);
+    $('w17-mean').textContent = R.mean.toFixed(4);
+    $('w17-max').textContent = R.maxdp.toFixed(3);
+    $('w17-clip').textContent = pct(R.clip);
+    $('w17-tr').textContent = pct(R.trunc);
+    $('w17-bn').textContent = pct(R.bn);
+    $('w17-bt').textContent = pct(R.bt);
+    draw(R);
+  }
+  ['w17-e', 'w17-h', 'w17-k'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

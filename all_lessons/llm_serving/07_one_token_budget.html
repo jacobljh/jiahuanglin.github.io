@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 7: a long prefill admitted into a running batch stalls every decode for its whole length. Chunked prefill and one per-step token budget, shared by decodes and prefill chunks, bound the stall and fill the compute that decode leaves idle. This is how the vLLM V1 engine schedules.">
+<title>07 · One token budget | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">07 · One token budget</span><span class="step-pill">lesson 7 / 19</span></div></header>
+<main>
+
+<h1>One token budget</h1>
+<p class="subtitle">Admit an 8,192-token prompt into a batch of 64 decoding requests and, on an H100 serving Llama-3.1-8B, every one of them waits about 0.3 s for its next token while the prompt is prefilled. Yet each of their decode steps left three quarters of the GPU's compute idle. Cut the prompt into chunks, give every step one token budget that decodes and prefill chunks share, and the stall shrinks to one slightly longer step while the idle compute does the prefill.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Prefill and decode are not two kinds of work; they are the same forward pass over different numbers of new tokens. Prefill is compute-bound because it brings many tokens; decode is bandwidth-bound because it brings one. A step that carries both reads the weights once for all of them and fills the compute decode leaves idle. So the scheduler should stop asking "is this a prefill step or a decode step?" and ask only "how many new tokens does each request get this step, within one budget?" The vLLM V1 engine is built on exactly that question.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 06</b>A long prompt joining the batch makes everyone's next token wait for its whole prefill.</span>
+  <span class="this"><b>This step</b>Cut prefills into chunks and give every step a token budget shared by decodes and prefill chunks: no separate phases, decode latency bounded, compute filled.</span>
+  <span><b>Forces 08</b>When the cache is full and a running request needs one more block, something has to give way.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Measure the stall a whole prefill causes. (2) Price a step that mixes decodes with prefill tokens, and find the compute decode leaves free. (3) Chunk the prefill and write the per-step scheduler. (4) Treat the budget as a dial between time-between-tokens and time-to-first-token. (5) Look at the engine that runs this loop, vLLM V1. (6) See what the budget does not decide.
+</div>
+
+<h2>1 · The stall</h2>
+
+<p>Keep lesson 6's setting: Llama-3.1-8B on one H100, 64 requests decoding at 2,048 tokens of context. Each decode step reads about 33 GB (16 GB of weights, the rest cache) and takes 9.92 ms; its matmuls need only 2.22 ms of compute at an assumed 50% of the 989 TFLOPS peak. Now a request arrives with an 8,192-token prompt. Its prefill is about 1.49 × 10<sup>14</sup> FLOPs (2 FLOPs per parameter per token, plus causal attention), roughly 302 ms of a whole GPU.</p>
+
+<p>If the scheduler runs that prefill as a step of its own, the 64 running requests get no token for 302 ms, then one more after the next decode step: a gap of about 312 ms between two of their tokens, 31 times their normal rhythm. A user reading a stream sees it stop. With several long prompts in the queue the stops chain together; the Sarathi-Serve paper (OSDI 2024) measured "generation stalls" of several seconds in the vLLM of 2024, whose scheduler, like Orca's, was "prefill-prioritizing": it admitted new requests and ran their prefills "at the first available opportunity".</p>
+
+<p>The opposite policy, finishing all decodes before admitting the prompt, protects the decoders and starves the newcomer: its time to first token waits for the slowest running request. Neither order is right, because both treat the two kinds of work as phases that must take turns.</p>
+
+<h2>2 · What a mixed step costs</h2>
+
+<p>A step's time is set by whichever resource it exhausts first. Counting FLOPs at an achieved rate and bytes at the HBM bandwidth:</p>
+
+<p class="math block">t<sub>step</sub> ≈ max( FLOPs / (0.5 · 989 TFLOPS),  bytes / 3.35 TB/s )</p>
+
+<p>Prompt tokens added to a decode step cost FLOPs (about 2 per parameter each, plus attention) but almost no extra bytes: the weights are already being read for the decodes, and the chunk's own cache is small. The decode step above is memory-bound at 9.92 ms with only 2.22 ms of compute in it: 78% of the compute is idle, about 3.81 TFLOP of spare work per step, enough for about 237 prompt tokens. Those tokens ride along at almost no cost to the decoders.</p>
+
+<table>
+<tr><th>tokens per step (64 decodes + prefill)</th><th>memory time</th><th>compute time</th><th>step time</th></tr>
+<tr><td>64 + 0 (decode only)</td><td>9.92 ms</td><td>2.22 ms</td><td>9.92 ms</td></tr>
+<tr><td>64 + 192 = 256</td><td>9.93 ms</td><td>8.47 ms</td><td>9.93 ms</td></tr>
+<tr><td>64 + 256 = 320</td><td>9.93 ms</td><td>10.57 ms</td><td>10.57 ms</td></tr>
+<tr><td>64 + 448 = 512</td><td>9.94 ms</td><td>16.87 ms</td><td>16.87 ms</td></tr>
+<tr><td>64 + 1,984 = 2,048</td><td>10.00 ms</td><td>68.74 ms</td><td>68.74 ms</td></tr>
+<tr><td>64 + 8,128 = 8,192</td><td>10.24 ms</td><td>301.22 ms</td><td>301.22 ms</td></tr>
+</table>
+
+<p>Up to about 300 tokens a step, prefill is free; past that, the step becomes compute-bound and grows linearly with the tokens in it. The original Sarathi paper (2023) called the first regime <em>piggybacking</em>: decodes ride on a prefill chunk at up to an order of magnitude lower cost than in decode-only batches. This is a napkin model (it ignores kernel efficiency at small shapes and the time to launch them), but the shape, flat then linear, is the point.</p>
+
+<h2>3 · Chunk the prefill, share one budget</h2>
+
+<p>Chunked prefill splits a prompt into pieces processed in consecutive steps. Nothing about the math changes. A chunk's tokens attend to themselves causally and to every earlier token of the prompt, whose keys and values earlier chunks already wrote into the cache; through the block table (lesson 4) those are just more pages to read. The request keeps its position counter across chunks, so the chunk holding tokens 512–1,023 knows its positions. Blocks are allocated as chunks land, not up front. Only the step that processes the last chunk produces logits worth sampling, and that sample is the first token.</p>
+
+<p>Later chunks cost a little more, because their attention reads the whole prefix so far: with 64 decodes, a 448-token chunk takes 16.87 ms at the start of an 8k prompt and 20.55 ms at its end. And chunking is not free in every case: every chunk step re-reads the 16 GB of weights. With 512-token chunks a lone prompt hides those reads under its compute (16 chunks of an 8k prompt take the same 302 ms as one pass), but with 128-token chunks each step becomes memory-bound and the same prompt alone takes about 318 ms, and the gap widens as chunks shrink.</p>
+
+<p>The scheduler that uses this needs one number, the token budget per step, and one order:</p>
+
+<pre><code>budget = max_num_batched_tokens                 # e.g. 512, or vLLM's default
+plan = {}                                       # request id -&gt; new tokens this step
+for r in running:                               # running requests first (decodes, unfinished chunks)
+    n = min(r.num_tokens - r.num_computed_tokens, budget)   # 1 for a decode
+    if n == 0: continue
+    plan[r.id] = n; budget -= n
+for r in waiting:                               # then admit, with whatever budget is left
+    if budget == 0 or not cache.can_allocate(r): break
+    n = min(r.num_tokens - r.num_computed_tokens, budget)   # a whole short prompt, or a chunk
+    plan[r.id] = n; budget -= n
+run_one_forward(plan)                           # one launch sees decodes and chunks together</code></pre>
+
+<p>Decodes cost one token each and go first, so a running request is never skipped for a newcomer; prefill takes what is left. The Sarathi-Serve paper called this a <em>stall-free</em> schedule: new requests are added "without pausing ongoing decodes", inside a fixed token budget per iteration. The batch the kernels see is one flat list of tokens with per-request offsets, which is why lesson 5's kernels must take ragged batches that mix one-token decodes with chunk-sized queries; the vLLM V1 announcement (January 2025) named FlashAttention-3 as its kernel for such mixed batches.</p>
+
+<div class="widget" id="w07">
+  <div class="title">One prompt arrives: whole prefill vs a shared budget</div>
+  <div class="hint">64 requests are decoding at 2,048 tokens; at time 0 a long prompt arrives. Top: the steps until its first token, each bar as wide as its duration (blue = decode tokens, orange = prefill tokens). Bottom: across all budgets, the worst gap a running request sees and the newcomer's time to first token. Slide the budget and watch one fall as the other rises. Switch to "whole prefill" to see the stall.</div>
+  <div class="controls">
+    <label class="inline">token budget <input type="range" id="w07-b" min="0" max="7" step="1" value="3"> <span class="val" id="w07-b-v">512</span></label>
+    <label class="inline">prompt <input type="range" id="w07-p" min="0" max="5" step="1" value="3"> <span class="val" id="w07-p-v">8192</span></label>
+    <label class="inline">running decodes <input type="range" id="w07-d" min="0" max="192" step="8" value="64"> <span class="val" id="w07-d-v">64</span></label>
+    <label class="inline">schedule <select id="w07-mode"><option value="budget" selected>one token budget (chunked)</option><option value="whole">whole prefill as its own step</option></select></label>
+  </div>
+  <canvas id="w07-canvas" style="height:360px" aria-label="Timeline of steps until the new prompt's first token, and curves of worst decode gap and time to first token against the budget"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">decode-only step</div><div class="v" id="w07-dec">—</div></div>
+    <div class="metric"><div class="k">worst gap between tokens</div><div class="v" id="w07-gap">—</div></div>
+    <div class="metric"><div class="k">newcomer's first token</div><div class="v" id="w07-ttft">—</div></div>
+    <div class="metric"><div class="k">steps to finish prefill</div><div class="v" id="w07-steps">—</div></div>
+    <div class="metric"><div class="k">tokens to running requests meanwhile</div><div class="v" id="w07-tok">—</div></div>
+    <div class="metric"><div class="k">tokens per second in that window</div><div class="v" id="w07-thr">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// one step: D decodes at context c, plus q prompt tokens after p already computed (Llama-3.1-8B, H100)
+function step(D, c, q, p) {
+  var flops = D * (2 * N + ATT * (c + 1)) + q * 2 * N + ATT * q * (p + (q + 1) / 2);
+  var bytes = W + D * KV * (c + 1) + KV * (p + q);       // weights once, every cache read once
+  return Math.max(flops / (PEAK * MFU), bytes / BW) * 1e3;   // ms
+}
+function runBudget(budget, P, D) {               // decodes first, the prompt gets what is left
+  var t = 0, done = 0, steps = [];
+  while (done &lt; P) {
+    var dec = Math.min(D, budget), q = Math.min(P - done, budget - dec);
+    if (q &lt;= 0) return { starved: true, steps: steps };
+    var dur = step(dec, 2048, q, done);
+    steps.push({ dur: dur, dec: dec, q: q }); done += q; t += dur;
+  }
+  return { ttft: t, steps: steps };              // the last chunk's step samples the first token
+}</code></pre>
+  </details>
+</div>
+
+<h2>4 · The budget is a dial</h2>
+
+<p>With a 512-token budget the newcomer's prompt goes through in 19 chunks of 448 tokens (the last one shorter). No running request ever waits more than 20.5 ms for a token (against 9.9 ms with no newcomer), and the newcomer sees its first token after about 347 ms. Prefilled alone it would have seen it after 302 ms, so it pays about 45 ms; in exchange the 64 decoders received 1,216 tokens during that window instead of none, and nobody stalled. Tokens processed per second over the window, prompt and generated together, are the same either way (about 27,000): the budget moves latency between requests, it does not cost throughput. Move the budget and the two numbers trade:</p>
+
+<table>
+<tr><th>budget</th><th>worst gap for a running request</th><th>newcomer's first token</th><th>steps</th></tr>
+<tr><td>whole prefill, own step</td><td>312 ms</td><td>302 ms</td><td>1</td></tr>
+<tr><td>128</td><td>10.2 ms</td><td>1.29 s</td><td>128</td></tr>
+<tr><td>256</td><td>10.2 ms</td><td>434 ms</td><td>43</td></tr>
+<tr><td>512</td><td>20.5 ms</td><td>347 ms</td><td>19</td></tr>
+<tr><td>2,048</td><td>81.3 ms</td><td>313 ms</td><td>5</td></tr>
+<tr><td>8,192</td><td>301 ms</td><td>311 ms</td><td>2</td></tr>
+</table>
+
+<p>Too small a budget and the prompt crawls: each step re-reads the weights for a handful of prompt tokens, and time to first token balloons (1.29 s at 128; at 64 the decodes take the whole budget and the prompt never starts). Too large and a single chunk is the whole prompt again: at 8,192 the step that carries it lasts 301 ms, and the stall is back. Between them is a flat region where decodes barely notice the prefill and the prefill barely notices the decodes; for this model and GPU it sits around 256–512 tokens, near the point in section 2 where the spare compute runs out. A bigger model, a slower GPU or more decodes move it.</p>
+
+<p>The published evidence sits on the same dial. Sarathi-Serve used budgets of 256 for Mistral-7B on one A100 and 512 for LLaMA2-70B on four A100s, and reported serving capacity under tail-latency targets 2.6× higher than vLLM for Mistral-7B on one A100, up to 3.7× for Yi-34B on two A100s, and up to 5.6× end to end for Falcon-180B with pipeline parallelism. These are gains in capacity under latency targets, not in raw throughput. The original Sarathi paper reported 1.25–1.33× end to end and up to 10× decode throughput, on A6000 and A100 GPUs.</p>
+
+<p>vLLM exposes the dial as <code>max_num_batched_tokens</code>. As of v0.34.0 (November 2026) its default is set by GPU memory: on H100-class GPUs 8,192 for the OpenAI-compatible server and 16,384 for offline batch use; on GPUs with 160 GB or more 16,384 for both; on other GPUs (the A100 included) 8,192 offline and 2,048 for the server. Those defaults lean toward throughput; the table above is why an operator chasing tight time-between-tokens targets lowers them. A second knob, <code>long_prefill_token_threshold</code> (off by default), caps how many tokens one long prompt may take from a step, so a single prompt cannot eat the whole budget; the scheduler ignores it when the prompt is the only request, since there is nobody to starve.</p>
+
+<h2>5 · The engine that runs this loop: vLLM V1</h2>
+
+<p>The vLLM team rebuilt the engine around this scheduler. The V1 architecture was announced in January 2025, became the default in v0.8.0 (March 2025), and became the only engine in v0.11.0 (October 2025), when the original engine (V0) was removed. Three pieces matter here.</p>
+
+<p><strong>No phases.</strong> In the scheduler's own words: "There's no 'decoding phase' nor 'prefill phase' in the scheduler. Each request just has the num_computed_tokens and num_tokens_with_spec." Each step the scheduler tries to let every request's computed count catch up with its token count, within the budget, and its decision is a dictionary <code>{request_id: num_tokens}</code>. A decode is an entry of 1; a chunk is an entry of 448; a prompt whose first 4,096 tokens were found in the prefix cache (on by default in V1) simply starts with 4,096 computed (lesson 9); a request carrying speculative tokens asks for several (lesson 12). One representation covers chunked prefill, prefix caching and speculative decoding. Chunked prefill is on by default (it can be switched off, and is off for encoder-decoder models).</p>
+
+<p><strong>A separate EngineCore process.</strong> A request's path from the client and back:</p>
+
+<pre><code>client ── HTTP POST /v1/chat/completions ──────────────────────────────────────►
+API server process (asyncio)       parse the OpenAI request, tokenize, register the stream
+      │  request in                                     ▲ token ids out
+      ▼                                                 │
+EngineCore process (busy loop)     schedule()        -&gt; {request_id: num_tokens}
+                                   execute_model()   -&gt; one forward pass on the workers
+                                   update_from_output() -&gt; append tokens, finish, free blocks
+      │                                                 ▲
+      ▼                                                 │
+GPU workers (one per GPU)          embed -&gt; layers (attention through block tables) -&gt; sample
+API server process                 detokenize incrementally, stream server-sent events ──► client</code></pre>
+
+<p>The front end is asynchronous because a server holds thousands of open streams that mostly wait (for a slot, or for their next token at reading speed), and a coroutine per stream is far cheaper than an OS thread per stream. The engine loop is the opposite: CPU-heavy Python between GPU launches (building the batch, updating block tables, processing outputs). Put that on the same event loop and every step stalls the streams; put the streams' work in the loop and every token waits for HTTP. V1 gives the loop its own process: the announcement describes "an isolated EngineCore execution loop that focuses exclusively on the scheduler and model executor", while tokenisation, detokenisation and streaming overlap with it in the API server process. With tensor parallelism the scheduler no longer shares a process with GPU worker 0; workers keep each request's state and receive only the step's changes.</p>
+
+<p><strong>Every optimisation lands in one of the loop's three calls.</strong></p>
+
+<table>
+<tr><th>call</th><th>what it decides</th><th>lessons that change it</th></tr>
+<tr><td><code>schedule()</code></td><td>who runs this step, with how many tokens, in which blocks</td><td>paging (4), continuous batching (6), the token budget (7), preemption (8), prefix caching (9)</td></tr>
+<tr><td><code>execute_model()</code></td><td>how fast one forward pass runs</td><td>cache shrinking (3), attention kernels (5), CUDA graphs and persistent batches (11), parallelism (14), quantisation (18)</td></tr>
+<tr><td><code>update_from_output()</code> and sampling</td><td>how many useful tokens a pass yields</td><td>speculative decoding (12), structured output (13)</td></tr>
+</table>
+
+<p>One engine is one scheduler. When a model spans several GPUs, the EngineCore drives one worker per GPU: as separate processes on one host by default, or as Ray actors if <code>"ray"</code> is chosen explicitly (as of v0.34.0, <code>distributed_executor_backend</code> is <code>"mp"</code>, used on a single host, or <code>"ray"</code>, which must be set by hand). Every forward pass then waits on the slowest link between those workers, which is why tensor parallelism stays inside a node's NVLink domain and pipeline stages cross nodes. To serve more traffic than one engine can, deployments run several independent engines (data-parallel replicas) behind a load balancer; each has its own scheduler and cache, and they do not coordinate unless the router makes them (lesson 10 routes by cached prefix). The cost of the loop itself, the microseconds of Python and kernel launches between GPU work, is lesson 11's subject; choosing tensor, pipeline or expert parallelism is lessons 14–16.</p>
+
+<h2>6 · What the budget does not decide</h2>
+
+<p>The scheduler's loop above has a check this lesson has not exercised: <code>cache.can_allocate(r)</code>. Every token scheduled needs a slot in the cache. A decode adds one token to its request and, every block-size tokens, needs one more block; a chunk needs blocks for its 448 tokens. The budget limits tokens per step, not blocks in total, and the 64 decoders grow every step. On a loaded server the pool eventually has no free block at the moment a running request needs one.</p>
+
+<h2>Where this points next</h2>
+
+<p>Admission can wait: a request with no blocks stays in the queue. A running request cannot simply wait, because it holds blocks of its own and its user is mid-stream; if it stalls, its blocks stay pinned and nothing frees them. When the cache is full and a running request needs one more block, something has to give way. Lesson 8 decides who, and what to do with the cache of the request that is pushed out.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A whole prefill run as its own step stalls every decode: <strong>about 312 ms for an 8k prompt</strong> on Llama-3.1-8B / H100, 31× the normal gap. A decode step leaves <strong>78% of compute idle</strong>, room for about 237 prompt tokens at almost no cost. <strong>Chunked prefill with one token budget</strong> (decodes first, chunks fill the rest) bounds the gap to one slightly longer step and turns idle compute into prefill. The budget trades time-between-tokens against time-to-first-token. vLLM V1 schedules exactly this way: no phases, a <code>{request: tokens}</code> plan per step, in a separate EngineCore process.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does adding a few hundred prompt tokens to a decode step cost almost nothing? <em>(§2 — the step is memory-bound reading weights and cache; prompt tokens add FLOPs into idle compute, not bytes.)</em></li>
+<li>Write the per-step scheduler with a token budget. Which requests go first and why? <em>(§3 — running requests first, one token per decode, so none is skipped; waiting prompts take what is left, chunked.)</em></li>
+<li>What does a token budget that is too small cost, and one that is too large? <em>(§4 — too small: the prompt crawls and re-reads weights each chunk; too large: one chunk is the whole prefill and decodes stall.)</em></li>
+<li>How does a chunk attend to earlier chunks of the same prompt? <em>(§3 — through the cache: earlier chunks wrote their keys and values; the block table makes them ordinary pages.)</em></li>
+<li>Quote Sarathi-Serve's gains correctly. <em>(§4 — 2.6× to 5.6× serving capacity under tail-latency targets vs vLLM, on A100s; not a raw throughput multiplier.)</em></li>
+<li>How does vLLM V1 represent a scheduling decision, and what does that buy? <em>(§5 — {request_id: num_tokens}; prefill, decode, prefix hits and speculative tokens are all just token counts.)</em></li>
+<li>Why does V1 run the scheduler in its own process? <em>(§5 — the loop is CPU-heavy between GPU calls; isolating it lets tokenisation, detokenisation and streaming overlap instead of stalling steps.)</em></li>
+<li>Is chunked prefill always a win? <em>(§3 — not with very small chunks on an idle GPU: each chunk re-reads all the weights, and below a few hundred tokens that read is no longer hidden under compute.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/2308.16369">SARATHI: Efficient LLM Inference by Piggybacking Decodes with Chunked Prefills</a> (Agrawal et al., 2023); <a href="https://www.usenix.org/conference/osdi24/presentation/agrawal">Taming Throughput-Latency Tradeoff in LLM Inference with Sarathi-Serve</a> (OSDI 2024, <a href="https://arxiv.org/abs/2403.02310">arXiv</a>); <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-01-27-v1-alpha-release.md">vLLM V1: A Major Upgrade to vLLM's Core Architecture</a> (vLLM blog, January 2025); vLLM v0.34.0 source: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/v1/core/sched/scheduler.py">scheduler</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/scheduler.py">scheduler config</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/engine/arg_utils.py">engine arguments</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/parallel.py">parallel config</a>; release notes for <a href="https://github.com/vllm-project/vllm/releases/tag/v0.8.0">v0.8.0</a> and <a href="https://github.com/vllm-project/vllm/releases/tag/v0.11.0">v0.11.0</a>; <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>; <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a>.
+</div>
+
+<footer class="lesson-nav"><a href="06_continuous_batching.html"><span class="dir">Previous</span><span class="ttl">06 · Continuous batching</span></a><a class="next" href="08_preemption.html"><span class="dir">Next</span><span class="ttl">08 · Preemption</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w07-canvas');
+  if (!cv) return;
+  var W = 32 * (2 * 4096 * (4096 + 2048) + 2 * 4096 * 4096 + 6 * 4096 * 14336) + 2 * 128256 * 4096 * 2;
+  var N = W / 2, KV = 2 * 32 * 8 * 128 * 2, BW = 3.35e12, PEAK = 989e12, MFU = 0.5, ATT = 4 * 32 * 128 * 32, CTX = 2048;
+  var BUDGETS = [64, 128, 256, 512, 1024, 2048, 4096, 8192], PROMPTS = [1024, 2048, 4096, 8192, 16384, 32768];
+  function $(id) { return document.getElementById(id); }
+  function step(D, c, q, p) {
+    var flops = D * (2 * N + ATT * (c + 1)) + q * 2 * N + ATT * q * (p + (q + 1) / 2);
+    var bytes = W + D * KV * (c + 1) + KV * (p + q);
+    return Math.max(flops / (PEAK * MFU), bytes / BW) * 1e3;
+  }
+  function runBudget(budget, P, D) {
+    var t = 0, done = 0, steps = [], gap = 0, tok = 0;
+    while (done < P && steps.length < 5000) {
+      var dec = Math.min(D, budget), q = Math.min(P - done, budget - dec);
+      if (q <= 0) return { starved: true, steps: steps, gap: step(dec, CTX, 0, 0), ttft: Infinity, tok: 0 };
+      var dur = step(dec, CTX, q, done);
+      steps.push({ dur: dur, dec: dec, q: q }); done += q; t += dur; gap = Math.max(gap, dur); tok += dec;
+    }
+    return { ttft: t, steps: steps, gap: D > 0 ? gap : 0, tok: tok };
+  }
+  function runWhole(P, D) {
+    var dur = step(0, CTX, P, 0), next = step(D + 1, CTX, 0, 0);
+    return { ttft: dur, steps: [{ dur: dur, dec: 0, q: P }], gap: D > 0 ? dur + next : 0, tok: 0 };
+  }
+  function ms(x) { return !isFinite(x) ? 'never' : x >= 1000 ? (x / 1000).toFixed(2) + ' s' : x.toFixed(x < 100 ? 1 : 0) + ' ms'; }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 680, h = cv.clientHeight || 360;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(n, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(n) : ''; return (v && v.trim()) || fb; }
+  function draw(r, P, D, bIdx, mode) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), warm = '#d97706', red = '#dc2626';
+    g.clearRect(0, 0, w, h); g.font = '12px sans-serif'; g.textAlign = 'left';
+    // top: timeline of steps up to the first token, plus three decode steps after
+    var tail = [], dAfter = step(D + 1, CTX, 0, 0);
+    for (var k = 0; k < 3; k++) tail.push({ dur: dAfter, dec: D + 1, q: 0 });
+    var all = r.steps.concat(r.starved ? [] : tail), total = 0;
+    all.forEach(function (s) { total += s.dur; });
+    var x0 = 12, tw = w - 24, y0 = 26, bh = 54, sc = tw / Math.max(total, 1e-9), x = x0;
+    g.fillStyle = ink; g.fillText(mode === 'whole' ? 'whole prefill, then decode steps' : 'steps under a ' + BUDGETS[bIdx] + '-token budget', x0, 14);
+    all.forEach(function (s, i) {
+      var sw = Math.max(1, s.dur * sc), tokens = s.dec + s.q, fd = tokens ? s.dec / tokens : 1;
+      g.fillStyle = acc; g.fillRect(x, y0 + bh * (1 - fd), Math.max(1, sw - (sw > 3 ? 1 : 0)), bh * fd);
+      g.fillStyle = warm; g.fillRect(x, y0, Math.max(1, sw - (sw > 3 ? 1 : 0)), bh * (1 - fd));
+      if (i === r.steps.length - 1 && !r.starved) { g.strokeStyle = red; g.beginPath(); g.moveTo(x + sw, y0 - 6); g.lineTo(x + sw, y0 + bh + 6); g.stroke(); }
+      x += sw;
+    });
+    g.fillStyle = mute;
+    g.fillText('0 ms', x0, y0 + bh + 16);
+    g.textAlign = 'right'; g.fillText(ms(total), x0 + tw, y0 + bh + 16); g.textAlign = 'left';
+    if (!r.starved) { g.fillStyle = red; g.fillText('first token ' + ms(r.ttft), Math.min(x0 + r.ttft * sc + 4, w - 130), y0 + bh + 30); }
+    else { g.fillStyle = red; g.fillText('budget ≤ running decodes: the prompt never gets a chunk', x0, y0 + bh + 30); }
+    // bottom: sweep over budgets
+    var py = y0 + bh + 56, ph = h - py - 34, px0 = 50, pw = w - px0 - 20;
+    var pts = BUDGETS.map(function (b) { return runBudget(b, P, D); });
+    var whole = runWhole(P, D), ymax = 1;
+    pts.forEach(function (p) { if (isFinite(p.ttft)) ymax = Math.max(ymax, p.ttft); ymax = Math.max(ymax, p.gap); });
+    ymax = Math.max(ymax, whole.gap) * 1.1;
+    function X(i) { return px0 + i * pw / (BUDGETS.length - 1); }
+    function Y(v) { return py + ph - Math.log(Math.max(v, 1)) / Math.log(ymax) * ph; }
+    g.strokeStyle = mute; g.beginPath(); g.moveTo(px0, py); g.lineTo(px0, py + ph); g.lineTo(px0 + pw, py + ph); g.stroke();
+    g.fillStyle = mute; g.textAlign = 'center';
+    BUDGETS.forEach(function (b, i) { g.fillText(String(b), X(i), py + ph + 14); });
+    g.fillText('token budget per step', px0 + pw / 2, py + ph + 28);
+    g.textAlign = 'right';
+    [1, 10, 100, 1000, 10000].forEach(function (v) { if (v <= ymax) g.fillText(v >= 1000 ? (v / 1000) + ' s' : v + ' ms', px0 - 4, Y(v) + 4); });
+    function series(key, col) {
+      g.strokeStyle = col; g.lineWidth = 2; g.beginPath(); var first = true;
+      pts.forEach(function (p, i) { var v = p[key]; if (!isFinite(v) || v <= 0) { first = true; return; } if (first) { g.moveTo(X(i), Y(v)); first = false; } else g.lineTo(X(i), Y(v)); });
+      g.stroke(); g.lineWidth = 1;
+      pts.forEach(function (p, i) { var v = p[key]; if (!isFinite(v) || v <= 0) return; g.fillStyle = col; g.beginPath(); g.arc(X(i), Y(v), i === bIdx ? 5 : 3, 0, 2 * Math.PI); g.fill(); });
+    }
+    series('ttft', warm); series('gap', acc);
+    if (whole.gap > 0) { g.strokeStyle = red; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(px0, Y(whole.gap)); g.lineTo(px0 + pw, Y(whole.gap)); g.stroke(); g.setLineDash([]); }
+    g.textAlign = 'left'; g.fillStyle = acc; g.fillText('worst gap between a running request\'s tokens', px0 + 8, py + 12);
+    g.fillStyle = warm; g.fillText('newcomer\'s first token', px0 + 8, py + 26);
+    g.fillStyle = red; g.fillText('whole-prefill gap', px0 + 8, py + 40);
+  }
+  function update() {
+    var bIdx = +$('w07-b').value, P = PROMPTS[+$('w07-p').value], D = +$('w07-d').value, mode = $('w07-mode').value;
+    $('w07-b-v').textContent = String(BUDGETS[bIdx]); $('w07-p-v').textContent = String(P); $('w07-d-v').textContent = String(D);
+    var r = mode === 'whole' ? runWhole(P, D) : runBudget(BUDGETS[bIdx], P, D);
+    var dec = step(D, CTX, 0, 0);
+    $('w07-dec').textContent = D ? ms(dec) : 'no decodes';
+    $('w07-gap').textContent = D ? ms(r.gap) : '—';
+    $('w07-ttft').textContent = ms(r.ttft);
+    $('w07-steps').textContent = r.starved ? 'never' : String(r.steps.length);
+    $('w07-tok').textContent = r.tok.toLocaleString('en-US');
+    $('w07-thr').textContent = isFinite(r.ttft) ? Math.round((r.tok + P) / r.ttft * 1000).toLocaleString('en-US') : '—';
+    draw(r, P, D, bIdx, mode);
+  }
+  ['w07-b', 'w07-p', 'w07-d', 'w07-mode'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

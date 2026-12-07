@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 9: many requests start with the same tokens. Key each cached block by its content and its whole history (vLLM's chained block hash) or keep a radix tree of token sequences (SGLang), so a new request reuses every cached block it shares, and order the queue so the hits happen before the prefix is evicted.">
+<title>09 · Prefix caching | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">09 · Prefix caching</span><span class="step-pill">lesson 9 / 19</span></div></header>
+<main>
+
+<h1>Prefix caching</h1>
+<p class="subtitle">Requests to a served model rarely start from nothing: they share a system prompt, a few-shot block, a document, or the whole earlier conversation. The keys and values of those shared tokens are the same for every request that has them, so computing them twice is pure waste. This lesson finds the rule for when two requests' caches are interchangeable (only a shared <em>prefix</em> qualifies), builds the two index structures engines use to find one (a chained block hash in vLLM, a radix tree in SGLang), and shows that the order in which waiting requests are admitted decides how many hits the cache actually delivers.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A token's key and value at one layer are a function of that token <em>and every token before it</em>. So a cached block is reusable exactly when the whole history up to its end matches, and the index that finds reusable blocks must be keyed on history, not on content alone. Once that index exists, the cache is a shared resource with a hit rate, and the scheduler, which decides who runs while a prefix is still resident, controls that hit rate as much as the cache size does. Preemption (lesson 8) already relies on this: a request evicted and recomputed finds its own blocks again if they have not been reused.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 08</b>Recomputing a prefix that another request already computed is waste; many requests share their beginnings.</span>
+  <span class="this"><b>This step</b>Hash blocks by their content and history (or keep a radix tree of token sequences) so a new request reuses every cached block it shares, and schedule to keep hits high.</span>
+  <span><b>Forces 10</b>HBM holds only so much cache, so popular prefixes get evicted while they are still useful.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Price the waste for one shared system prompt, in bytes and in FLOPs. (2) Derive why only a prefix can be reused, and what a cache key must therefore contain. (3) Build vLLM's answer: a hash per full block chained to its parent, a free queue that doubles as an LRU cache. (4) Build SGLang's answer: a radix tree whose edges are token runs, with reference counts and leaf-first eviction. (5) Show that admission order sets the hit rate, what longest-prefix-first costs, and the four ways a prefix cache fails. (6) Name where shared prefixes come from, including the frontend language SGLang built to declare them.
+</div>
+
+<h2>1 · The price of one shared system prompt</h2>
+
+<p>Take Llama-3.1-70B: 80 layers, 8 KV heads of dimension 128, BF16. Lesson 2's formula gives <span class="math">2 · 80 · 8 · 128 · 2 B</span> = 327,680 bytes (320 KiB) of cache per token. Thirty-two requests arrive carrying the same 2,500-token system prompt, each followed by its own question.</p>
+
+<table>
+<tr><th></th><th>per request</th><th>32 requests, no sharing</th><th>32 requests, shared</th></tr>
+<tr><td>KV for the prompt</td><td>819 MB</td><td>26.2 GB</td><td>819 MB (25.4 GB saved)</td></tr>
+<tr><td>prefill FLOPs for the prompt (2 · 70 B · 2,500)</td><td>3.5 × 10<sup>14</sup></td><td>1.12 × 10<sup>16</sup></td><td>3.5 × 10<sup>14</sup></td></tr>
+<tr><td>H100-seconds at an assumed half of 989 TFLOPS</td><td>0.71 s</td><td>22.6 s</td><td>0.71 s (21.9 s saved)</td></tr>
+</table>
+
+<p>The FLOP count is the <span class="math">2N</span> rule from lesson 1; attention over 2,500 tokens adds only about 2% to it, so leave it out. The 50% efficiency is an assumption for prefill, stated so the arithmetic is reproducible, not a measured figure. Both columns collapse to one copy if the engine can recognise that the 32 prompts begin the same way. The memory saving lets more requests fit (lesson 2's limit); the compute saving shortens every one of those requests' time to first token and frees the token budget of lesson 7 for other work.</p>
+
+<p>How common is this? The measured numbers are high but workload-specific. The SGLang paper reports cache hit rates (cached prompt tokens over prompt tokens) from 50% to 99% on its benchmarks, and 52.4% (LLaVA-Next-34B) and 74.1% (Vicuna-33B) over a month of Chatbot Arena traffic. DeepSeek reported that 56.3% of the 608 B input tokens its V3/R1 service processed in one day hit its on-disk KV cache.</p>
+
+<h2>2 · Only a prefix can be reused</h2>
+
+<p>Why not share any repeated span, say a retrieved document that appears at position 1,500 in one prompt and at position 2,000 in another? Look at what a cached value is. At layer <span class="math">ℓ</span>, the key of token <span class="math">i</span> is <span class="math">k<sub>i</sub><sup>ℓ</sup> = W<sub>K</sub> · h<sub>i</sub><sup>ℓ−1</sup></span>, rotated by the position <span class="math">i</span>. The hidden state <span class="math">h<sub>i</sub><sup>ℓ−1</sup></span> came out of the attention of layer <span class="math">ℓ−1</span>, which mixed in every earlier token. So for every layer above the first,</p>
+
+<p class="math block">k<sub>i</sub><sup>ℓ</sup>, v<sub>i</sub><sup>ℓ</sup> = f(token<sub>0</sub>, token<sub>1</sub>, …, token<sub>i</sub>)</p>
+
+<p>Two caches hold the same bytes at position <span class="math">i</span> only if the token sequences agree on positions 0 through <span class="math">i</span>. The same document after a different preamble has different keys and values at every layer above the first, and different rotary phases even at the first. Reuse is therefore a <strong>longest common prefix</strong> question, and a cache key must encode the entire history, not just the tokens in one block. Both designs below follow from that one sentence.</p>
+
+<div class="callout warn"><div class="label">A correction to a common claim</div>A radix tree does not let two prompts share a segment that sits after different preambles. It is still a tree of prefixes: two requests meet at a node only if everything above that node matches. What the tree adds over a block hash is token granularity and a structure the scheduler can search (sections 4 and 5), not mid-prompt sharing.</div>
+
+<h2>3 · vLLM: a hash per block, chained to its parent</h2>
+
+<p>Lesson 4 already stores the cache in fixed-size blocks named by a per-request block table. Paging made sharing <em>possible</em> (two block tables can point at one physical block, with a reference count) but gave no way to <em>find</em> a block someone else computed. vLLM's automatic prefix caching adds that index. In V1 the hash of block <span class="math">j</span> covers three things:</p>
+
+<p class="math block">hash<sub>j</sub> = H(hash<sub>j−1</sub>, tokens in block j, extra keys)</p>
+
+<p>The parent hash makes the key encode the whole history, which section 2 showed is necessary. The extra keys carry anything else that changes the cached values: the LoRA adapter, hashes of multimodal inputs, and an optional cache salt that keeps tenants from probing each other's prompts. As of vLLM v0.34.0 (Nov 2026) the hash is SHA-256 by default (since v0.11; a 128-bit xxhash is an option). A lookup walks the prompt block by block and stops at the first miss; every hit maps a block someone else computed into the new request's table with lesson 4's <code>share()</code>:</p>
+
+<pre><code>h = None
+for i in range(0, len(tokens) - B + 1, B):     # only full blocks are cached
+    h = hash((h, tuple(tokens[i:i + B]), extras))
+    block = cached.get(h)                        # table from hash to physical block
+    if block is None: break                      # first miss ends the shared prefix
+    table.append(pool.share(block))              # reuse: ref count up, no prefill, no new memory
+# tokens from len(table) * B onward are prefilled as usual, into fresh blocks</code></pre>
+
+<p>Three consequences follow, all visible in the design document:</p>
+<ul>
+<li><strong>Only full blocks are cached.</strong> A hit is a block-aligned prefix from token 0. If two prompts diverge at token 1,208, a block size of 64 (the default as of v0.34.0; it was 16 from 2023 through v0.32.0) reuses 1,152 tokens and recomputes 56; a block size of 16 reuses 1,200 and recomputes 8. With divergence points spread evenly, the expected loss is <span class="math">(B − 1)/2</span> tokens: 31.5 at <span class="math">B</span> = 64, 7.5 at 16. On the 70B model 56 tokens are about 7.8 TFLOPs, some 16 ms of the assumed H100 rate: small against a 2,500-token prefix, not small against a 100-token one.</li>
+<li><strong>The free list is the cache.</strong> When a request finishes, its blocks' reference counts drop; at zero they go to the tail of a doubly linked free queue but keep their hash. Allocation pops the head, and only then is a cached block evicted. So eviction is LRU for free, and a hit "touches" a block: reference count up, removed from the queue. A request preempted in lesson 8 resumes by finding whichever of its blocks have not yet reached the head.</li>
+<li><strong>Partial blocks are never shared, so they are never written by two requests.</strong> Lesson 4's forks share even a partly filled last block and copy it on the first write; the hash index never needs that, because it shares only full blocks, which are never written again. A request's next token always lands in a block only it owns.</li>
+</ul>
+
+<p>Cost decided the default. The original engine shipped prefix caching switched off because the hashing cost CPU time. The V1 rewrite measured "less than 1% decrease in throughput even when the cache hit rate is 0%" and turned it on by default. That is the bar for a cache: it must be nearly free when it misses.</p>
+
+<h2>4 · SGLang: a radix tree of token sequences</h2>
+
+<p>SGLang's RadixAttention keeps the same paged pool but indexes it with a tree. Each edge is labelled with a run of tokens and owns the cache slots for that run; a node exists only where two stored sequences diverge (a plain trie would have one node per token; a radix tree collapses single-child chains). In the paper the pool's page size is one token, so the tree splits exactly at the divergence point and there is no block-alignment loss.</p>
+
+<table>
+<tr><th>structure</th><th>nodes for one 2,500-token system prompt and three different questions (85, 22 and 19 tokens)</th></tr>
+<tr><td>trie, one node per token</td><td>2,626</td></tr>
+<tr><td>radix tree, one node per branch</td><td>4: the prompt, and one leaf per question</td></tr>
+</table>
+
+<p>Four operations, all on the CPU:</p>
+<ul>
+<li><strong>Match.</strong> Walk from the root, comparing tokens along edges; the depth reached is the number of prompt tokens that need no prefill. Worst case linear in the prompt length.</li>
+<li><strong>Insert.</strong> After prefill, attach the unmatched suffix as a new edge. If the divergence fell in the middle of an edge, split that edge first. The split copies nothing: the slots for the first part now belong to the new inner node, the rest to the old tail.</li>
+<li><strong>Lock and release.</strong> Each node keeps a reference counter of running requests that use it. A node is evictable only when its counter is zero.</li>
+<li><strong>Evict.</strong> When the pool needs space, remove the least recently used <em>leaf</em> with counter zero, and repeat. An inner node is shared by at least two subtrees; evicting it would cost every request below it. A leaf costs at most the one branch it ends.</li>
+</ul>
+
+<p>After a request finishes, SGLang does not free its cache: prompt <em>and</em> generated tokens stay in the tree, so the next turn of the same conversation (whose prompt is the old prompt plus the old answer plus a new message) matches all of it. vLLM gets the same effect because generated tokens fill blocks that are hashed like any other.</p>
+
+<p>Neither design touches the attention kernel. Each running request still gets a block table: the slots along its root-to-leaf path, concatenated. Lesson 5's kernels read pages through that table and never learn where the pages came from. The paper states the tree has "negligible memory and time overhead when there is no cache hit"; the same bar as vLLM's 1%.</p>
+
+<table>
+<tr><th></th><th>vLLM V1 block hash</th><th>SGLang radix tree</th></tr>
+<tr><td>key</td><td>chained hash of each full block</td><td>path of token runs from the root</td></tr>
+<tr><td>granularity</td><td>one block (64 tokens by default, v0.34.0)</td><td>one page (one token in the paper)</td></tr>
+<tr><td>what is shared</td><td>block-aligned prefix from token 0</td><td>longest common prefix</td></tr>
+<tr><td>eviction</td><td>LRU via the free queue</td><td>LRU over leaves with zero references</td></tr>
+<tr><td>queryable by the scheduler</td><td>per request, by hashing its blocks</td><td>per request, by walking the tree; the tree shape is the DFS order of section 5</td></tr>
+</table>
+
+<h2>5 · Order is the second half of the cache</h2>
+
+<p>A cache only pays when the request that needs a prefix runs while the prefix is still resident. With many distinct prefixes and a small cache, first-come-first-served interleaves them, and each prefix can be evicted between two of its users. The SGLang paper makes the fix precise. For one batch of requests, visiting the radix tree of their prompts in depth-first order gives the optimal hit rate when the cache holds at least the longest request, and sorting the queue by matched prefix length (<strong>longest-shared-prefix-first</strong>) is equivalent to that depth-first order. In their benchmarks the scheduler reached "96% of the optimal hit rate on average".</p>
+
+<p>The widget below is a prefill-only toy built to show the mechanism. Twelve distinct prefixes of 1,000–3,000 tokens are requested with Zipf popularity, each request adds a unique 150–250-token suffix, 480 requests arrive at ten per step, and each step may compute 8,192 prompt tokens (lesson 7's token budget; cached tokens are free). The cache holds a fixed number of tokens with LRU eviction.</p>
+
+<div class="widget" id="w09">
+  <div class="title">The same cache, two admission orders</div>
+  <div class="hint">Slide the cache size. Top: hit rate (cached prompt tokens ÷ prompt tokens) against cache size for both orders; the dot is your setting. Bottom: the waiting queue over time at your setting. The dashed line is the ceiling with an infinite cache: every prefix's first use and every unique suffix must be computed once.</div>
+  <div class="controls">
+    <label class="inline">cache (tokens) <input type="range" id="w09-cap" min="2000" max="64000" step="2000" value="4000"> <span class="val" id="w09-cap-v">4,000</span></label>
+    <label class="inline">order <select id="w09-pol"><option value="lpm" selected>longest prefix first</option><option value="fcfs">first come, first served</option></select></label>
+    <label class="inline">distinct prefixes <input type="range" id="w09-g" min="4" max="24" step="4" value="12"> <span class="val" id="w09-g-v">12</span></label>
+    <label class="inline">arrivals / step <input type="range" id="w09-a" min="6" max="16" step="2" value="10"> <span class="val" id="w09-a-v">10</span></label>
+  </div>
+  <canvas id="w09-canvas" style="height:380px" aria-label="Hit rate against cache size for longest-prefix-first and first-come-first-served, and queue length over time"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">hit rate</div><div class="v" id="w09-hit">—</div></div>
+    <div class="metric"><div class="k">other order</div><div class="v" id="w09-oth">—</div></div>
+    <div class="metric"><div class="k">steps to serve 480</div><div class="v" id="w09-steps">—</div></div>
+    <div class="metric"><div class="k">mean / worst wait (steps)</div><div class="v" id="w09-wait">—</div></div>
+    <div class="metric"><div class="k">prefill tokens per request</div><div class="v" id="w09-pf">—</div></div>
+    <div class="metric"><div class="k">cache as Llama-3.1-70B KV</div><div class="v" id="w09-gb">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// one engine step: admit waiting requests until the 8,192-token prefill budget is spent
+while (waiting.length) {
+  var pick = 0, best = -1;
+  if (policy === 'lpm')                                  // longest cached prefix first
+    for (j = 0; j &lt; waiting.length; j++) { m = match(waiting[j]); if (m &gt; best) { best = m; pick = j; } }
+  var r = waiting[pick], hit = match(r), cost = r.P + r.S - hit;   // cached tokens are free
+  if (cost &gt; budget &amp;&amp; admitted &gt; 0) break;
+  waiting.splice(pick, 1); budget -= cost; admitted++;
+  pinned['g' + r.g] = pinned['r' + r.id] = 1;            // running requests' entries cannot be evicted
+  insert('g' + r.g, r.P, pinned);                        // the shared prefix (LRU touch if present)
+  insert('r' + r.id, r.S, pinned);                       // the unique suffix, a leaf
+}
+// insert(): evict the least recently used unpinned entry until the new one fits</code></pre>
+  </details>
+</div>
+
+<p>At the default setting (4,000 tokens of cache, about 1.31 GB of 70B KV, smaller than the two largest prefixes together) first-come-first-served gets an 18.4% hit rate and needs 110 steps to serve the 480 requests; longest-prefix-first gets 60.3% and needs 55. The cache is the same size; only the order changed. Because hits are free under the token budget, the higher hit rate is also higher capacity: the mean wait falls from 29.6 steps to 5.8. Slide the cache up and the two curves meet: at 16,000 tokens they are within two points (71.9% and 70.1%), at 32,000 within about one (85.2% and 84.0%), on their way to the 87.8% ceiling, because once the popular prefixes stay resident whatever the order, ordering has nothing left to save. Cache-aware ordering matters exactly when the cache is scarce, which is the next lesson's starting point.</p>
+
+<p>The toy flatters the policy in one way. Its stream ends, so every request is eventually served. Under sustained overload a greedy longest-prefix-first queue can keep admitting requests of the hot prefixes and leave a cold request waiting indefinitely; the SGLang authors state that greedy cache-aware scheduling "can lead to starvation". Two further costs are real in production code. Sorting needs a tree match per waiting request every step, so SGLang (v1.0.0, Dec 2026) switches its longest-prefix-match policy back to first-come-first-served when more than 128 requests are waiting ("Turn off the expensive prefix matching and sorting when the #queue is large"). And the default policy there is <code>fcfs</code>; <code>lpm</code> and <code>dfs-weight</code> are opt-in. vLLM's scheduler is first-come-first-served (or priority) by default and gets its hits from the cache alone. A common middle ground is to bound reordering, for example by letting any request that has waited longer than a threshold go first; how large that threshold should be depends on whether latency or throughput is being priced.</p>
+
+<p>Ordering is not the only way a prefix cache disappoints. Four failures are worth knowing by name:</p>
+
+<table>
+<tr><th>failure</th><th>what happens</th><th>the usual answer</th></tr>
+<tr><td>thrashing</td><td>more distinct hot prefixes than the pool holds: blocks are evicted before anyone reuses them (the widget's left edge)</td><td>order for hits (this section), a larger cache, or a lower tier and routing each prefix to one replica (lesson 10)</td></tr>
+<tr><td>cold start</td><td>the first request with a new prefix pays its full prefill; the widget's ceiling counts every prefix's first use as a miss</td><td>warm common system prompts; share caches across replicas (lesson 10)</td></tr>
+<tr><td>numeric drift</td><td>a hit and a miss compute the same tokens in different batch shapes (a short suffix after a cached prefix versus the whole prompt), so logits can differ in the last bits</td><td>accept it, or pin one kernel path where exact reproducibility matters (RL training, <a href="../rl_for_llms/17_the_mismatch.html">RL for LLMs, lesson 17</a>)</td></tr>
+<tr><td>isolation</td><td>tenants that must not share a cache send identical prompts, and a shared hit could reveal one tenant's prompt to another</td><td>a per-tenant cache salt folded into the block hash (section 3)</td></tr>
+</table>
+
+<h2>6 · Where shared prefixes come from</h2>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">chat</div><div class="v">Multi-turn</div><div class="s">Turn n+1's prompt is turn n's prompt plus its answer plus a new message. With generated tokens kept in the cache, each turn prefills only the new message.</div></div>
+<div class="topic-card"><div class="k">templates</div><div class="v">System prompts, few-shot, tools</div><div class="s">A fixed preamble shared by every request to one application. The cheapest hits there are.</div></div>
+<div class="topic-card"><div class="k">sampling</div><div class="v">n samples, beam, self-consistency</div><div class="s">Several continuations of one prompt. The PagedAttention paper measured 6–10% (Alpaca) and 16–31% (ShareGPT) of blocks saved for parallel sampling.</div></div>
+<div class="topic-card"><div class="k">programs</div><div class="v">Agents and search</div><div class="s">Tool loops, tree-of-thought, judges: many calls whose prompts are branches of one growing context.</div></div>
+</div>
+
+<p>The last row is why SGLang began as a language as well as a runtime. Its frontend is embedded in Python and gives a program primitives for generation and branching: <code>gen</code> (optionally constrained by a regex), <code>select</code>, extend (<code>+=</code>), fetch a named result, <code>fork</code>, <code>join</code>, plus <code>image</code> and <code>video</code> inputs. A self-consistency program writes the prompt once, calls <code>fork(5)</code>, and runs five <code>gen</code> calls on the branches. The interpreter runs the program as an asynchronous stream of calls to the runtime, and every branch begins with the same tokens, so every branch after the first hits the radix tree. The paper reports that an equivalent program written against an OpenAI-style API "would take 2.1× as many lines of code".</p>
+
+<p>For this track the language matters only as a source of shared prefixes. The cache does not need it: a client sending ordinary chat-completion requests with a common preamble gets the same hits, because the tree discovers the overlap from the tokens. What a program adds is the guarantee that the shared part comes first and arrives together, which is exactly the ordering section 5 showed the scheduler wants. The language's other features (regex-constrained <code>gen</code> is lesson 13's subject) are left out here.</p>
+
+<h2>Where this points next</h2>
+
+<p>Both designs keep the cache where attention can read it: in HBM, in the same pool that running requests need for their own growing caches. The widget's curves rise until every popular prefix fits and are flat after that, and nothing in this lesson makes the pool bigger. When it is too small, eviction removes prefixes that the next minute of traffic would have used, and each one must be recomputed at the full prefill price of section 1. HBM holds only so much cache, so popular prefixes get evicted while they are still useful. Lesson 10 asks where else a cached prefix can live, and when fetching it back beats computing it again.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Keys and values at layer ℓ depend on every earlier token, so only a <strong>common prefix</strong> is reusable and a cache key must encode the history. vLLM V1 hashes each <strong>full block</strong> together with its parent's hash (SHA-256 by default since v0.11, block size 64 as of v0.34.0), uses the free queue as an LRU cache, and has this on by default because it costs under 1% when nothing hits. SGLang keeps a <strong>radix tree</strong> of token runs with reference counts and evicts leaves first. Admission order is half the cache: <strong>longest-prefix-first</strong> equals depth-first order and is optimal per batch, but it can starve cold requests and costs a match per waiting request, so engines bound it.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why can't a retrieved document that appears at different offsets in two prompts share its KV cache? <em>(§2 — above the first layer each token's K and V depend on all earlier tokens, and RoPE depends on position; only an identical prefix gives identical bytes.)</em></li>
+<li>Why does vLLM's block hash include the parent block's hash? <em>(§2, §3 — the cached values depend on the whole history; chaining makes equal hashes imply equal history, so one lookup per block suffices.)</em></li>
+<li>Two prompts diverge at token 1,208. How many tokens does each design reuse? <em>(§3, §4 — block 64: 1,152; block 16: 1,200; a radix tree with one-token pages: 1,208.)</em></li>
+<li>How does vLLM evict cached blocks without a separate cache structure? <em>(§3 — freed blocks keep their hash and join the tail of the free queue; allocation pops the head, so the least recently used block is evicted only when its slot is needed.)</em></li>
+<li>In a radix tree cache, why evict leaves rather than inner nodes? <em>(§4 — an inner node is on the path of at least two subtrees; removing it forces recomputation for all of them, a leaf for at most one branch.)</em></li>
+<li>Same cache size, same traffic: why can longest-prefix-first more than triple the hit rate of FCFS? <em>(§5 — it runs a prefix's users while the prefix is resident, which is depth-first order over the tree; FCFS interleaves prefixes so they evict each other.)</em></li>
+<li>What does longest-prefix-first cost, and how do engines bound it? <em>(§5 — starvation of cold requests and a match per waiting request per step; SGLang falls back to FCFS above 128 waiting requests and defaults to FCFS; age thresholds bound reordering.)</em></li>
+<li>Does prefix caching need SGLang's frontend language? <em>(§6 — no: the cache finds overlap from tokens alone; the language guarantees the shared part is sent first and together, which helps ordering.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Radix tree, cache-aware scheduling, the frontend and the hit-rate numbers: <a href="https://arxiv.org/abs/2312.07104">Zheng et al., SGLang: Efficient Execution of Structured Language Model Programs</a> (NeurIPS 2024). SGLang's scheduler policies and the 128-request fallback: <a href="https://github.com/sgl-project/sglang/blob/v1.0.0/python/sglang/srt/managers/schedule_policy.py">schedule_policy.py at v1.0.0</a>. vLLM's design: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/prefix_caching.md">Automatic prefix caching (v0.34.0)</a>, defaults in <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/cache.py">config/cache.py</a>, and the <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-01-27-v1-alpha-release.md">V1 announcement</a> (on by default, under 1% cost at zero hits). Sharing savings for parallel sampling: <a href="https://arxiv.org/abs/2309.06180">Kwon et al., PagedAttention</a> (SOSP 2023). DeepSeek's on-disk cache hits: <a href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md">DeepSeek-V3/R1 Inference System Overview</a>. Model shapes: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>.
+</div>
+
+<footer class="lesson-nav"><a href="08_preemption.html"><span class="dir">Previous</span><span class="ttl">08 · Preemption</span></a><a class="next" href="10_kv_beyond_hbm.html"><span class="dir">Next</span><span class="ttl">10 · KV beyond HBM</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w09-canvas');
+  if (!cv) return;
+/*SIM*/
+function rng09(seed) { var s = seed >>> 0; return function () { s = (s * 1664525 + 1013904223) >>> 0; return s / 4294967296; }; }
+function workload09(G, A, seed) {
+  var r = rng09(seed), groups = [], w = [], tot = 0, i, reqs = [];
+  for (i = 0; i < G; i++) { groups.push(1000 + Math.floor(r() * 2000)); w.push(1 / (i + 1)); tot += w[i]; }
+  for (i = 0; i < 480; i++) {
+    var u = r() * tot, g = 0, acc = w[0];
+    while (u > acc && g < G - 1) { g++; acc += w[g]; }
+    reqs.push({ id: i, g: g, P: groups[g], S: 150 + Math.floor(r() * 100), arrive: Math.floor(i / A) });
+  }
+  return { groups: groups, reqs: reqs };
+}
+function sim09(G, A, cap, policy) {
+  var W = workload09(G, A, 5), reqs = W.reqs, cache = {}, used = 0, clock = 0, BUDGET = 8192;
+  function insert(key, size, pinned) {
+    if (cache[key]) { cache[key].t = ++clock; return; }
+    if (size > cap) return;
+    while (used + size > cap) {
+      var victim = null, vt = Infinity, k;
+      for (k in cache) if (!pinned[k] && cache[k].t < vt) { vt = cache[k].t; victim = k; }
+      if (victim === null) return;
+      used -= cache[victim].size; delete cache[victim];
+    }
+    cache[key] = { size: size, t: ++clock }; used += size;
+  }
+  function match(q) { return cache['g' + q.g] ? q.P : 0; }
+  var waiting = [], next = 0, step = 0, promptTok = 0, hitTok = 0, waits = [], queue = [];
+  while (waits.length < reqs.length && step < 2000) {
+    while (next < reqs.length && reqs[next].arrive <= step) waiting.push(reqs[next++]);
+    queue.push(waiting.length);
+    var pinned = {}, budget = BUDGET, admitted = 0;
+    while (waiting.length) {
+      var pick = 0, best = -1, j;
+      if (policy === 'lpm') for (j = 0; j < waiting.length; j++) { var m0 = match(waiting[j]); if (m0 > best) { best = m0; pick = j; } }
+      var r = waiting[pick], m = match(r), cost = r.P + r.S - m;
+      if (cost > budget && admitted > 0) break;
+      waiting.splice(pick, 1); budget -= cost; admitted++;
+      promptTok += r.P + r.S; hitTok += m;
+      pinned['g' + r.g] = 1; pinned['r' + r.id] = 1;
+      insert('g' + r.g, r.P, pinned); insert('r' + r.id, r.S, pinned);
+      waits.push(step - r.arrive);
+    }
+    step++;
+  }
+  waits.sort(function (x, y) { return x - y; });
+  var mean = waits.reduce(function (s, x) { return s + x; }, 0) / waits.length;
+  return { hit: hitTok / promptTok, prefillPerReq: (promptTok - hitTok) / reqs.length, meanWait: mean,
+    maxWait: waits[waits.length - 1], steps: step, queue: queue, promptTok: promptTok };
+}
+function ceiling09(G, A) {
+  var W = workload09(G, A, 5), seen = {}, tot = 0, must = 0;
+  W.reqs.forEach(function (r) { tot += r.P + r.S; must += r.S; if (!seen[r.g]) { seen[r.g] = 1; must += r.P; } });
+  return 1 - must / tot;
+}
+/*ENDSIM*/
+  var CAPS = [], c;
+  for (c = 2000; c <= 64000; c += 2000) CAPS.push(c);
+  var sweeps = {}, runs = {};
+  function $(id) { return document.getElementById(id); }
+  function run(G, A, cap, pol) { var k = G + '/' + A + '/' + cap + '/' + pol; if (!runs[k]) runs[k] = sim09(G, A, cap, pol); return runs[k]; }
+  function sweep(G, A) {
+    var k = G + '/' + A;
+    if (!sweeps[k]) {
+      var s = { lpm: [], fcfs: [] }, i;
+      for (i = 0; i < CAPS.length; i += 2) { s.lpm.push([CAPS[i], run(G, A, CAPS[i], 'lpm').hit]); s.fcfs.push([CAPS[i], run(G, A, CAPS[i], 'fcfs').hit]); }
+      s.ceil = ceiling09(G, A);
+      sweeps[k] = s;
+    }
+    return sweeps[k];
+  }
+  function css(n, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(n) : ''; return (v && v.trim()) || fb; }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 380;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); return { g: g, w: w, h: h };
+  }
+  function fmt(n) { return Math.round(n).toLocaleString('en-US'); }
+  function draw(G, A, cap, pol) {
+    var C = fit(), g = C.g, w = C.w, h = C.h, S = sweep(G, A);
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), acc2 = css('--accent-2', '#d97706');
+    var col = { lpm: acc, fcfs: acc2 };
+    g.clearRect(0, 0, w, h);
+    var L = 52, R = 16, T = 14, H1 = h * 0.52 - 30, PW = w - L - R;
+    function X(v) { return L + (v - 2000) / 62000 * PW; }
+    function Y(v) { return T + H1 - v * H1; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(L, T); g.lineTo(L, T + H1); g.lineTo(L + PW, T + H1); g.stroke();
+    g.font = '11px sans-serif'; g.fillStyle = mute; g.textAlign = 'right';
+    [0, 0.25, 0.5, 0.75, 1].forEach(function (v) { g.fillText(Math.round(v * 100) + '%', L - 6, Y(v) + 4); });
+    g.textAlign = 'center';
+    [2000, 16000, 32000, 48000, 64000].forEach(function (v) { g.fillText(fmt(v), X(v), T + H1 + 14); });
+    g.fillText('cache capacity (tokens)', L + PW / 2, T + H1 + 28);
+    g.setLineDash([5, 4]); g.strokeStyle = mute; g.beginPath(); g.moveTo(L, Y(S.ceil)); g.lineTo(L + PW, Y(S.ceil)); g.stroke(); g.setLineDash([]);
+    g.textAlign = 'left'; g.fillText('ceiling ' + (S.ceil * 100).toFixed(1) + '%', L + 6, Y(S.ceil) - 5);
+    ['fcfs', 'lpm'].forEach(function (p) {
+      g.strokeStyle = col[p]; g.lineWidth = p === pol ? 2.5 : 1.5; g.beginPath();
+      S[p].forEach(function (pt, i) { if (i) g.lineTo(X(pt[0]), Y(pt[1])); else g.moveTo(X(pt[0]), Y(pt[1])); });
+      g.stroke();
+    });
+    var cur = run(G, A, cap, pol);
+    g.fillStyle = ink; g.beginPath(); g.arc(X(cap), Y(cur.hit), 5, 0, 2 * Math.PI); g.fill();
+    g.fillStyle = acc; g.fillText('longest prefix first', L + PW - 150, Y(0.18)); g.fillStyle = acc2; g.fillText('first come, first served', L + PW - 150, Y(0.08));
+    // bottom: queue length over steps for both orders at this cache size
+    var T2 = h * 0.52 + 14, H2 = h - T2 - 30, a = run(G, A, cap, 'lpm'), b = run(G, A, cap, 'fcfs');
+    var maxS = Math.max(a.queue.length, b.queue.length, 60), maxQ = Math.max(10, Math.max.apply(null, a.queue), Math.max.apply(null, b.queue));
+    function X2(s) { return L + s / maxS * PW; }
+    function Y2(q) { return T2 + H2 - q / maxQ * H2; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(L, T2); g.lineTo(L, T2 + H2); g.lineTo(L + PW, T2 + H2); g.stroke();
+    g.fillStyle = mute; g.textAlign = 'right'; g.fillText(String(maxQ), L - 6, T2 + 8); g.fillText('0', L - 6, T2 + H2 + 4);
+    g.textAlign = 'center'; g.fillText('engine step (waiting queue length at cache = ' + fmt(cap) + ' tokens)', L + PW / 2, T2 + H2 + 16);
+    [['fcfs', b], ['lpm', a]].forEach(function (pr) {
+      g.strokeStyle = col[pr[0]]; g.lineWidth = pr[0] === pol ? 2.5 : 1.5; g.beginPath();
+      pr[1].queue.forEach(function (q, i) { if (i) g.lineTo(X2(i), Y2(q)); else g.moveTo(X2(i), Y2(q)); });
+      g.stroke();
+    });
+  }
+  function update() {
+    var cap = +$('w09-cap').value, pol = $('w09-pol').value, G = +$('w09-g').value, A = +$('w09-a').value;
+    var R = run(G, A, cap, pol), O = run(G, A, cap, pol === 'lpm' ? 'fcfs' : 'lpm');
+    $('w09-cap-v').textContent = fmt(cap); $('w09-g-v').textContent = String(G); $('w09-a-v').textContent = String(A);
+    $('w09-hit').textContent = (R.hit * 100).toFixed(1) + '%';
+    $('w09-oth').textContent = (O.hit * 100).toFixed(1) + '%';
+    $('w09-steps').textContent = String(R.steps);
+    $('w09-wait').textContent = R.meanWait.toFixed(1) + ' / ' + R.maxWait;
+    $('w09-pf').textContent = fmt(R.prefillPerReq);
+    $('w09-gb').textContent = (cap * 327680 / 1e9).toFixed(2) + ' GB';
+    draw(G, A, cap, pol);
+  }
+  ['w09-cap', 'w09-g', 'w09-a'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w09-pol').addEventListener('change', update);
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

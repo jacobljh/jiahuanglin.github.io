@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Mixture of Experts lesson 10: hiding the all-to-all. Split the batch into two micro-batches and compute one while the other's tokens travel, so a layer costs closer to max(compute, communication) than their sum. Derive the speed-up, count what communication kernels steal from compute, and read how DeepSeek's DualPipe, dual-batch overlap and DeepEP apply it.">
+<title>10 · Hiding the all-to-all | Mixture of Experts, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">Mixture of Experts</a><span class="crumb">/</span><span class="crumb">10 · Hiding the all-to-all</span><span class="step-pill">lesson 10 / 14</span></div></header>
+<main>
+
+<h1>Hiding the all-to-all</h1>
+<p class="subtitle">Inside one batch, an MoE layer cannot compute its experts until the tokens arrive, and cannot start the next layer until the results come back, so the matmul units wait through every exchange. Two independent micro-batches break the chain: one computes while the other's tokens are in flight. At best that turns the sum of compute and communication into the larger of the two, and the communication kernels charge a fee in compute for doing it.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Overlap does not make communication cheaper; it makes it concurrent. The gain has a ceiling, 2× when the two costs are equal and less otherwise, and a price: the kernels that move data run on the same streaming multiprocessors (SMs) the matmuls need. Every production system in this lesson, DualPipe for training, dual-batch overlap for serving, DeepEP's kernels underneath, is a way of making the two lanes line up while paying as little of that price as possible.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 09</b>The all-to-all can take as long as the expert computation, and the GPUs sit idle while it runs.</span>
+  <span class="this"><b>This step</b>Split the work into two micro-batches and compute one while the other is in flight, with communication kernels that take as few of the compute units as possible.</span>
+  <span><b>Forces 11</b>At this scale and in low precision, tiny numerical errors in the router flip discrete choices.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Five moves. (1) See why one batch has to wait: the layer is a chain. (2) Split it in two, derive the best possible speed-up as a function of the comm/compute ratio, and see what stops a real schedule reaching it. (3) Count the hidden cost: SMs given to communication are taken from compute, and say precisely which DeepEP path avoids that. (4) Read DualPipe, the training schedule, at the level the DeepSeek-V3 report describes it. (5) Read the inference version: dual-batch overlap and a five-stage decode pipeline.
+</div>
+
+<h2>1 · One batch is a chain</h2>
+
+<p>Lesson 9 wrote an expert-parallel layer as route, dispatch, expert matmuls, combine. Each step needs the one before it: the experts cannot run on tokens that have not arrived, the weighted sum cannot form before the results come back, and the next layer's attention needs that sum. On one batch the timeline is a relay, and only one runner moves at a time:</p>
+
+<p class="math block">attention → dispatch → experts → combine → attention → dispatch → …</p>
+
+<p>Call the layer's compute time 1 and its communication time <span class="math">r</span>, the ratio lesson 9 derived. Run in sequence, the layer takes <span class="math">1 + r</span>, and the matmul units are idle for a fraction <span class="math">r/(1 + r)</span> of it: 50.0% at <span class="math">r</span> = 1, which is about where the DeepSeek-V3 report puts cross-node expert parallelism, and 67.6% at the 2.09 of lesson 9's napkin model. The network and the tensor cores are both expensive, and in a chain each waits for the other.</p>
+
+<p>One change of bookkeeping from lesson 9: here "compute" is everything the tensor cores do in the layer, attention included. Lesson 9's 2.09 counted only the expert matmuls, so with attention on the compute side the same exchange gives a smaller <span class="math">r</span>: about 1.05 if attention costs as much as the experts, which is the widget's default split.</p>
+
+<p>Nothing in the hardware forces this. The links can move bytes while the tensor cores multiply. What forces it is the data dependency, and that holds only <em>within</em> one batch. Tokens from two different batches do not depend on each other at all.</p>
+
+<h2>2 · Two micro-batches</h2>
+
+<p>Split the batch into two halves, A and B, each with half the work. Start A's attention; when A's tokens leave for their experts, compute B's attention; when B's tokens leave, A's have arrived and its experts can run; and so on. Each half is still a chain, but the two chains interleave so that one is on the network while the other is on the tensor cores.</p>
+
+<p>If the interleave were perfect, one layer would cost the busier of the two lanes:</p>
+
+<p class="math block">time with overlap = max(1, r)      speed-up = (1 + r) / max(1, r)</p>
+
+<table>
+<tr><th>comm ÷ compute r</th><th>0.5</th><th>0.65</th><th>1</th><th>2</th><th>2.09</th><th>3</th></tr>
+<tr><td>best speed-up</td><td>1.500</td><td>1.650</td><td>2.000</td><td>1.500</td><td>1.478</td><td>1.333</td></tr>
+</table>
+
+<p>The ceiling is 2×, reached only when communication and compute take equal time. Far from 1, whichever lane is longer still dominates: overlap hides the shorter lane inside the longer, it does not remove the longer. That is why the V3 report conditions its overlap claim on keeping the computation-to-communication ratio constant as the model scales. Once overlap is in place, any ratio up to 1 costs the same layer time as no communication at all, so a ratio near 1 is the most communication that can be hidden for free.</p>
+
+<p>A real schedule falls short of the formula for two reasons the widget below makes visible. <strong>Start and end:</strong> the first attention and the last combine have nothing to overlap with. <strong>Phases that do not line up:</strong> A's dispatch hides B's attention only if they take the same time, and they need not. In lesson 9's numbers the combine is twice the dispatch (BF16 back, FP8 out), so one micro-batch's short dispatch cannot cover the other's attention, and someone waits. The DeepSeek inference description asks for "two micro-batches with similar computational workloads" for exactly this reason. Splitting also halves each matmul, which costs some GEMM efficiency; the model below ignores that.</p>
+
+<h2>3 · The hidden cost: who moves the bytes</h2>
+
+<p>Moving data across NVLink and InfiniBand in an all-to-all is not free for the GPU. The kernels that pack tokens, issue the transfers, forward them from IB to NVLink inside a node and reduce the results run on SMs, the same units the matmuls use. Under overlap, the SMs running communication are not running matmuls.</p>
+
+<p>The DeepSeek-V3 report is specific: its cross-node all-to-all kernels partition 20 SMs into 10 communication channels, and in its suggestions for future hardware it notes that allocating "20 out of the 132 SMs available in the H800 GPU" to communication "will limit the computational throughput", since the tensor cores in those SMs sit unused. Twenty of 132 is 15.2% of the chip. If the matmuls get the other 112, they run 132/112 = 1.179 times slower, so at <span class="math">r</span> = 1 the best layer time is 1.179 instead of 1 and the ceiling falls from 2× to 1.697×.</p>
+
+<p>The trade cuts both ways. Give communication too few SMs and it slows, and the overlapped layer can end up slower than no overlap at all. Give it too many and compute pays for idle channels. DeepEP's "normal" kernels, used for training and prefill, let the caller set the SM count (its README example uses 24). The widget treats 20 SMs as enough to drive the links at full speed, following the V3 report, and slows communication in proportion below that; the proportional slowdown is this lesson's assumption, not a measurement.</p>
+
+<div class="callout bad"><div class="label">"Zero-SM" is a claim about one path, and it is dated</div>DeepEP's README of March 2025 describes a hook-based overlap for its <em>low-latency</em> kernels, the pure-RDMA path for decoding: the receive returns a hook, the RDMA transfer runs in the background and the received data is ready once the hook is called, and the overlap happens "without any SM occupation". That property belongs to that receive path only; the normal kernels use SMs. And as of late 2026 the current README (DeepEP V2) has removed the first version and states that EP dispatch and combine require GPU SMs and that zero-SM RDMA EP is not supported. Say "DeepEP's March 2025 low-latency receive hook used no SMs", not "DeepEP is zero-SM".</div>
+
+<div class="widget" id="w10">
+  <div class="title">Two lanes, one batch or two</div>
+  <div class="hint">A timeline of four MoE layers on one GPU. The upper chart is one batch in sequence; the lower one is the same work as two micro-batches (purple and amber) sharing a compute lane and a communication lane. Compute per layer is 1 unit; slide the comm/compute ratio, the SMs given to communication (of an H800's 132), and the attention share of compute. The "receive hook" option models a communication path that uses no SMs, which in DeepEP's March 2025 README applied only to the low-latency decode kernels.</div>
+  <div class="controls">
+    <label class="inline">comm ÷ compute r <input type="range" id="w10-r" min="0.2" max="3" step="0.05" value="1"> <span class="val" id="w10-r-v">1.00</span></label>
+    <label class="inline">SMs for comm <input type="range" id="w10-s" min="2" max="40" step="2" value="20"> <span class="val" id="w10-s-v">20 of 132</span></label>
+    <label class="inline">attention share of compute <input type="range" id="w10-a" min="0.2" max="0.8" step="0.05" value="0.5"> <span class="val" id="w10-a-v">0.50</span></label>
+    <label class="inline">comm path <select id="w10-m"><option value="sm">kernels on SMs</option><option value="hook">receive hook, no SMs</option></select></label>
+  </div>
+  <canvas id="w10-canvas" style="height:360px" aria-label="Gantt chart of compute and communication lanes for one batch in sequence and for two overlapped micro-batches"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">layer time, one batch</div><div class="v" id="w10-t0">—</div></div>
+    <div class="metric"><div class="k">layer time, two micro-batches</div><div class="v" id="w10-t1">—</div></div>
+    <div class="metric"><div class="k">speed-up</div><div class="v" id="w10-x">—</div></div>
+    <div class="metric"><div class="k">ideal max(compute, comm)</div><div class="v" id="w10-b">—</div></div>
+    <div class="metric"><div class="k">compute lane idle</div><div class="v" id="w10-i">—</div></div>
+    <div class="metric"><div class="k">matmul slowdown from SM share</div><div class="v" id="w10-c">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// each micro-batch is a chain per layer: attn (compute) → dispatch (comm) → experts (compute) → combine (comm)
+var cSlow = hook ? 1 : 132 / (132 - s);               // matmuls lose the SMs given to communication
+var mSlow = hook ? 1 : Math.max(1, 20 / s);            // below ~20 SMs the links are not kept busy (assumption)
+// greedy list scheduling on two lanes: repeatedly start whichever micro-batch's next task can start first
+while (left &gt; 0) {
+  for (mb = 0; mb &lt; 2; mb++) {
+    var task = next task of mb;
+    var start = Math.max(end[mb], free[task.lane]);    // its own previous task, and the lane, must be free
+    if (start &lt; bestStart) { bestStart = start; best = mb; }
+  }
+  schedule(best, bestStart);                           // lane busy until start + duration
+}
+// ideal steady state: the busier lane sets the layer time
+var ideal = Math.max(1 * cSlow, r * mSlow);           // versus 1 + r with no overlap</code></pre>
+  </details>
+</div>
+
+<p>At the default, <span class="math">r</span> = 1 with 20 SMs for communication, four layers take 2.000 units each in sequence and 1.330 each overlapped: a speed-up of 1.504, against the 1.697 ceiling, and the compute lane's idle share falls from 50.0% to 11.4%. The gap is start-up, wind-down and mismatched phases; over 58 layers the same schedule reaches 1.261 per layer (1.586×). Drop the SMs to 10 and communication runs at half speed: the overlapped layer takes 2.068, <em>slower</em> than no overlap. Raise them to 40 and the matmuls lose 30% of the chip: 1.518. Across even SM counts from 2 to 40, 20 gives the shortest layer for this setting. Switch to the receive hook and the layer drops to 1.229 (1.627×): the SM fee was real money.</p>
+
+<h2>4 · Training: DualPipe</h2>
+
+<p>Training has a second source of communication and a second source of idle time: pipeline parallelism, which DeepSeek-V3 used 16-way alongside its 64-way expert parallelism. Its schedule, DualPipe, extends the two-micro-batch idea to forward and backward work. As the V3 report describes it:</p>
+
+<ul>
+<li>The key idea is to overlap computation and communication "within a pair of individual forward and backward chunks". Each chunk is divided into four components: attention, all-to-all dispatch, MLP, and all-to-all combine. For the backward chunk, attention and MLP are further split into backward for input and backward for weights.</li>
+<li>The components of a forward chunk and a backward chunk are rearranged against each other, and the ratio of SMs given to communication versus computation is adjusted by hand, so that both the all-to-all and the pipeline communication "can be fully hidden during execution".</li>
+<li>It uses bidirectional pipeline scheduling, feeding micro-batches from both ends of the pipeline at once.</li>
+</ul>
+
+<p>The pairing is the same trick as section 2 with better partners. A forward chunk and a backward chunk belong to different micro-batches, so they share no dependency, and a backward chunk has roughly twice the compute of a forward one, which gives more matmul time to hide each exchange behind. The same input/weight split underlies the zero-bubble schedule in the table's second row; there, the weight-gradient part, which the previous pipeline stage does not wait for, is what a schedule can move. The report does not spell out where DualPipe places it. The report's comparison of pipeline bubbles, with <span class="math">F</span>, <span class="math">B</span>, <span class="math">W</span> the forward, full-backward and weight-backward chunk times and <span class="math">F&amp;B</span> an overlapped forward-and-backward pair:</p>
+
+<table>
+<tr><th>schedule</th><th>bubble</th></tr>
+<tr><td>1F1B</td><td><span class="math">(PP − 1)(F + B)</span></td></tr>
+<tr><td>ZB1P (zero-bubble)</td><td><span class="math">(PP − 1)(F + B − 2W)</span></td></tr>
+<tr><td>DualPipe</td><td><span class="math">(PP/2 − 1)(F&amp;B + B − 3W)</span></td></tr>
+</table>
+
+<p>At 16 pipeline stages the first factor goes from 15 to 7. The report's headline claim is conditional: as long as the computation-to-communication ratio is held constant, fine-grained experts can be spread across nodes with "near-zero all-to-all communication overhead". That is the condition from section 2 restated: overlap pays only while compute is there to hide behind.</p>
+
+<h2>5 · Inference: dual-batch overlap</h2>
+
+<p>Serving has no backward pass, so the partner for a micro-batch's communication has to be another micro-batch. The V3 report (December 2024) says that in prefill they "simultaneously process two micro-batches with similar computational workloads", overlapping the attention and MoE of one with the dispatch and combine of the other. For decoding it described the same idea as exploratory, overlapping the attention of one micro-batch with the dispatch, MoE and combine of the other.</p>
+
+<p>The DeepSeek inference-system overview published about 1 March 2025 describes the deployed version: dual-batch overlap, and in decoding the attention layer split into two steps, giving a <strong>five-stage pipeline</strong>. Matmuls and dispatch run in FP8; the core of attention and the combine run in BF16. DeepEP's low-latency kernels are the path that library provides for decoding, the one whose March 2025 receive hook needed no SMs. A shared expert (lesson 6) fits this picture naturally: it needs no dispatch, so it is compute that is always available to run while the routed tokens travel.</p>
+
+<div class="topic-grid">
+<div class="topic-card"><div class="k">send fewer bytes</div><div class="v">Lesson 9</div><div class="s">FP8 dispatch, node-limited routing, one IB crossing per node. Lowers r.</div></div>
+<div class="topic-card"><div class="k">hide the rest</div><div class="v">This lesson</div><div class="s">Two micro-batches (or a forward and a backward chunk) so the lanes run at once. Turns 1 + r into about max(1, r).</div></div>
+<div class="topic-card"><div class="k">charge less for moving</div><div class="v">This lesson</div><div class="s">Few SMs for communication, tuned by hand; hook-based receive where available. Keeps the max close to 1.</div></div>
+</div>
+
+<h2>Where this points next</h2>
+
+<p>The systems side of a sparse model is now in place: experts sharded across GPUs, tokens shipped to them in FP8, and the exchange hidden behind the other micro-batch's matmuls. Every one of those choices pushes precision down and scale up. The tokens travel as 8-bit values, the matmuls run in FP8, and the router's scores, computed for hundreds of experts on hundreds of GPUs, decide which experts each token reaches. A dense layer that rounds a number slightly differently produces a slightly different number. A router that rounds a score slightly differently can produce a different <em>expert</em>. At this scale and in low precision, tiny numerical errors in the router flip discrete choices. Lesson 11 measures how often, and lists the fixes that became standard.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Within one batch an MoE layer is a chain (attention → dispatch → experts → combine), so the matmul units idle for <span class="math">r/(1 + r)</span> of it. <strong>Two micro-batches</strong> let one compute while the other communicates: at best the layer costs <strong>max(1, r)</strong> instead of <strong>1 + r</strong>, a ceiling of 2× at r = 1. Real schedules lose some to start-up and mismatched phases (toy timeline at r = 1: 1.50× over four layers, 1.59× over 58). <strong>Communication kernels run on SMs</strong>: DeepSeek-V3 gave 20 of an H800's 132 to them, which caps the gain at 1.70× at r = 1; too few SMs and overlap is slower than none. DeepEP's <strong>low-latency receive hook</strong> used no SMs in its March 2025 README; that was one path, and the current README says SMs are required. <strong>DualPipe</strong> pairs forward and backward chunks split into attention, dispatch, MLP and combine; <strong>dual-batch overlap</strong> with a five-stage decode pipeline does it for serving.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does a single batch leave the GPU idle during the all-to-all? <em>(§1 — the layer is a dependency chain: experts need the dispatched tokens, the next layer needs the combined results.)</em></li>
+<li>With comm/compute ratio r, what is the best speed-up from two-micro-batch overlap? <em>(§2 — (1 + r)/max(1, r); 2× at r = 1, less on either side.)</em></li>
+<li>Why can't a real two-micro-batch schedule reach max(compute, comm)? <em>(§2 — start-up and wind-down, and phases of unequal length: one micro-batch's dispatch must cover the other's attention.)</em></li>
+<li>What does overlap cost, and how much did DeepSeek-V3 pay? <em>(§3 — communication kernels run on SMs; 20 of 132 on an H800, so the matmuls run about 1.18× slower.)</em></li>
+<li>Is DeepEP "zero-SM"? <em>(§3 — no: only its low-latency receive hook was, per the March 2025 README; normal kernels use a configurable number of SMs, and the current README says SMs are required.)</em></li>
+<li>What does DualPipe overlap, and how does it split the work? <em>(§4 — a forward chunk with a backward chunk; each chunk is attention, dispatch, MLP, combine, with backward split into input and weight parts.)</em></li>
+<li>How does DeepSeek overlap communication at inference? <em>(§5 — two micro-batches of similar workload; in decode, attention split in two for a five-stage pipeline.)</em></li>
+<li>When does overlapping all-to-all with compute stop helping? <em>(§2 — when one lane dominates: at r = 3 the ceiling is 1.33×; you then need fewer bytes or faster links.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+DualPipe, the 20-SM communication kernels, the 1:1 ratio and the prefill/decode overlap: <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a>. Dispatch/combine kernels, configurable SMs and the low-latency receive hook: <a href="https://github.com/deepseek-ai/DeepEP/blob/1fc40d50f3b199758b57b775e85c1d01080482d9/README.md">DeepEP README (March 2025)</a>; the current version and its statement that zero-SM RDMA EP is not supported: <a href="https://github.com/deepseek-ai/DeepEP">deepseek-ai/DeepEP</a>. Dual-batch overlap and the five-stage decode pipeline: <a href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md">DeepSeek-V3/R1 Inference System Overview</a>. Pipeline parallelism background: <a href="../cs336/lessons/09_model_parallel.html">cs336 · 09</a>.
+</div>
+
+<footer class="lesson-nav"><a href="09_expert_parallelism.html"><span class="dir">Previous</span><span class="ttl">09 · Expert parallelism</span></a><a class="next" href="11_stability_at_scale.html"><span class="dir">Next</span><span class="ttl">11 · Stability at scale</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w10-canvas');
+  if (!cv) return;
+  var SMS = 132, SAT = 20, LAYERS = 4, cache = {};
+  function $(id) { return document.getElementById(id); }
+  function simulate(o) {
+    var L = o.L, comp = 1, comm = o.r, dispShare = 1 / 3;
+    var serial = [], t = 0;
+    for (var l = 0; l < L; l++) {
+      [['attn', 'compute', comp * o.a], ['dispatch', 'comm', comm * dispShare], ['experts', 'compute', comp * (1 - o.a)], ['combine', 'comm', comm * (1 - dispShare)]]
+        .forEach(function (p) { serial.push({ mb: 0, layer: l, kind: p[0], lane: p[1], t0: t, t1: t + p[2] }); t += p[2]; });
+    }
+    var cSlow = o.hook ? 1 : SMS / (SMS - o.s), mSlow = o.hook ? 1 : Math.max(1, SAT / Math.max(o.s, 1e-9));
+    var tasks = [];
+    for (var mb = 0; mb < 2; mb++) for (l = 0; l < L; l++) {
+      tasks.push({ mb: mb, layer: l, kind: 'attn', lane: 'compute', dur: comp * o.a / 2 * cSlow });
+      tasks.push({ mb: mb, layer: l, kind: 'dispatch', lane: 'comm', dur: comm * dispShare / 2 * mSlow });
+      tasks.push({ mb: mb, layer: l, kind: 'experts', lane: 'compute', dur: comp * (1 - o.a) / 2 * cSlow });
+      tasks.push({ mb: mb, layer: l, kind: 'combine', lane: 'comm', dur: comm * (1 - dispShare) / 2 * mSlow });
+    }
+    var next = [0, 0], end = [0, 0], free = { compute: 0, comm: 0 }, per = 4 * L, done = [], left = tasks.length;
+    while (left > 0) {
+      var best = -1, bestStart = Infinity;
+      for (mb = 0; mb < 2; mb++) {
+        if (next[mb] >= per) continue;
+        var task = tasks[mb * per + next[mb]], st = Math.max(end[mb], free[task.lane]);
+        if (st < bestStart - 1e-12) { bestStart = st; best = mb; }
+      }
+      var tk = tasks[best * per + next[best]];
+      tk.t0 = bestStart; tk.t1 = bestStart + tk.dur; free[tk.lane] = tk.t1; end[best] = tk.t1; next[best]++; left--; done.push(tk);
+    }
+    var span = Math.max(end[0], end[1]), busy = 0;
+    done.forEach(function (x) { if (x.lane === 'compute') busy += x.dur; });
+    var serialSpan = t, serialBusy = L * comp;
+    return { serial: serial, overlap: done, serialLayer: serialSpan / L, overlapLayer: span / L, speedup: serialSpan / span,
+      idleSerial: 1 - serialBusy / serialSpan, idleOverlap: 1 - busy / span, steady: Math.max(comp * cSlow, comm * mSlow), cSlow: cSlow, mSlow: mSlow };
+  }
+  function settings() {
+    return { r: +$('w10-r').value, s: +$('w10-s').value, a: +$('w10-a').value, hook: $('w10-m').value === 'hook', L: LAYERS };
+  }
+  function result(o) {
+    var key = [o.r, o.s, o.a, o.hook].join(',');
+    if (!cache[key]) cache[key] = simulate(o);
+    return cache[key];
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 360;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function draw(R) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#6d4aff'), amb = css('--amber', '#d97706');
+    g.clearRect(0, 0, w, h);
+    var L = 112, PW = w - L - 16, tmax = Math.max(R.serial[R.serial.length - 1].t1, R.overlapLayer * LAYERS);
+    function X(t) { return L + t / tmax * PW; }
+    var laneH = 30, blocks = [
+      { title: 'one batch, in sequence', y: 22, tasks: R.serial },
+      { title: 'two micro-batches, overlapped', y: 22 + 2 * laneH + 54, tasks: R.overlap }
+    ];
+    g.font = '12px sans-serif'; g.textBaseline = 'middle';
+    blocks.forEach(function (b) {
+      g.fillStyle = ink; g.textAlign = 'left'; g.fillText(b.title, L, b.y - 12);
+      [['compute', 0], ['comm', 1]].forEach(function (ln) {
+        var y = b.y + ln[1] * laneH;
+        g.fillStyle = mute; g.textAlign = 'right'; g.fillText(ln[0] === 'compute' ? 'compute lane' : 'comm lane', L - 8, y + laneH / 2);
+        g.strokeStyle = mute; g.globalAlpha = 0.3; g.strokeRect(L, y + 2, PW, laneH - 4); g.globalAlpha = 1;
+        b.tasks.forEach(function (tk) {
+          if (tk.lane !== ln[0]) return;
+          var x0 = X(tk.t0), x1 = X(tk.t1);
+          g.fillStyle = tk.mb === 0 ? acc : amb;
+          g.globalAlpha = tk.lane === 'comm' ? 0.5 : (tk.kind === 'attn' ? 0.7 : 1);
+          g.fillRect(x0, y + 4, Math.max(1, x1 - x0 - 1), laneH - 8); g.globalAlpha = 1;
+          if (x1 - x0 > 26) { g.fillStyle = '#fff'; g.textAlign = 'center'; g.font = '10px sans-serif';
+            g.fillText(tk.kind === 'attn' ? 'attn' : tk.kind === 'experts' ? 'exp' : tk.kind === 'dispatch' ? 'disp' : 'comb', (x0 + x1) / 2, y + laneH / 2); g.font = '12px sans-serif'; }
+        });
+      });
+      var endT = b.tasks.reduce(function (m, tk) { return Math.max(m, tk.t1); }, 0);
+      g.strokeStyle = ink; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(X(endT), b.y); g.lineTo(X(endT), b.y + 2 * laneH); g.stroke(); g.setLineDash([]);
+    });
+    // time axis
+    var ya = h - 22;
+    g.strokeStyle = mute; g.beginPath(); g.moveTo(L, ya); g.lineTo(L + PW, ya); g.stroke();
+    g.fillStyle = mute; g.textAlign = 'center'; g.textBaseline = 'alphabetic';
+    for (var k = 0; k <= Math.floor(tmax); k++) { g.fillText(String(k), X(k), ya + 14); }
+    g.textAlign = 'right'; g.fillText('time (1 unit = one layer of compute)', L + PW, ya - 6);
+  }
+  function update() {
+    var o = settings(), R = result(o);
+    $('w10-r-v').textContent = o.r.toFixed(2);
+    $('w10-s-v').textContent = o.hook ? '0 (hook)' : o.s + ' of 132';
+    $('w10-a-v').textContent = o.a.toFixed(2);
+    $('w10-t0').textContent = R.serialLayer.toFixed(3);
+    $('w10-t1').textContent = R.overlapLayer.toFixed(3);
+    $('w10-x').textContent = R.speedup.toFixed(3) + '×';
+    $('w10-b').textContent = R.steady.toFixed(3) + ' (' + ((1 + o.r) / R.steady).toFixed(3) + '×)';
+    $('w10-i').textContent = (100 * R.idleSerial).toFixed(1) + '% → ' + (100 * R.idleOverlap).toFixed(1) + '%';
+    $('w10-c').textContent = '×' + R.cSlow.toFixed(3) + (R.mSlow > 1 ? ' · comm ×' + R.mSlow.toFixed(2) + ' slower' : '');
+    draw(R);
+  }
+  ['w10-r', 'w10-s', 'w10-a'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w10-m').addEventListener('change', update);
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,360 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 13: sampling token by token can leave a required format. Compile the format into an automaton, turn each automaton state into a mask over the vocabulary, apply it before sampling, precompute what does not depend on the stack, and jump over strings the grammar forces.">
+<title>13 · Structured output | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">13 · Structured output</span><span class="step-pill">lesson 13 / 19</span></div></header>
+<main>
+
+<h1>Structured output</h1>
+<p class="subtitle">A program that calls a model wants JSON that parses, every time. Sampling cannot promise that: a small chance of a wrong token at every step compounds over a long output. The fix is to make the wrong tokens impossible. Compile the format into an automaton, turn the automaton's state into a mask over the vocabulary, and apply the mask to the logits before sampling. The engineering problem is doing that at every step for a 128,000-token vocabulary in microseconds, and the answer is to precompute almost all of it.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A format is a language, and a language has a recogniser: a finite automaton for a regular expression, a pushdown automaton for a grammar with nesting. The recogniser's state at any moment decides which characters may come next, and therefore which tokens. So a constraint is a function from automaton state to a set of legal tokens. Everything in this lesson is about computing that function cheaply: precompute it per state when the state space is finite, split it into a precomputable part and a small runtime part when a stack makes the state space unbounded, and skip the model entirely when the set has one element.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 12</b>Some outputs must also obey a format, and sampling token by token can wander out of it.</span>
+  <span class="this"><b>This step</b>Compile the grammar into a token mask applied before sampling, precomputing what does not depend on the stack, so constrained decoding costs microseconds per token.</span>
+  <span><b>Forces 14</b>One GPU's memory and bandwidth cap the model size and the batch; serving bigger models needs several GPUs.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Show why "the model is usually right about the format" is not enough. (2) Compile a regular expression into a finite automaton and its states into token masks. (3) Count what a mask costs per step, with and without precomputation. (4) Add nesting: a pushdown automaton, and XGrammar's split into context-independent and context-dependent tokens. (5) Skip the model where the grammar leaves no choice (jump-forward), and handle the tokenizer at the seams. (6) Put the mask in the engine's step loop.
+</div>
+
+<h2>1 · Usually right is not enough</h2>
+
+<p>Suppose a model puts a probability <span class="math">ε</span> on tokens that would break the format at each step, and the output is <span class="math">T</span> tokens long. If the steps were independent, the chance that the whole output is well formed would be</p>
+
+<p class="math block">P(valid) = (1 − ε)<sup>T</sup></p>
+
+<p>At <span class="math">ε</span> = 1% and <span class="math">T</span> = 200 that is 13.4%; even at <span class="math">ε</span> = 0.1% it is 81.9%. The steps are not really independent, and a strong model's <span class="math">ε</span> on a format it knows is small, so treat these as an illustration of the shape, not a measurement: per-step errors compound, and long structured outputs are where they compound most. The widget's stand-in model, which puts about 5.4% of its probability on illegal tokens at a typical step, produces a well-formed object in 55% of 400 seeded runs.</p>
+
+<p>The fallbacks are poor. Retrying costs a whole generation each time (expected attempts are <span class="math">1/P(valid)</span>: 7.5 at 13.4%). Repairing the output after the fact guesses at what the model meant. A pipeline that chains calls fails at the first unparseable answer. The only fix that turns "probably JSON" into "JSON" is to make an illegal token impossible to sample.</p>
+
+<h2>2 · From a regular expression to a token mask</h2>
+
+<p>A regular expression compiles to a deterministic finite automaton: a finite set of states and a transition for each (state, character) pair, some states accepting. The decimal pattern <code>[0-9]+(\.[0-9]+)?</code> has four states: start, "in the integer part" (accepting), "just saw the dot", "in the fraction" (accepting). At any state the set of legal next characters is fixed.</p>
+
+<p>The model emits tokens, not characters. A token is legal in state <span class="math">s</span> if walking its characters through the automaton from <span class="math">s</span> never hits a missing transition. That gives, for every state, a set of legal tokens, and the Outlines paper made the key observation: the states are finite and known before generation starts, so the map</p>
+
+<p class="math block">σ : automaton state → set of legal vocabulary tokens</p>
+
+<p>can be built once, outside sampling. At run time each step is a lookup, which they describe as O(1) on average. The step then reads:</p>
+
+<pre><code>mask   = sigma[state]                 # precomputed bitmask over the vocabulary
+logits[~mask] = -inf                  # illegal tokens get zero probability
+token  = sample(softmax(logits))      # temperature, top-p, greedy: unchanged
+state  = walk(state, chars(token))    # advance the automaton by the token's characters</code></pre>
+
+<div class="callout"><div class="label">What the mask does to the distribution</div>Setting illegal logits to −∞ and renormalising gives, at each step, the model's distribution restricted to the legal tokens. That is a per-step conditioning, not the model's distribution over whole outputs conditioned on being valid: if the model would have preferred a path that becomes illegal three tokens later, the mask only acts when it gets there, and the mass is redistributed locally. A second effect is practical: forcing an answer straight into a rigid format leaves the model no room for the free text it might use to work things out. The usual remedy is a free-text field or a separate step before the constrained one, not a weaker constraint.</div>
+
+<h2>3 · What a mask costs per step</h2>
+
+<p>The vocabulary of Llama 3 has 128,256 tokens. A mask is one bit per token: 128,256 bits, 16,032 bytes, or 4,008 32-bit words. Applying it is a pass over the logits, the kind of elementwise work a GPU does in a tiny fraction of a decode step. The expensive part is <em>building</em> the mask: deciding legality for every token from the current state means walking each token's characters through the automaton, every step. With 128,256 tokens of a few characters each, that is several hundred thousand transitions per step per request, on the CPU, on the critical path between one forward pass and the next. Precomputing σ removes that work from the step entirely, which is why regular-expression constraints became cheap enough to leave on.</p>
+
+<p>Compilation is not free either, but it is paid per format, not per request. SGLang's paper measured the cost of forgetting that: redoing the automaton preprocessing for every request made their JSON benchmark's throughput 2.4× lower. Engines cache compiled grammars by their text.</p>
+
+<h2>4 · Nesting needs a stack</h2>
+
+<p>A regular expression cannot describe JSON in general. An object can contain an array that contains an object, to any depth, and recognising balanced brackets needs memory that grows with the depth. The recogniser for a context-free grammar is a <strong>pushdown automaton</strong>: a finite state plus a stack. Opening a bracket pushes, closing pops.</p>
+
+<p>That breaks the precomputation of section 2. The automaton's configuration is now (state, whole stack), and the number of possible stacks is unbounded, so there is no finite table σ to build. Checking every token against the full configuration at run time brings back the per-step cost section 3 removed.</p>
+
+<p><strong>XGrammar</strong> (Dong et al., MLSys 2025) splits the vocabulary at each automaton position into two kinds of token. <strong>Context-independent</strong> tokens can be validated from the position and the top of the stack alone; their legality is computed once, in a preprocessing phase, into what the paper calls an adaptive token mask cache (stored as the list of accepted or rejected tokens, whichever is shorter). <strong>Context-dependent</strong> tokens need the whole stack: typically tokens that close more than one level, whose legality depends on what lies below the top. Only those are checked at run time, against a persistent stack that shares common prefixes so it can branch and roll back cheaply. For Llama 3.1 with a JSON grammar, the paper counts 1,134 context-dependent tokens out of 128k, under 1% (1,134 of 128,256 is 0.88%).</p>
+
+<p>The widget's grammar shows the same split in miniature. Inside an array, the token <code>]</code> is legal whatever the depth, but <code>]]</code> needs at least two open arrays and <code>]}</code> needs exactly one; those are context-dependent and get checked against the stack (so are the openers, because the toy caps nesting at four), and every other token's legality comes from a table keyed by the position alone.</p>
+
+<p>The paper's measured numbers, with their conditions: mask generation <strong>under 40 µs per token</strong> for JSON Schema and for a JSON context-free grammar, and under 200 µs for XML and a Python DSL, measured with Llama-3.1-8B-Instruct on an AMD Ryzen 9 7950X CPU and an RTX 4090; up to 3× faster than the best baseline on JSON Schema and over 100× on the context-free grammar; and, inside an engine, up to 80× end-to-end speedup for structured generation on an H100, with "near-zero overhead" relative to unconstrained generation. The last part comes from where the work runs: the mask is computed on the CPU while the GPU runs the forward pass, and the two meet just before sampling. For scale, vLLM's V1 announcement put the GPU time of a Llama-8B step on an H100 as low as about 5 ms; a mask built in tens of microseconds on the CPU in parallel with that step adds nothing to it, provided it finishes first. SGLang's v0.4 release adopted XGrammar as a backend, reporting up to 10× faster JSON decoding than other open-source solutions.</p>
+
+<div class="widget" id="w13">
+  <div class="title">A grammar mask, step by step</div>
+  <div class="hint">The grammar: <code>{"id":</code> an integer <code>,"xs":</code> an array <code>}</code>, where an array holds integers or arrays, nested up to four deep. The vocabulary is 43 tokens, some spanning several grammar pieces (<code>7,</code>, <code>]}</code>, <code>[[2</code>), some never legal (<code>null</code>). A seeded stand-in model gives each token a logit; "skill" is how much it favours legal tokens. Step through one generation. Bars: the model's probabilities before the mask (grey = masked out, blue = kept; orange outline = context-dependent, checked against the stack). Above: the output so far (blue = sampled, green = jumped over, red = the token that broke the format).</div>
+  <div class="controls">
+    <label class="inline">step <input type="range" id="w13-t" min="0" max="40" step="1" value="4"> <span class="val" id="w13-t-v">4</span></label>
+    <label class="inline">mode <select id="w13-mode"><option value="jump" selected>mask + jump-forward</option><option value="mask">mask only</option><option value="none">no mask</option></select></label>
+    <label class="inline">model skill <input type="range" id="w13-k" min="3" max="10" step="1" value="7"> <span class="val" id="w13-k-v">7</span></label>
+    <label class="inline">seed <input type="range" id="w13-s" min="1" max="8" step="1" value="6"> <span class="val" id="w13-s-v">6</span></label>
+  </div>
+  <canvas id="w13-canvas" style="height:360px" aria-label="Output tokens so far, and bars of the stand-in model's probability for each of 43 vocabulary tokens with masked ones greyed out"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">this step</div><div class="v" id="w13-tok">—</div></div>
+    <div class="metric"><div class="k">legal tokens</div><div class="v" id="w13-leg">—</div></div>
+    <div class="metric"><div class="k">checked vs stack</div><div class="v" id="w13-cd">—</div></div>
+    <div class="metric"><div class="k">illegal mass before mask</div><div class="v" id="w13-ill">—</div></div>
+    <div class="metric"><div class="k">output valid</div><div class="v" id="w13-ok">—</div></div>
+    <div class="metric"><div class="k">forward passes · tokens</div><div class="v" id="w13-fw">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// is a token legal from configuration s? walk its characters through the pushdown automaton
+function legal(s, tok) { return tok === '&lt;eos&gt;' ? s.m === 'done' : walk(s, tok) !== null; }
+// context-dependent: legality changes with the depth below the top of the stack
+function contextDependent(s, tok) {
+  if (s.d &lt; 1) return false;
+  var v = null;
+  for (var d = 1; d &lt;= MAXD; d++) { var t = legal(Object.assign({}, s, { d: d }), tok);
+    if (v === null) v = t; else if (v !== t) return true; }
+  return false;
+}
+// one constrained step: mask, then sample
+var z = logits(s, t, r, skill), ok = VOCAB.map(function (tok) { return legal(s, tok); });
+if (masked) z = z.map(function (v, i) { return ok[i] ? v : -Infinity; });
+var tok = VOCAB[sample(z, r).i];
+// jump-forward: while the grammar allows exactly one next character, append it without the model
+var f = forcedString(s);   // e.g. ',"xs":[' after an integer has been closed
+if (f) { text += f; s = walk(s, f); }   // the engine re-tokenizes and prefills f in one pass</code></pre>
+  </details>
+</div>
+
+<p>The default view is step 4 of seed 6 with mask + jump-forward. Step 0 was a jump: the grammar allows only <code>{"id":</code>, so the engine writes it without asking the model. Step 1 sampled from 13 legal tokens: the ten digits, <code>12</code>, <code>42</code>, and <code>7,</code>, which ends the integer and starts the next literal in one token. After <code>795</code> the integer is full (three digits), so step 4 jumps over <code>,"xs":[</code>. Inside the array, watch "checked vs stack": 3 to 9 tokens per step. In this tiny, bracket-heavy vocabulary that is a large share, because every closer like <code>]]</code> or <code>]}</code> depends on the depth and, since the toy caps nesting at four, so does every opener; in a real 128k vocabulary almost every token is a word fragment that never touches a bracket, which is how XGrammar gets under 1%. Switch to "no mask": at skill 7 this seed breaks at <code>{"id":7,1</code>, and over 400 seeds the stand-in model produced a valid object 55% of the time (29% at skill 6, 76% at skill 8). With the mask every run is valid, and the masked trajectory does not depend on skill at all: skill only raised the legal tokens' logits, and the mask removes the others anyway.</p>
+
+<h2>5 · When the grammar leaves no choice, skip the model</h2>
+
+<p>Look at a schema-driven object: after an integer is closed, the next characters must be <code>,"xs":[</code>; nothing else is legal. Asking the model for each of those tokens spends a full forward pass (a full read of the weights, lesson 1) to learn something the grammar already knew. SGLang's compressed automaton finds the <strong>singular transition edges</strong> (states with exactly one way out), merges consecutive ones into a path, and when decoding reaches such a path it appends the whole string at once and prefills it in a single forward pass, reusing the KV cache of everything before it, until the next branching point. They call it jump-forward decoding.</p>
+
+<p>The saving is easy to state. If a fraction <span class="math">f</span> of an output's tokens are forced, the forward passes fall from <span class="math">T</span> to about <span class="math">(1 − f)·T</span>, because the jumped tokens ride in the prefill of the next real step, which in decode is memory-bound and costs about the same as a one-token step. In the widget over 400 seeds, mask-only generation emitted 0.93 tokens per forward pass (the final pass samples the end token) and mask + jump-forward 1.49, about 1.6× fewer passes per output token. That matches the paper's ablation, 1.6× throughput from the compressed automaton on a JSON benchmark, by coincidence of the toy's schema; the gain depends entirely on how much of an output the schema fixes. The SGLang blog reports up to 2× lower latency and up to 2.5× higher throughput against guidance with llama.cpp and Outlines with vLLM.</p>
+
+<div class="callout bad"><div class="label">Pitfall: the tokenizer at the seams</div>Tokens do not line up with grammar pieces. At step 0 the widget's mask allows three tokens, <code>{"id":</code>, <code>{"</code> and <code>{</code>: one legal <em>string</em>, three tokenizations. And the boundary between sampled text and a jumped string can merge: if the model has just written <code>7</code> and the grammar forces <code>,</code>, the vocabulary's token <code>7,</code> spans both. Appending the jumped string's own tokens after the previous ones gives a token sequence the model never produced in training. SGLang's fix is to append the <em>string</em>, not tokens, and re-tokenize the text, which their blog reports as cheap. The mask itself avoids the problem by construction, because it walks each token's characters, so multi-piece tokens are legal exactly when their characters are.</div>
+
+<h2>6 · Where the mask sits in the engine</h2>
+
+<p>In the step loop of lesson 11 the mask is one more per-request input to the sampler, next to temperature and top-p. Three consequences follow. Each request carries its own automaton state, advanced after its token is accepted, so a batch mixes constrained and free requests at no cost to the free ones. The mask must be ready when the logits are; XGrammar computes it on the CPU while the GPU runs the forward pass, which is exactly the overlap lesson 11 built the separate scheduler process for. And speculative decoding (lesson 12) has to respect it: drafted tokens are checked against the grammar too, and when the target rejects a draft, the automaton has to roll back to the state before the rejected tokens, which is what a persistent stack makes cheap.</p>
+
+<p>Choosing a backend is mostly choosing an expressiveness: a regular expression compiles to a finite automaton whose masks precompute completely; a JSON schema whose objects and arrays nest, or a general grammar (SQL, a typed function call, arithmetic with balanced parentheses), needs the pushdown machinery of section 4. Engines pick the backend from the constraint the request carries.</p>
+
+<h2>Where this points next</h2>
+
+<p>The chain so far has made one GPU serve as well as it can: a compact cache, paged and reused, batched continuously under a token budget, stepped without the CPU in the way, with guessed tokens and now with guaranteed formats. Every one of those lessons assumed the model and its batch fit on that GPU. A 70-billion-parameter model in BF16 is about 140 GB of weights against 80 GB of memory, and even a model that fits leaves little room for the cache that sets the batch. One GPU's memory and bandwidth cap the model size and the batch; serving bigger models needs several GPUs. Lesson 14 compares the ways to split one model across several, by latency and by throughput.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Per-step format errors compound (<span class="math">(1 − ε)<sup>T</sup></span>), so formats are enforced by a <strong>mask applied to the logits before sampling</strong>. A regular expression compiles to a finite automaton whose per-state token masks are <strong>precomputed</strong> (Outlines); a 128,256-token mask is 16 KB. Nesting needs a pushdown automaton, whose configurations are unbounded; <strong>XGrammar</strong> precomputes the context-independent tokens and checks only the context-dependent ones (1,134 of 128k for Llama 3.1 JSON) against a persistent stack, under 40 µs per token for JSON on an RTX 4090 host, overlapped with the GPU's forward pass. Where the grammar forces a string, <strong>jump-forward</strong> appends it and prefills it in one pass (SGLang: 1.6× throughput in the paper's ablation), re-tokenizing at the seams.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why is "the model almost always outputs valid JSON" not good enough for a pipeline? <em>(§1 — per-step errors compound as (1 − ε)<sup>T</sup>; 1% per step over 200 tokens leaves 13.4% valid, and retries cost whole generations.)</em></li>
+<li>How does a regular-expression constraint become a token mask, and what is precomputed? <em>(§2 — compile to a DFA; a token is legal from a state if its characters walk without failing; the state → legal-token map is built once.)</em></li>
+<li>Does masking change the model's distribution? <em>(§2 — it renormalises over legal tokens at each step: the model's distribution conditioned per step, not on the whole output being valid.)</em></li>
+<li>Why can't the FSM trick be applied directly to a JSON grammar with nesting? <em>(§4 — a pushdown automaton's configuration includes an unbounded stack, so there is no finite table to precompute.)</em></li>
+<li>What is a context-dependent token in XGrammar, and how many are there? <em>(§4 — one whose legality needs the whole stack, not just the top; 1,134 of 128k for Llama 3.1 with a JSON grammar.)</em></li>
+<li>XGrammar's mask takes under 40 µs per token. On what hardware, and why does it barely matter end to end? <em>(§4 — RTX 4090 with a Ryzen 9 7950X; the mask is built on the CPU in parallel with the GPU's forward pass.)</em></li>
+<li>What is jump-forward decoding, and what goes wrong at the token boundary? <em>(§5 — forced strings are prefilled in one pass instead of decoded token by token; the string must be re-tokenized with the preceding text because tokens can span the seam.)</em></li>
+<li>How does structured output interact with speculative decoding? <em>(§6 — drafts are checked under the mask, and rejected drafts require rolling the automaton back.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Finite-automaton token masks: <a href="https://arxiv.org/abs/2307.09702">Willard and Louf, Efficient Guided Generation for Large Language Models (Outlines)</a>. Compressed automaton and its ablations: <a href="https://arxiv.org/abs/2312.07104">SGLang: Efficient Execution of Structured Language Model Programs</a> and the <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-02-05-compressed-fsm.md">compressed FSM blog post (Feb 2024)</a>. Pushdown automata, context-independent tokens and the per-token timings: <a href="https://arxiv.org/abs/2411.15100">XGrammar: Flexible and Efficient Structured Generation Engine for Large Language Models</a>. XGrammar in SGLang: <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-12-04-sglang-v0-4.md">SGLang v0.4 release post</a>. Decode step time: <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-01-27-v1-alpha-release.md">vLLM V1 announcement</a>. Llama 3 vocabulary: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>.
+</div>
+
+<footer class="lesson-nav"><a href="12_speculative_decoding.html"><span class="dir">Previous</span><span class="ttl">12 · Speculative decoding</span></a><a class="next" href="14_parallel_inference.html"><span class="dir">Next</span><span class="ttl">14 · Parallel inference</span></a></footer>
+</main>
+
+<script>
+(function () {
+/* core:begin */
+// Grammar:  OUT := '{"id":' INT ',"xs":' ARR '}'    ARR := '[' (EL (',' EL)*)? ']'    EL := INT | ARR    INT := [0-9]{1,3}
+// A configuration is { m: mode, p: position in a literal, n: digits so far, c: what the int belongs to, d: array depth }.
+var LIT = { L0: '{"id":', L1: ',"xs":', L2: '}' };
+var MAXD = 4;
+function step(s, ch) {                                   // one character; returns the next configuration or null
+  var digit = ch >= '0' && ch <= '9';
+  switch (s.m) {
+    case 'lit':
+      if (LIT[s.p[0]][s.p[1]] !== ch) return null;
+      if (s.p[1] + 1 < LIT[s.p[0]].length) return { m: 'lit', p: [s.p[0], s.p[1] + 1], d: s.d };
+      if (s.p[0] === 'L0') return { m: 'int', n: 0, c: 'id', d: 0 };
+      if (s.p[0] === 'L1') return { m: 'arr0', d: 0, first: true };
+      return { m: 'done', d: 0 };
+    case 'int':
+      if (digit && s.n === 0) return { m: 'int', n: ch === '0' ? 3 : 1, c: s.c, d: s.d };   // JSON: no leading zero
+      if (digit && s.n < 3) return { m: 'int', n: s.n + 1, c: s.c, d: s.d };
+      if (s.n === 0) return null;                          // an int needs a digit
+      return step(s.c === 'id' ? { m: 'lit', p: ['L1', 0], d: 0 } : { m: 'after', d: s.d }, ch);
+    case 'arr0':                                           // expecting '[' to open the top array
+      return ch === '[' ? { m: 'open', d: 1 } : null;
+    case 'open': case 'comma':                             // expecting an element ('open' also allows ']')
+      if (digit) return { m: 'int', n: ch === '0' ? 3 : 1, c: 'el', d: s.d };
+      if (ch === '[' && s.d < MAXD) return { m: 'open', d: s.d + 1 };
+      if (ch === ']' && s.m === 'open') return close(s.d);
+      return null;
+    case 'after':
+      if (ch === ',') return { m: 'comma', d: s.d };
+      if (ch === ']') return close(s.d);
+      return null;
+  }
+  return null;                                             // 'done' accepts no more characters
+}
+function close(d) { return d - 1 === 0 ? { m: 'lit', p: ['L2', 0], d: 0 } : { m: 'after', d: d - 1 }; }
+function walk(s, str) { for (var i = 0; i < str.length && s; i++) s = step(s, str[i]); return s; }
+var VOCAB = ['{"id":', '{"', '{', '"', 'id', '":', ':', ',"xs":', ',"', 'xs', ',', '[', '[[', ']', ']]', ']}', '],',
+  '}', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '12', '42', '7,', '3]', '[1', '[[2', '5,[', '0]]', ' ', 'a',
+  'null', 'true', '"x"', '\n', '<eos>'];
+function legal(s, tok) {                                   // can this token be emitted from configuration s?
+  if (tok === '<eos>') return s.m === 'done';
+  return walk(s, tok) !== null;
+}
+function tokenize(str) {                                 // greedy longest match, for re-tokenizing a jumped string
+  var out = [];
+  while (str.length) { var best = ''; VOCAB.forEach(function (t) { if (t !== '<eos>' && str.indexOf(t) === 0 && t.length > best.length) best = t; });
+    out.push(best); str = str.slice(best.length); }
+  return out;
+}
+// the part of a configuration a precomputed table can key on: everything except how deep the stack is
+function key(s) { return s.m + '|' + (s.p ? s.p.join(':') : '') + '|' + (s.n || 0) + '|' + (s.c || '') + '|' + (s.d > 0 ? 'in' : 'out'); }
+// context-dependent: legality changes with the depth below the top of the stack
+function contextDependent(s, tok) {
+  if (s.d < 1) return false;
+  var v = null;
+  for (var d = 1; d <= MAXD; d++) { var t = legal(Object.assign({}, s, { d: d }), tok); if (v === null) v = t; else if (v !== t) return true; }
+  return false;
+}
+function forcedString(s) {                                 // follow configurations that allow exactly one character
+  var out = '', alphabet = '{}[]",:0123456789idxs';
+  for (var guard = 0; guard < 40; guard++) {
+    if (s.m === 'done') break;
+    var nexts = [], chs = [];
+    for (var i = 0; i < alphabet.length; i++) { var t = step(s, alphabet[i]); if (t) { nexts.push(t); chs.push(alphabet[i]); } }
+    if (chs.length !== 1) break;
+    out += chs[0]; s = nexts[0];
+  }
+  return out;
+}
+function rng(seed) { var s = seed >>> 0; return function () { s = (s + 0x6D2B79F5) >>> 0; var t = s;
+  t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+// a stand-in "model": seeded logits that mostly favour well-formed continuations (skill), plus a pull towards closing
+function logits(s, t, r, skill) {
+  return VOCAB.map(function (tok) {
+    var z = 1.2 * (r() - 0.5) * 4;
+    if (legal(s, tok)) z += skill;
+    if (tok === ']' || tok === ']]' || tok === ']}') z += 0.08 * t;
+    return z;
+  });
+}
+function sample(z, r) {
+  var m = Math.max.apply(null, z), e = z.map(function (v) { return v === -Infinity ? 0 : Math.exp(v - m); });
+  var S = e.reduce(function (a, b) { return a + b; }, 0), u = r() * S, i = 0;
+  for (; i < e.length - 1; i++) { u -= e[i]; if (u <= 0) break; }
+  return { i: i, p: e.map(function (v) { return v / S; }) };
+}
+// generate with or without the mask; jump = SGLang-style jump-forward over forced strings
+function generate(o) {   // o: { masked, jump, skill, seed, maxSteps }
+  var r = rng(o.seed), s = { m: 'lit', p: ['L0', 0], d: 0 }, steps = [], text = '', forwards = 0;
+  for (var t = 0; t < o.maxSteps; t++) {
+    if (o.masked && o.jump) {
+      var f = forcedString(s);
+      if (f) { steps.push({ kind: 'jump', tok: f, s: s, toks: tokenize(f) }); text += f; s = walk(s, f); if (s.m === 'done') break; }
+    }
+    var z = logits(s, t, r, o.skill), raw = z.slice(), ok = VOCAB.map(function (tok) { return legal(s, tok); });
+    if (o.masked) z = z.map(function (v, i) { return ok[i] ? v : -Infinity; });
+    var pick = sample(z, r), tok = VOCAB[pick.i];
+    var nCD = 0; if (o.masked) VOCAB.forEach(function (tk) { if (contextDependent(s, tk)) nCD++; });
+    forwards++;
+    var stepRec = { kind: 'sample', tok: tok, s: s, ok: ok, p: pick.p, raw: raw, legalCount: ok.filter(Boolean).length, cd: nCD,
+                    valid: ok[pick.i] };
+    steps.push(stepRec);
+    if (tok === '<eos>') { stepRec.broke = !ok[pick.i]; break; }
+    if (!ok[pick.i]) { text += tok; stepRec.broke = true; break; }
+    text += tok; s = walk(s, tok);
+    if (s.m === 'done' && !o.masked) break;
+  }
+  var nTok = steps.reduce(function (a, x) { return a + (x.kind === 'jump' ? x.toks.length : (x.tok === '<eos>' ? 0 : 1)); }, 0);
+  return { steps: steps, text: text, forwards: forwards, tokens: nTok, valid: s && s.m === 'done' && !steps.some(function (x) { return x.broke; }) };
+}
+/* core:end */
+
+  var cv = document.getElementById('w13-canvas');
+  if (!cv) return;
+  function $(id) { return document.getElementById(id); }
+  var cache = {};
+  function run(mode, skill, seed) {
+    var k = mode + '|' + skill + '|' + seed;
+    if (!cache[k]) cache[k] = generate({ masked: mode !== 'none', jump: mode === 'jump', skill: skill, seed: seed, maxSteps: 40 });
+    return cache[k];
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 360;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function show(tok) { return tok === '\n' ? '\\n' : (tok === ' ' ? '␣' : tok); }
+  function draw(G, t) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'),
+        grn = css('--green', '#1a8a4a'), red = css('--red', '#c0392b'), amb = css('--amber', '#d98a00');
+    g.clearRect(0, 0, w, h);
+    // output chips
+    g.font = '12px monospace'; g.textBaseline = 'middle';
+    var x = 10, y = 18;
+    G.steps.forEach(function (st, i) {
+      var label = st.kind === 'jump' ? st.toks.map(show).join('·') : show(st.tok);
+      var tw = g.measureText(label).width + 10;
+      if (x + tw > w - 10) { x = 10; y += 24; }
+      var col = st.kind === 'jump' ? grn : (st.broke ? red : acc);
+      g.globalAlpha = i <= t ? 0.18 : 0.05; g.fillStyle = col; g.fillRect(x, y - 9, tw, 18); g.globalAlpha = 1;
+      g.strokeStyle = i === t ? ink : col; g.lineWidth = i === t ? 2 : 1; g.strokeRect(x, y - 9, tw, 18);
+      g.fillStyle = i <= t ? ink : mute; g.fillText(label, x + 5, y);
+      x += tw + 4;
+    });
+    // bars for the current sample step
+    var st = G.steps[t], top = y + 30, base = h - 46, H = base - top;
+    if (st.kind === 'jump') {
+      g.fillStyle = mute; g.textAlign = 'left';
+      g.fillText('jump: the grammar allows one string here, ' + JSON.stringify(st.tok) + ', appended and prefilled without sampling', 10, top + H / 2);
+      return;
+    }
+    var m = Math.max.apply(null, st.raw), e = st.raw.map(function (v) { return Math.exp(v - m); });
+    var S = e.reduce(function (a, b) { return a + b; }, 0), pRaw = e.map(function (v) { return v / S; });
+    var pmax = Math.max.apply(null, pRaw.concat(st.p)), n = VOCAB.length, bw = (w - 20) / n;
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(10, base); g.lineTo(w - 10, base); g.stroke();
+    var mode = $('w13-mode').value, picked = VOCAB.indexOf(st.tok);
+    for (var i = 0; i < n; i++) {
+      var bx = 10 + i * bw, p = mode === 'none' ? pRaw[i] : (st.ok[i] ? st.p[i] : pRaw[i]);
+      var bh = Math.max(1, p / pmax * H);
+      g.fillStyle = st.ok[i] ? acc : mute; g.globalAlpha = st.ok[i] ? 0.85 : 0.3;
+      g.fillRect(bx + 1, base - bh, bw - 2, bh); g.globalAlpha = 1;
+      if (mode !== 'none' && contextDependent(st.s, VOCAB[i])) { g.strokeStyle = amb; g.lineWidth = 2; g.strokeRect(bx + 1, base - bh, bw - 2, bh); }
+      if (i === picked) { g.fillStyle = st.ok[i] ? ink : red; g.beginPath(); g.arc(bx + bw / 2, base - bh - 7, 3.5, 0, 2 * Math.PI); g.fill(); }
+      g.save(); g.translate(bx + bw / 2 + 3, base + 4); g.rotate(Math.PI / 2.6); g.fillStyle = st.ok[i] ? ink : mute;
+      g.font = '10px monospace'; g.textAlign = 'left'; g.fillText(show(VOCAB[i]), 0, 0); g.restore();
+    }
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'left';
+    g.fillText(mode === 'none' ? 'no mask: the model samples from every bar' : 'after the mask only blue bars can be sampled (heights renormalised)', 10, top - 8);
+  }
+  function update() {
+    var mode = $('w13-mode').value, skill = +$('w13-k').value, seed = +$('w13-s').value, G = run(mode, skill, seed);
+    var sl = $('w13-t'); sl.max = String(G.steps.length - 1);
+    var t = Math.min(+sl.value, G.steps.length - 1);
+    $('w13-t-v').textContent = String(t); $('w13-k-v').textContent = String(skill); $('w13-s-v').textContent = String(seed);
+    var st = G.steps[t];
+    $('w13-tok').textContent = st.kind === 'jump' ? 'jump ' + JSON.stringify(st.tok) : 'sample ' + JSON.stringify(st.tok);
+    if (st.kind === 'jump') { $('w13-leg').textContent = '1 string'; $('w13-cd').textContent = '—'; $('w13-ill').textContent = '—'; }
+    else {
+      var m = Math.max.apply(null, st.raw), e = st.raw.map(function (v) { return Math.exp(v - m); }), S = e.reduce(function (a, b) { return a + b; }, 0);
+      var ill = e.reduce(function (a, v, i) { return a + (st.ok[i] ? 0 : v); }, 0) / S;
+      $('w13-leg').textContent = st.legalCount + ' of ' + VOCAB.length;
+      $('w13-cd').textContent = mode === 'none' ? '—' : String(st.cd);
+      $('w13-ill').textContent = (100 * ill).toFixed(1) + '%';
+    }
+    $('w13-ok').textContent = G.valid ? 'yes' : 'no (step ' + (G.steps.length - 1) + ')';
+    $('w13-fw').textContent = G.forwards + ' · ' + G.tokens;
+    draw(G, t);
+  }
+  ['w13-t', 'w13-k', 'w13-s'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w13-mode').addEventListener('change', update);
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

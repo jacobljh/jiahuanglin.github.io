@@ -1,0 +1,17 @@
+'use strict';
+const path = require('path');
+const root = path.resolve(__dirname, '../../../../all_lessons/synthetic_vision_new');
+const SV = require(path.join(root, 'street.js')); require(path.join(root, 'tables.js'));
+const mk = SV.TABLES.models['swap@bbba'], model = { dim: 110, w: mk.w, mu: mk.mu, sd: mk.sd };
+const rs = SV.stream(21000000, 'scene'), rl = SV.stream(21000000, 'look');
+const sc = SV.drawScene(SV.REAL.scene, rs, { ped: true, mode: 'emerge', vis: 0 }), look = SV.drawLook(SV.REAL.look, sc, rl);
+const N = 100; let t0 = process.hrtime.bigint(); let ren;
+for (let i = 0; i < N; i++) ren = SV.render(sc, look, { maps: false });
+let t1 = process.hrtime.bigint(); const tr = Number(t1 - t0) / 1e6 / N;
+let x; for (let i = 0; i < N; i++) x = SV.sense(ren.rad, SV.REAL.sensor, SV.stream(5, 'sensor' + i));
+let t2 = process.hrtime.bigint(); const ts = Number(t2 - t1) / 1e6 / N;
+let s; for (let i = 0; i < N; i++) s = SV.score(model, x);
+let t3 = process.hrtime.bigint(); const tc = Number(t3 - t2) / 1e6 / N;
+let ren2; for (let i = 0; i < N; i++) ren2 = SV.render(sc, look, { maps: true });
+let t4 = process.hrtime.bigint(); const tm = Number(t4 - t3) / 1e6 / N;
+console.log(JSON.stringify({ render_ms: +tr.toFixed(2), sense_ms: +ts.toFixed(2), score_ms: +tc.toFixed(2), render_maps_ms: +tm.toFixed(2), z0: sc.ped.parts[0].z, nparts: sc.parts.length }));

@@ -1,0 +1,290 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 15: prefill and decode share GPUs and slow each other down. Run them on separate GPU pools, each sized and parallelised for its own phase, and ship the KV cache between them. What interference costs, what the transfer costs, how to size the pools, and what disaggregation does not buy.">
+<title>15 · Prefill and decode apart | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">15 · Prefill and decode apart</span><span class="step-pill">lesson 15 / 19</span></div></header>
+<main>
+
+<h1>Prefill and decode apart</h1>
+<p class="subtitle">A decode step is a few milliseconds of reading memory; a prefill is tens or hundreds of milliseconds of arithmetic. Put them in the same batch and every decoding request waits for the prefill. Lesson 7's token budget bounds that wait but cannot remove it, and one GPU layout has to serve both phases. Disaggregation runs prefill and decode on separate pools of GPUs and ships each request's KV cache from one to the other. Each pool gets its own batch size and parallelism; the price is a transfer and a second pool to size.</p>
+<!-- dup-banner --><div class="dup-banner" style="margin:14px 0 18px;padding:10px 14px;border-left:3px solid #8a8f98;background:rgba(127,127,127,.08);border-radius:4px;font-size:14px;line-height:1.55"><strong>Same topic elsewhere in the library.</strong> <a href="../kubernetes_genai/lessons/10_disaggregated_serving.html">GenAI on Kubernetes · 10 Disaggregated serving</a></div><!-- /dup-banner -->
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Two phases with different bottlenecks share one queue of steps. Compute-bound prefill makes memory-bound decode steps long, and decode's latency target constrains how big a prefill chunk can be. Separate the phases and the interference disappears by construction: a decode step contains only decodes. What remains is a data-movement problem (the cache must cross a network, at the rate prefills produce it) and a capacity problem (the two pools must be sized so neither becomes the bottleneck). Disaggregation is a latency tool: it buys control over time to first token and time between tokens separately, not more tokens per GPU.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 14</b>Prefill and decode want different parallelism and different batch sizes, yet they share the same GPUs and interfere.</span>
+  <span class="this"><b>This step</b>Run prefill and decode on separate GPU pools and ship the cache between them: each pool is sized and parallelised for its own phase, at the cost of moving KV.</span>
+  <span><b>Forces 16</b>A mixture-of-experts model breaks the arithmetic: at decode each expert sees only a slice of the batch.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Measure the interference: what a prefill chunk does to a decode step, and what chunking does and does not fix. (2) Split the phases, and what the published systems claim. (3) The cost of moving the cache, per request and as a steady rate. (4) Size the two pools by rate balance, and watch the trade in a simulator. (5) The production systems and what vLLM's own documentation says. (6) When not to disaggregate.
+</div>
+
+<h2>1 · What a prefill does to everyone else's next token</h2>
+
+<p>Use Llama-3.1-8B on one H100 (16 GB of BF16 weights, 128 KiB of cache per token). A decode step for 64 sequences with about 1,000 tokens of context each reads the weights and their cache, 16 GB + 8.4 GB, in about <strong>7.3 ms</strong>; the arithmetic, 64 tokens × 16 GFLOP ≈ 1 TFLOP, is about 1 ms at the H100's dense peak, so the read sets the step. Now add a 2,048-token prefill chunk to that step, as lesson 7's scheduler does. The step's arithmetic grows to 2,112 tokens × 16 GFLOP ≈ 34 TFLOP. Assuming a prefill reaches half of the H100's 989 TFLOPS dense peak (an assumption of this lesson's model; attention FLOPs are ignored), that is about <strong>68 ms</strong>. All 64 sequences get their next token 68 ms after the last one instead of 7 ms: one prefill chunk made the step nine times longer for everyone in it.</p>
+
+<p>Chunking bounds the damage: a 512-token budget keeps that mixed step near 19 ms. It cannot make the damage zero, because a step that contains any prefill is compute-bound while a decode step alone is memory-bound, and while some prompt is being prefilled, every step has a chunk. The choice of chunk size is itself a trade between the two phases: small chunks protect the time between tokens and stretch the time to first token (more steps per prompt, each re-reading the weights and the prompt's cache so far), large chunks do the reverse. DistServe describes the problem in these terms: adding a single prefill job to a batch of decoding requests significantly slows down both, and the two phases' latency targets (time to first token, TTFT; time per output token, TPOT) pull the scheduler in opposite directions.</p>
+
+<p>The second coupling is parallelism, from lesson 14. In DistServe's analysis prefill wants tensor parallelism when TTFT targets are tight, while decode gets diminishing returns in time per token from tensor parallelism and scales throughput better with pipeline stages. Co-located, both phases get the same layout.</p>
+
+<h2>2 · Split them</h2>
+
+<p>Give each phase its own GPUs. A request goes to a prefill instance, which runs the prompt and produces the first token and the KV cache; the cache is transferred to a decode instance, which owns the request from then on and streams the rest of the tokens. A long prompt now waits only behind other prefills; a decode step contains only decodes and stays memory-bound. Each pool can choose its own tensor-parallel degree, batch size, even GPU type, and scale independently with its own queue.</p>
+
+<p>Three papers made the case within a few months of each other. <strong>Splitwise</strong> (preprint November 2023, ISCA 2024) splits the prompt and token phases onto separate machines, possibly different hardware, and transfers the cache over InfiniBand layer by layer while the prompt phase is still running; it reports up to 1.4× higher throughput at 20% lower cost, or 2.35× more throughput under the same power and cost budgets. <strong>DistServe</strong> (January 2024, OSDI 2024) co-optimises each phase's parallelism for TTFT and TPOT targets and defines the metric that makes the argument precise: per-GPU <em>goodput</em>, the highest request rate a deployment serves while meeting its latency targets for, say, 90% of requests, divided by the GPUs it uses. It reports 7.4× more requests or 12.6× tighter latency targets than the systems it compared against, within its targets for over 90% of requests. <strong>Mooncake</strong> (preprint June 2024, FAST 2025 best paper) is Kimi's production platform, built around the cache rather than the GPUs (section 5).</p>
+
+<p>Note the metric. None of these claims is "more tokens per second at any latency". Goodput counts only requests that meet their latency targets, and Splitwise's numbers are per cost and per watt. The simulator in section 4 shows why the distinction matters.</p>
+
+<h2>3 · The bill: moving the cache</h2>
+
+<p>The cache a prefill produces is the lesson 2 formula times the prompt length. For Llama-3.1-70B (320 KiB per token in BF16) a 2,048-token prompt is <strong>671 MB</strong>. Moving it takes</p>
+
+<table>
+<tr><th>link</th><th>bandwidth (per direction)</th><th>671 MB takes</th></tr>
+<tr><td>NVLink inside an H100 server</td><td>about 450 GB/s</td><td>1.5 ms</td></tr>
+<tr><td>InfiniBand NDR, one NIC</td><td>about 50 GB/s</td><td>13.4 ms</td></tr>
+<tr><td>a 25 Gb/s link (DistServe's cross-node network)</td><td>3.1 GB/s</td><td>215 ms</td></tr>
+</table>
+
+<p>Compare with the prefill that produced it: about 2.9 × 10<sup>14</sup> FLOPs, 36 ms on eight H100s at full peak (lesson 14). Over InfiniBand, a serialized transfer adds about a third of the prefill's time to TTFT. Two engineering moves shrink it. <strong>Layer-wise transfer</strong>: send each layer's cache as soon as that layer finishes, overlapping the transfer with the remaining layers; Splitwise measured that a serialized transfer grows to about 3% of end-to-end latency for large prompts while its layer-wise transfer costs 0.8%, at the price of 16.5% on the second token's latency. <strong>Fewer bytes</strong>: an FP8 cache halves the transfer, and MLA's latent cache (lesson 3) for DeepSeek-V3 is 70,272 bytes per token, 144 MB for the same 2,048 tokens. Placement helps too: DistServe, whose cluster had only 25 Gb/s between nodes, placed each prefill and decode stage pair so the cache moves over NVLink inside a node, and measured the transmission at under 0.1% of total latency for OPT-175B on its chat workload.</p>
+
+<p>The per-request view is the optimistic one. The binding constraint is the steady rate: the prefill pool produces cache at</p>
+
+<p class="math block">bytes per second = cache per prompt × prompts per second</p>
+
+<p>and the fabric between the pools has to carry that continuously, alongside everything else on it. At 1,000 prompts of 2,048 tokens per second across a fleet of 70B replicas, that is 671 GB/s, about 14 InfiniBand NICs' worth. DistServe's own example: a 512-token request on OPT-66B carries about 1.13 GB of cache, so 10 requests per second need about 90 Gb/s of bandwidth to hide the transfer. A transient shortfall does not just queue; a decode instance cannot start a request whose cache has not arrived.</p>
+
+<h2>4 · Sizing the pools, and the trade in a simulator</h2>
+
+<p>A single request's prefill time divided into its decode time does not size the pools, because decode GPUs batch many requests and prefill GPUs process prompts one after another. Size them by rates. Each request needs <span class="math">prompt × FLOPs per token ÷ achieved FLOP/s</span> seconds of a prefill GPU, and <span class="math">output tokens ÷ decode tokens per second per GPU</span> seconds of a decode GPU, where the decode rate depends on the batch the per-token target allows. Multiply each by the request rate: that is how many GPUs each pool keeps busy, and each pool needs headroom above it, or its queue grows without bound.</p>
+
+<p>The simulator below runs one seeded stream of requests through four H100s serving Llama-3.1-8B, two ways. <strong>Co-located</strong>: four identical instances, each running lesson 7's token-budget scheduler (decodes first, then prefill chunks up to the budget). <strong>Disaggregated</strong>: some instances only prefill (8,192 tokens per step), the rest only decode, and each request's cache crosses the link you choose before decoding starts. Prompts are short (200–799 tokens) or long (4,000–7,999), outputs 150–299 tokens; step times come from the same bytes-and-FLOPs model as section 1.</p>
+
+<div class="widget" id="w15">
+  <div class="title">Four GPUs, two architectures, one request stream</div>
+  <div class="hint">Left: the distribution of each request's worst gap between two of its tokens (the longest stall a user sees mid-answer). Right: the distribution of time to first token. Curves rise left to right; further left is better. Blue = co-located, green = disaggregated. 300 requests, seeded, so the same settings always give the same picture.</div>
+  <div class="controls">
+    <label class="inline">long prompts <input type="range" id="w15-l" min="0" max="40" step="5" value="20"> <span class="val" id="w15-l-v">20%</span></label>
+    <label class="inline">requests/s <input type="range" id="w15-r" min="8" max="32" step="4" value="20"> <span class="val" id="w15-r-v">20</span></label>
+    <label class="inline">prefill GPUs (of 4) <input type="range" id="w15-p" min="1" max="3" step="1" value="2"> <span class="val" id="w15-p-v">2</span></label>
+    <label class="inline">co-located chunk <select id="w15-c"><option value="512">512 tokens</option><option value="2048" selected>2,048 tokens</option><option value="8192">8,192 tokens</option></select></label>
+    <label class="inline">cache link <select id="w15-f"><option value="nvlink">NVLink, 450 GB/s</option><option value="ib" selected>InfiniBand, 50 GB/s</option><option value="slow">25 Gb/s, 3.1 GB/s</option></select></label>
+  </div>
+  <canvas id="w15-canvas" style="height:300px" aria-label="Cumulative distributions of worst inter-token gap and of time to first token for co-located and disaggregated serving"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">TTFT p50 / p99, co-located</div><div class="v" id="w15-tc">—</div></div>
+    <div class="metric"><div class="k">TTFT p50 / p99, disaggregated</div><div class="v" id="w15-td">—</div></div>
+    <div class="metric"><div class="k">worst gap p99, co · dis</div><div class="v" id="w15-g">—</div></div>
+    <div class="metric"><div class="k">requests stalled &gt; 50 ms, co · dis</div><div class="v" id="w15-s">—</div></div>
+    <div class="metric"><div class="k">tokens/s, co · dis</div><div class="v" id="w15-x">—</div></div>
+    <div class="metric"><div class="k">prefill pool load</div><div class="v" id="w15-u">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// one forward over a mixed batch: the slower of reading bytes and doing FLOPs (Llama-3.1-8B, H100)
+function stepTime(prefillTok, decodeSeqs, kvRead) {
+  var tMem = (16e9 + kvRead * 131072) / 3.35e12;                 // weights + the cache this step reads
+  var tCmp = 2 * 8e9 * (prefillTok + decodeSeqs) / (989e12 * 0.5); // assumed 50% of dense peak
+  return Math.max(tMem, tCmp);
+}
+// co-located: each step = all running decodes + prefill chunks up to the budget (lesson 7)
+run.forEach(function (r) { decodeSeqs++; kvRead += r.ctx; left--; });
+for (j = 0; j &lt; wait.length &amp;&amp; left &gt; 0; j++) { c = Math.min(left, wait[j].pending); wait[j].pending -= c; left -= c; pf += c; }
+dt = stepTime(pf, decodeSeqs, kvRead);    // every running request waits dt for its next token
+// disaggregated: prefill-only instances, then the cache crosses the link, then decode-only instances
+r.first = prefillDone + r.prompt * 131072 / linkBytesPerSecond;</code></pre>
+  </details>
+</div>
+
+<p>At the defaults (20% long prompts, 20 requests per second, 2 of 4 GPUs prefilling, 2,048-token chunks, InfiniBand), the co-located system gives a median TTFT of 23 ms and a p99 of 304 ms, but 62% of its requests suffer at least one stall over 50 ms, and its p99 worst gap is 66 ms: the length of a step with a full chunk in it. The disaggregated system never stalls a decode (p99 worst gap 7 ms), but its TTFT is worse, 28 ms median and 676 ms p99, because only two GPUs prefill instead of four, and long prompts queue behind each other. Tokens per second are the same within 1.1% (4,319 vs 4,269): both systems keep up with the offered load, and splitting the GPUs did not create capacity.</p>
+
+<p>Now move the pieces. Drop the prefill pool to one GPU: the mean prompt here is about 1,600 tokens, 52 ms of a prefill GPU at the assumed efficiency, so 20 requests per second need about 1.04 prefill GPUs of work (the simulated stream keeps a single prefill GPU 99% busy), and one is not enough; median TTFT jumps to 581 ms and the queue grows. Give prefill three GPUs and the decode GPU left over still keeps the worst gap at 8 ms, while TTFT p99 falls to 388 ms. Set long prompts to 0%: co-location has nothing to interfere with (no request stalls over 50 ms) and disaggregation only removes prefill capacity. Set the co-located chunk to 512: no stall exceeds 17 ms, which may meet the target without a second pool. In this model small chunks cost nothing extra: a step carrying a 512-token chunk next to 64 decodes is still compute-bound, so re-reading the weights each step is hidden under the arithmetic, and the model ignores attention FLOPs. Real engines pay per-chunk overheads the model omits, so the TTFT side of that trade is optimistic here.</p>
+
+<h2>5 · In production, and in the engines</h2>
+
+<p><strong>Mooncake</strong>, Moonshot AI's serving platform for Kimi, separates prefill and decode clusters and pools the cluster's CPU memory, SSDs and NICs into a disaggregated KV cache; a global scheduler ("Conductor") places requests to reuse cached prefixes and meet latency targets, rejects requests early under overload by predicting load, and splits very long prefills across nodes. The FAST 2025 paper reports 59% to 498% more effective request capacity than its baselines, and that Kimi handles 115% and 107% more requests on its A800 and H800 clusters. The pooled cache is lesson 10's tiered store; disaggregation is what makes the cache, not the GPU, the unit the scheduler reasons about.</p>
+
+<p><strong>DeepSeek</strong> serves V3 and R1 with prefill and decode on separate machines and a different expert-parallel layout for each (lesson 16). <strong>SGLang</strong> reported prefill–decode disaggregation combined with large-scale expert parallelism on 12 nodes of 8 H100s: 52.3k input and 22.3k output tokens per second per node for 2,000-token inputs.</p>
+
+<p><strong>vLLM</strong> (as of v0.34.0, November 2026) documents disaggregated prefilling as experimental and subject to change. Its documentation states the purposes as tuning TTFT and inter-token latency separately (different tensor and pipeline parallelism per phase) and controlling tail inter-token latency, and says outright that disaggregated prefill does not improve throughput. The cache moves through pluggable KV connectors: NIXL (NVIDIA's transfer library, over UCX or GPUDirect Storage), LMCache (which can use NIXL underneath), Mooncake's transfer engine, a CPU offloading connector, and others. Orchestration layers above the engines (NVIDIA Dynamo, llm-d) package the same split with routing and autoscaling of the two pools.</p>
+
+<div class="callout"><div class="label">Design choices worth making</div>
+Transfer in units the engine already has: paged blocks (lesson 4) or larger chunks of them (LMCache stores and moves 256-token chunks by default), so the receiver can register them in its own block table. Reuse the prefix cache on the prefill side (lesson 9): a prompt whose prefix is cached needs only its new part computed before the transfer. Let very short prompts skip the prefill pool: their prefill is a small chunk, cheaper to run on the decode instance than to ship. And reorder each queue by its own priority, which co-location made hard because any reordering touched both phases.</div>
+
+<h2>6 · When not to split</h2>
+
+<ul>
+<li><strong>Short prompts, or prompts mostly served from the prefix cache.</strong> There is little prefill to interfere with; the simulator at 0% long prompts shows it.</li>
+<li><strong>A latency target that chunked prefill already meets.</strong> One pool is simpler to run and to size than two.</li>
+<li><strong>A slow link between the would-be pools.</strong> At 3.1 GB/s a 2,048-token 70B cache takes 215 ms to move; keep the pairs inside an NVLink domain or do not split.</li>
+<li><strong>Throughput is the goal.</strong> Splitting moves GPUs between phases; it does not add capacity. Its gains are in meeting latency targets (goodput) and in fitting each pool's hardware and layout to its phase.</li>
+<li><strong>Small deployments.</strong> With a handful of GPUs, one pool's spare capacity is too coarse: a prefill pool of one GPU is either idle or overloaded, as the simulator shows.</li>
+</ul>
+
+<h2>Where this points next</h2>
+
+<p>Every pool in this lesson and the last was sized with one rule: a decode step reads all the weights once and shares that read across the batch, so a bigger batch is cheaper per token. That rule is what makes a decode pool efficient, and it assumes every weight sees every token in the batch. In a mixture-of-experts model it does not: each token uses only k of E experts in every MoE layer, so each expert's weights are read for a fraction of the batch. A mixture-of-experts model breaks the arithmetic: at decode each expert sees only a slice of the batch. Lesson 16 shows how the serving stack rebuilds the batch, by spreading the experts over many GPUs, and why that layout only works because prefill and decode were separated here.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+In one batch, a prefill chunk turns a 7 ms memory-bound decode step into a 68 ms compute-bound one (Llama-3.1-8B, 2,048-token chunk); chunking bounds but cannot remove the stall. <strong>Disaggregation</strong> runs prefill and decode on separate pools, so decode steps hold only decodes and each pool picks its own parallelism and batch. The cost is moving the cache: 671 MB for a 2,048-token Llama-70B prompt, 13.4 ms over one 50 GB/s NIC, hidden by <strong>layer-wise transfer</strong> and bounded by the <strong>steady rate</strong> the fabric must carry. Size pools by <strong>rate balance</strong>, with headroom. The gain is latency control and goodput (DistServe, Splitwise, Mooncake), not throughput; vLLM's support is still <strong>experimental</strong> and its docs say it does not improve throughput.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does adding a prefill chunk to a decode batch hurt every decoding request? <em>(§1 — the step turns compute-bound: 2,112 tokens of FLOPs instead of a memory-bound read, about 68 ms instead of 7 ms for the 8B example.)</em></li>
+<li>Chunked prefill already bounds the stall. What does disaggregation add? <em>(§1, §2 — zero prefill work in decode steps, and separate parallelism, batch size and hardware per phase.)</em></li>
+<li>What is goodput, and why is it the right metric for disaggregation? <em>(§2 — the request rate served within latency targets per GPU; splitting does not raise raw throughput.)</em></li>
+<li>Estimate the KV transfer for a 2,048-token prompt on Llama-3.1-70B over one InfiniBand NIC. <em>(§3 — 671 MB at about 50 GB/s, 13.4 ms; 1.5 ms over NVLink; half with an FP8 cache.)</em></li>
+<li>Why is a single request's transfer time the wrong sizing criterion for the network? <em>(§3 — the fabric must carry cache per prompt × prompts per second continuously; 1,000 such prompts/s is 671 GB/s, about 14 NICs.)</em></li>
+<li>How do you size the prefill and decode pools? <em>(§4 — by rate balance: GPU-seconds of each phase per request times request rate, plus headroom; not by dividing one request's decode time by its prefill time.)</em></li>
+<li>What is the status of disaggregated prefill in vLLM, and what does it claim? <em>(§5 — experimental as of v0.34.0; for separate TTFT and ITL tuning and tail ITL; the docs say it does not improve throughput.)</em></li>
+<li>Name three situations where you would not disaggregate. <em>(§6 — short or cache-hit prompts, chunked prefill meets the target, slow links, small deployments, throughput-only goals.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/2401.09670">DistServe: Disaggregating Prefill and Decoding for Goodput-optimized LLM Serving</a> (<a href="https://www.usenix.org/conference/osdi24/presentation/zhong-yinmin">OSDI 2024</a>). <a href="https://arxiv.org/abs/2311.18677">Splitwise: Efficient Generative LLM Inference Using Phase Splitting</a>. <a href="https://www.usenix.org/conference/fast25/presentation/qin">Mooncake (FAST 2025)</a> and <a href="https://arxiv.org/abs/2407.00079">its preprint</a>. Chunked prefill: <a href="https://arxiv.org/abs/2403.02310">Sarathi-Serve</a>. vLLM's status and connectors: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/disagg_prefill.md">Disaggregated Prefilling (experimental), v0.34.0</a>. SGLang at scale: <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2025-05-05-large-scale-ep.md">large-scale EP and PD disaggregation (May 2025)</a>. Transfer and orchestration: <a href="https://github.com/ai-dynamo/nixl">NIXL</a>, <a href="https://github.com/LMCache/LMCache">LMCache</a>, <a href="https://github.com/ai-dynamo/dynamo">NVIDIA Dynamo</a>, <a href="https://github.com/llm-d/llm-d">llm-d</a>. DeepSeek's split deployment: <a href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md">DeepSeek-V3/R1 Inference System Overview</a>.
+</div>
+
+<footer class="lesson-nav"><a href="14_parallel_inference.html"><span class="dir">Previous</span><span class="ttl">14 · Parallel inference</span></a><a class="next" href="16_serving_moe.html"><span class="dir">Next</span><span class="ttl">16 · Serving MoE</span></a></footer>
+</main>
+
+<script>
+(function () {
+/* core:begin */
+// Llama-3.1-8B (BF16) on H100s, one GPU per engine instance
+var M = { wBytes: 16e9, flopTok: 2 * 8e9, kvTok: 131072 };
+var HW = { bw: 3.35e12, peak: 989e12, eff: 0.5 };            // eff: assumed share of peak a prefill reaches
+var FABRIC = { nvlink: 450e9, ib: 50e9, slow: 3.125e9 };       // bytes/s per direction; slow = a 25 Gb/s link
+function stepTime(prefillTok, decodeSeqs, kvRead) {          // one forward over a mixed batch
+  var tMem = (M.wBytes + kvRead * M.kvTok) / HW.bw;
+  var tCmp = M.flopTok * (prefillTok + decodeSeqs) / (HW.peak * HW.eff);
+  return Math.max(tMem, tCmp);
+}
+function rng(seed) { var s = seed >>> 0; return function () { s = (s + 0x6D2B79F5) >>> 0; var t = s;
+  t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function workload(n, rate, longShare, seed) {
+  var r = rng(seed), t = 0, out = [];
+  for (var i = 0; i < n; i++) {
+    t += -Math.log(1 - r()) / rate;
+    var long = r() < longShare;
+    out.push({ id: i, arrive: t, prompt: long ? 4000 + Math.floor(r() * 4000) : 200 + Math.floor(r() * 600),
+               out: 150 + Math.floor(r() * 150), long: long });
+  }
+  return out;
+}
+// one instance running a token-budget scheduler (lesson 7): decodes first, then prefill chunks up to the budget
+function runInstance(reqs, budget, mode) {           // mode: 'mixed' | 'prefill' | 'decode'
+  var q = reqs.slice().sort(function (a, b) { return a.ready - b.ready; }), wait = [], run = [], t = 0, i = 0, steps = [];
+  while (i < q.length || wait.length || run.length) {
+    while (i < q.length && q[i].ready <= t) wait.push(q[i++]);
+    if (!wait.length && !run.length) { t = q[i].ready; continue; }
+    var left = budget, decodeSeqs = 0, kvRead = 0, pf = 0, done = [];
+    if (mode !== 'prefill') run.forEach(function (r) { decodeSeqs++; kvRead += r.ctx; left--; });
+    if (mode !== 'decode') for (var j = 0; j < wait.length && left > 0; j++) {
+      var w = wait[j], c = Math.min(left, w.pending); w.pending -= c; left -= c; pf += c; kvRead += w.prompt - w.pending;
+      if (w.pending === 0) done.push(w);
+    }
+    if (mode === 'decode') { wait.forEach(function (w) { run.push(w); }); wait = []; if (!run.length) continue;
+      decodeSeqs = run.length; kvRead = 0; run.forEach(function (r) { kvRead += r.ctx; }); }
+    var dt = stepTime(pf, decodeSeqs, kvRead); t += dt; steps.push({ t: t, dt: dt, pf: pf, dec: decodeSeqs });
+    run.forEach(function (r) { r.ctx++; r.got++; r.gaps.push(dt); });
+    run = run.filter(function (r) { if (r.got >= r.out) { r.finish = t; return false; } return true; });
+    done.forEach(function (w) { wait.splice(wait.indexOf(w), 1); w.first = t;
+      if (mode === 'mixed') { w.ctx = w.prompt + 1; w.got = 1; run.push(w); } });
+  }
+  return steps;
+}
+function pct(a, p) { var s = a.slice().sort(function (x, y) { return x - y; }); return s.length ? s[Math.min(s.length - 1, Math.floor(p * s.length))] : 0; }
+function simulate(o) {   // o: { n, rate, longShare, gpus, prefillGpus, budget, fabric, seed }
+  var colo = workload(o.n, o.rate, o.longShare, o.seed), dis = workload(o.n, o.rate, o.longShare, o.seed);
+  colo.forEach(function (r) { r.ready = r.arrive; r.pending = r.prompt; r.gaps = []; });
+  for (var g = 0; g < o.gpus; g++) runInstance(colo.filter(function (r) { return r.id % o.gpus === g; }), o.budget, 'mixed');
+  var P = o.prefillGpus, D = o.gpus - P, xfer = FABRIC[o.fabric];
+  dis.forEach(function (r) { r.ready = r.arrive; r.pending = r.prompt; r.gaps = []; });
+  for (g = 0; g < P; g++) runInstance(dis.filter(function (r) { return r.id % P === g; }), o.prefillBudget, 'prefill');
+  dis.forEach(function (r) { r.xfer = r.prompt * M.kvTok / xfer; r.first += r.xfer; r.ready = r.first; r.ctx = r.prompt + 1; r.got = 1; r.gaps = []; });
+  for (g = 0; g < D; g++) runInstance(dis.filter(function (r) { return r.id % D === g; }), 1e9, 'decode');
+  function stats(rs) {
+    var ttft = rs.map(function (r) { return r.first - r.arrive; }), gaps = [];
+    var worst = rs.map(function (r) { return Math.max.apply(null, r.gaps.concat([0])); });
+    rs.forEach(function (r) { gaps = gaps.concat(r.gaps); });
+    var end = Math.max.apply(null, rs.map(function (r) { return r.finish; }));
+    var toks = rs.reduce(function (s, r) { return s + r.out; }, 0);
+    return { ttft50: pct(ttft, 0.5), ttft99: pct(ttft, 0.99), tpot50: pct(gaps, 0.5), tpot99: pct(gaps, 0.99),
+             worst50: pct(worst, 0.5), worst99: pct(worst, 0.99), stalled: worst.filter(function (x) { return x > 0.05; }).length / rs.length,
+             ttft: ttft, gaps: gaps, worst: worst, tokPerS: toks / end };
+  }
+  var work = dis.reduce(function (a, r) { return a + r.prompt * M.flopTok / (HW.peak * HW.eff); }, 0);
+  return { colo: stats(colo), dis: stats(dis), prefillLoad: work / (dis[dis.length - 1].arrive * P) };
+}
+/* core:end */
+
+  var cv = document.getElementById('w15-canvas');
+  if (!cv) return;
+  function $(id) { return document.getElementById(id); }
+  var cache = {};
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 300;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function ms(x) { return Math.round(x * 1e3) + ' ms'; }
+  function cdf(g, x0, y0, W, H, sets, cols, xmax, label, mute) {
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(x0, y0); g.lineTo(x0, y0 + H); g.lineTo(x0 + W, y0 + H); g.stroke();
+    var lx = Math.log(xmax / 2) ;
+    function X(v) { return x0 + Math.max(0, Math.log(Math.max(v * 1e3, 2) / 2)) / lx * W; }
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'center';
+    [2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000].forEach(function (t) { if (t <= xmax) g.fillText(String(t), X(t / 1e3), y0 + H + 14); });
+    g.fillText(label, x0 + W / 2, y0 + H + 30);
+    g.textAlign = 'right'; [0, 0.5, 1].forEach(function (q) { g.fillText(String(q), x0 - 4, y0 + H - q * H + 4); });
+    sets.forEach(function (arr, k) {
+      var s = arr.slice().sort(function (a, b) { return a - b; }), n = s.length;
+      g.strokeStyle = cols[k]; g.lineWidth = 2; g.beginPath();
+      for (var i = 0; i < n; i++) { var xx = Math.min(x0 + W, X(s[i])), yy = y0 + H - (i + 1) / n * H; if (i) g.lineTo(xx, yy); else g.moveTo(xx, y0 + H); g.lineTo(xx, yy); }
+      g.stroke();
+    });
+  }
+  function update() {
+    var o = { n: 300, rate: +$('w15-r').value, longShare: +$('w15-l').value / 100, gpus: 4, prefillGpus: +$('w15-p').value,
+              budget: +$('w15-c').value, prefillBudget: 8192, fabric: $('w15-f').value, seed: 7 };
+    $('w15-l-v').textContent = $('w15-l').value + '%'; $('w15-r-v').textContent = $('w15-r').value; $('w15-p-v').textContent = $('w15-p').value;
+    var key = JSON.stringify(o);
+    if (!cache[key]) cache[key] = simulate(o);
+    var S = cache[key], c = S.colo, d = S.dis;
+    $('w15-tc').textContent = ms(c.ttft50) + ' / ' + ms(c.ttft99);
+    $('w15-td').textContent = ms(d.ttft50) + ' / ' + ms(d.ttft99);
+    $('w15-g').textContent = ms(c.worst99) + ' · ' + ms(d.worst99);
+    $('w15-s').textContent = Math.round(100 * c.stalled) + '% · ' + Math.round(100 * d.stalled) + '%';
+    $('w15-x').textContent = Math.round(c.tokPerS).toLocaleString('en-US') + ' · ' + Math.round(d.tokPerS).toLocaleString('en-US');
+    $('w15-u').textContent = Math.round(100 * S.prefillLoad) + '% of ' + o.prefillGpus + ' GPU' + (o.prefillGpus > 1 ? 's' : '');
+    var cc = fit(), g = cc.g, w = cc.w, h = cc.h, mute = css('--text-mute', '#888');
+    var cols = [css('--accent', '#2a6fdb'), css('--green', '#1a8a4a')];
+    g.clearRect(0, 0, w, h);
+    var W = (w - 90) / 2, H = h - 64;
+    cdf(g, 40, 14, W, H, [c.worst, d.worst], cols, 500, 'worst gap between two tokens of a request (ms, log)', mute);
+    cdf(g, 70 + W, 14, W, H, [c.ttft, d.ttft], cols, 5000, 'time to first token (ms, log)', mute);
+    g.font = '12px sans-serif'; g.textAlign = 'left';
+    g.fillStyle = cols[0]; g.fillText('co-located', 50, 28); g.fillStyle = cols[1]; g.fillText('disaggregated', 50, 44);
+  }
+  ['w15-l', 'w15-r', 'w15-p'].forEach(function (id) { $(id).addEventListener('input', update); });
+  ['w15-c', 'w15-f'].forEach(function (id) { $(id).addEventListener('change', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

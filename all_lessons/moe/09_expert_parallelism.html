@@ -1,0 +1,317 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="Mixture of Experts lesson 9: expert parallelism. The experts of a frontier MoE do not fit on one GPU, so each GPU holds a few and tokens travel to them. Every MoE layer becomes a dispatch all-to-all and a combine all-to-all; count the bytes per token, the nodes a token touches under random and node-limited routing, and the time against the expert computation.">
+<title>09 · Expert parallelism | Mixture of Experts, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">Mixture of Experts</a><span class="crumb">/</span><span class="crumb">09 · Expert parallelism</span><span class="step-pill">lesson 9 / 14</span></div></header>
+<main>
+
+<h1>Expert parallelism and the all-to-all</h1>
+<p class="subtitle">DeepSeek-V3's routed experts alone are about 654 GB at FP8, eight times what one GPU holds. So the experts are split across GPUs and the tokens go to them: every MoE layer sends each token's hidden vector to the GPUs holding its experts and brings the results back. That traffic is a new cost with no counterpart in a dense model, and how big it is depends less on the bytes than on which wires they cross.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Expert parallelism trades memory for movement. Each GPU keeps only <span class="math">E/G</span> experts, and in exchange every MoE layer becomes two all-to-all exchanges. Their bytes are fixed by <span class="math">k</span>, <span class="math">d</span> and precision, but their time is fixed by the slowest link a token crosses, and the router decides that. Limiting how many nodes a token may reach is a routing rule written for the network. Even with it, the exchange takes about as long as the expert matmuls it feeds, which is the problem lesson 10 exists to hide.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 08</b>Hundreds of billions of expert parameters do not fit on one GPU, so the experts must be spread across many.</span>
+  <span class="this"><b>This step</b>Place different experts on different GPUs and move tokens to them: every MoE layer becomes a dispatch all-to-all and a combine all-to-all, and their cost depends on which links the tokens cross.</span>
+  <span><b>Forces 10</b>The all-to-all can take as long as the expert computation, and the GPUs sit idle while it runs.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Five moves. (1) Do the memory arithmetic that forces the split, and define expert parallelism. (2) Write the MoE layer as dispatch, compute, combine, and count the bytes per token. (3) Ask which links those bytes cross: derive how many nodes a token touches when its experts are chosen at random, and what node-limited routing changes. (4) Put time on it: expert compute against all-to-all on an H800 cluster and on a GB200 NVL72. (5) Read the ratio, and see why it cannot be left as it is.
+</div>
+
+<h2>1 · The experts do not fit</h2>
+
+<p>One DeepSeek-V3 expert is a SwiGLU of width 2,048 on a 7,168-wide model: <span class="math">3 · 7,168 · 2,048</span> = 44.04 M weights. Each of 58 MoE layers has 256 routed experts, so the routed experts hold 653.9 B weights, about 654 GB at one byte each. That is eight times an 80 GB GPU's memory, before a single gradient, optimizer moment or activation.</p>
+
+<p><strong>Expert parallelism (EP)</strong> splits them. With an EP group of <span class="math">G</span> GPUs, each GPU holds <span class="math">E/G</span> experts of every MoE layer, as a contiguous block, so that the experts on one node form a group (more on why in section 3). Everything else in the layer, attention, norms, the router and any shared expert, stays where the token is: each GPU runs those on its own tokens, as in data parallelism. Only the routed experts are sharded.</p>
+
+<table>
+<tr><th>EP size G</th><th>experts per GPU per layer</th><th>routed-expert weights per GPU (FP8, 58 layers)</th></tr>
+<tr><td>8 (one node)</td><td>32</td><td>81.7 GB</td></tr>
+<tr><td>16</td><td>16</td><td>40.9 GB</td></tr>
+<tr><td>32</td><td>8</td><td>20.4 GB</td></tr>
+<tr><td>64 (eight nodes)</td><td>4</td><td>10.2 GB</td></tr>
+</table>
+
+<p>One node is not enough even for the weights, before gradients, optimizer state and activations. The DeepSeek team trained V3 with 64-way expert parallelism spanning 8 nodes, together with 16-way pipeline parallelism. Once a token's experts can be on another machine, the token has to go there.</p>
+
+<h2>2 · Dispatch, compute, combine</h2>
+
+<p>An expert-parallel MoE layer runs in four steps on every GPU:</p>
+
+<p class="math block">route (local) → <b>dispatch</b> all-to-all → expert matmuls → <b>combine</b> all-to-all → weighted sum (local)</p>
+
+<p>The router runs where the token is and picks its <span class="math">k</span> experts. <strong>Dispatch</strong> sends the token's hidden vector, <span class="math">d</span> numbers, to each GPU that holds one of them. Each GPU runs its experts on whatever arrived, as a grouped GEMM (lesson 4). <strong>Combine</strong> sends each result, another <span class="math">d</span> numbers, back to the token's home GPU, where the gate-weighted sum is formed. It is called all-to-all because every GPU sends to every other GPU in the group at once.</p>
+
+<p>Count the bytes per token per layer with <span class="math">b</span> bytes per element:</p>
+
+<p class="math block">bytes per token per layer ≈ k · d · b<sub>dispatch</sub> + k · d · b<sub>combine</sub></p>
+
+<p>DeepSeek's DeepEP library, which implements exactly these two kernels, was measured with FP8 dispatch and BF16 combine, so <span class="math">b</span> is 1 one way and 2 the other. For DeepSeek-V3, <span class="math">k</span> = 8 and <span class="math">d</span> = 7,168: dispatch 57,344 bytes, combine 114,688, a total of 172,032 bytes (168 KiB) per token per MoE layer. A GPU with 4,096 tokens in a micro-batch ships 704.6 MB per MoE layer in the forward pass, and 40.9 GB over all 58 layers. A data-parallel dense model ships none of this per layer; it moves gradients, once per step.</p>
+
+<p>Lesson 5 noted that the traffic grows with <span class="math">k</span>; fine-grained experts raise <span class="math">k</span> at equal FLOPs, so they pay here. The bytes, though, are only half the story. The other half is the wire.</p>
+
+<h2>3 · Which wire, and node-limited routing</h2>
+
+<p>An H800 node has eight GPUs joined by NVLink; nodes are joined by InfiniBand. The DeepSeek-V3 report puts NVLink at 160 GB/s and IB at 50 GB/s, a ratio of 3.2. A byte that crosses nodes is about three times as expensive as one that stays inside.</p>
+
+<p>The V3 design exploits this by sending each token across IB <em>once per destination node</em>, not once per expert: the copy lands on one GPU of that node and is forwarded over NVLink to the GPUs that host the token's experts there. So the IB bill counts <strong>distinct nodes</strong> a token touches, and that is a property of the routing.</p>
+
+<p>If the router's choices looked random to the hardware, how many nodes would a token touch? Take 256 experts in 8 nodes of 32 and pick 8 at random. A given node is missed when all 8 picks fall among the other 224 experts:</p>
+
+<p class="math block">P(node missed) = C(224, 8) / C(256, 8) = 0.3382      E[distinct nodes] = 8 · (1 − 0.3382) = 5.295</p>
+
+<p>About 5.3 nodes per token, of which 4.63 on average are not the token's own (multiply by 7/8: the home node is one of the eight). Every one of those is a 7,168-element vector over IB, twice per layer.</p>
+
+<p><strong>Node-limited routing</strong> caps it. DeepSeek-V3 lets each token reach at most <span class="math">M</span> = 4 nodes: rank the nodes by the sum of the highest <span class="math">K<sub>r</sub>/M</span> affinity scores on each (here the top 2 of 8 routed), keep the best 4, and take the top 8 experts among those nodes only. Its released configuration carries matching fields: 8 expert groups, 4 chosen per token. DeepSeek-V2 had the device-level version: experts on at most <span class="math">M</span> = 3 of 8 devices. With random scores, the cap gives:</p>
+
+<table>
+<tr><th>node limit M</th><th>1</th><th>2</th><th>3</th><th>4</th><th>5</th><th>6</th><th>none</th></tr>
+<tr><td>distinct nodes per token</td><td>1.000</td><td>2.000</td><td>2.999</td><td>3.955</td><td>4.808</td><td>5.204</td><td>5.295</td></tr>
+</table>
+
+<p>(2,000 tokens with seeded random scores for the limited rule; the unlimited value is the exact formula above.) At <span class="math">M</span> = 4 a token reaches almost exactly 4 nodes, because the rule chose them for having high scores; 3.46 of them are remote, and the IB bytes per token fall by 25.3%. The V3 report reads the same arithmetic the other way: since NVLink is 3.2 times faster than IB, once a token has paid one IB crossing into a node it can reach about 3.2 experts there for no extra time, so with 4 nodes the design could route up to about 13 experts (4 × 3.2) per token at the same communication cost. Routing is being designed to fit the network.</p>
+
+<div class="callout"><div class="label">What a trained router does</div>A real router is not random: tokens about one subject share experts, which can concentrate them on fewer nodes, or, if popular experts sit together, overload one node's links. The random case is the baseline the cap is measured against, not a prediction. Load balance (lessons 3 and 7) matters here twice: an overloaded expert is a straggler for compute and an overloaded node is a straggler for IB.</div>
+
+<h2>4 · Time: the exchange against the matmuls</h2>
+
+<p>Now compare the two halves of a layer on one GPU. The expert compute is <span class="math">T · k</span> token-expert pairs (balanced) at <span class="math">2 · 3 · d · d<sub>e</sub></span> FLOPs each. The all-to-all, on a multi-node cluster, is bounded by IB: <span class="math">T · n<sub>remote</sub> · d</span> elements each way. Divide one by the other:</p>
+
+<p class="math block">comm ÷ compute ≈ [n<sub>remote</sub> · d · (b<sub>disp</sub> + b<sub>comb</sub>) / B<sub>IB</sub>] ÷ [k · 6 · d · d<sub>e</sub> / (F · u)] = n<sub>remote</sub> · (b<sub>disp</sub> + b<sub>comb</sub>) · F · u / (6 · k · d<sub>e</sub> · B<sub>IB</sub>)</p>
+
+<p>where <span class="math">F</span> is the GPU's peak FP8 rate and <span class="math">u</span> the fraction of it the expert GEMMs achieve. Two things cancel: the token count <span class="math">T</span> and the model width <span class="math">d</span>. A bigger batch or a wider model does not help. What raises the ratio is narrower experts (smaller <span class="math">d<sub>e</sub></span>, the fine-grained direction), faster GPUs (larger <span class="math">F · u</span>) and more nodes per token; what lowers it is a faster scale-out link.</p>
+
+<p>Put in a V3-like layer on H800s: 4,096 tokens per GPU, <span class="math">k</span> = 8, <span class="math">d</span> = 7,168, <span class="math">d<sub>e</sub></span> = 2,048, EP64 on 8 nodes with <span class="math">M</span> = 4, peak FP8 about 2 × 989 TFLOPS, and an assumed 50% of it achieved. The model in the widget, which takes each phase as the slower of its IB and NVLink parts, gives 2.92 ms of expert compute against 2.03 ms of dispatch and 4.06 ms of combine: <strong>comm ÷ compute = 2.09</strong> in the forward pass. Without the node limit it is 2.80. The assumed utilisation moves it a lot: at 25% it is 1.04, at 100% it is 4.18. Better GEMM kernels make the ratio <em>worse</em>. Halving the expert width to 1,024 doubles it.</p>
+
+<p>The DeepSeek team's own figure for V3 training is that cross-node expert parallelism gives "an inefficient computation-to-communication ratio of approximately 1:1". A napkin model and the builders' own figure agree on the order: the exchange costs about as much time as the work it serves, give or take a factor of two. The gap has candidates on the napkin's side: it counts only the forward expert matmuls at an assumed utilisation, and counting attention as compute, or the backward pass, which does about twice the forward FLOPs over a similar exchange, would pull it toward 1. The report does not say which of these its figure includes.</p>
+
+<div class="widget" id="w09">
+  <div class="title">One MoE layer on one GPU: matmuls against the all-to-all</div>
+  <div class="hint">Bars are milliseconds for one forward MoE layer on one GPU, 256 experts in the EP group. Each phase uses IB (across nodes) and NVLink (inside) at once, so the darker, slower bar of each pair sets its time. The bottom bar is the layer done in sequence. Change the EP size to cross from one node to many; switch to GB200 NVL72, where up to 72 GPUs share one NVLink domain. Bandwidths: H800 about 160 GB/s NVLink and 50 GB/s IB (DeepSeek's figures); GB200 about 900 GB/s per direction (nominal).</div>
+  <div class="controls">
+    <label class="inline">tokens per GPU <input type="range" id="w09-t" min="0" max="5" step="1" value="4"> <span class="val" id="w09-t-v">4096</span></label>
+    <label class="inline">top-k <input type="range" id="w09-k" min="1" max="16" step="1" value="8"> <span class="val" id="w09-k-v">8</span></label>
+    <label class="inline">width d <input type="range" id="w09-d" min="0" max="5" step="1" value="4"> <span class="val" id="w09-d-v">7168</span></label>
+    <label class="inline">expert width d<sub>e</sub> <input type="range" id="w09-de" min="0" max="6" step="1" value="5"> <span class="val" id="w09-de-v">2048</span></label>
+    <label class="inline">EP size <input type="range" id="w09-ep" min="0" max="5" step="1" value="3"> <span class="val" id="w09-ep-v">64</span></label>
+    <label class="inline">node limit M <input type="range" id="w09-m" min="1" max="8" step="1" value="4"> <span class="val" id="w09-m-v">4</span></label>
+    <label class="inline">GEMM % of FP8 peak <input type="range" id="w09-u" min="10" max="100" step="5" value="50"> <span class="val" id="w09-u-v">50%</span></label>
+    <label class="inline">hardware <select id="w09-hw"><option value="h800">H800 cluster (8 per node, IB between)</option><option value="gb200">GB200 NVL72 (one NVLink domain)</option></select></label>
+  </div>
+  <canvas id="w09-canvas" style="height:330px" aria-label="Horizontal bars of expert compute, dispatch and combine time per MoE layer, split into InfiniBand and NVLink parts"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">nodes in EP group</div><div class="v" id="w09-n">—</div></div>
+    <div class="metric"><div class="k">bytes / token / layer</div><div class="v" id="w09-b">—</div></div>
+    <div class="metric"><div class="k">IB bytes / token / layer</div><div class="v" id="w09-ib">—</div></div>
+    <div class="metric"><div class="k">distinct nodes / token</div><div class="v" id="w09-dn">—</div></div>
+    <div class="metric"><div class="k">distinct GPUs / token</div><div class="v" id="w09-dg">—</div></div>
+    <div class="metric"><div class="k">expert weights / GPU (58 layers, FP8)</div><div class="v" id="w09-mem">—</div></div>
+    <div class="metric"><div class="k">compute · comm (ms)</div><div class="v" id="w09-tt">—</div></div>
+    <div class="metric"><div class="k">comm ÷ compute</div><div class="v" id="w09-r">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// expected distinct groups (nodes or GPUs) a token touches when its k experts are random among E
+function distinctRandom(E, groups, k) {
+  var g = E / groups, miss = 1;                       // miss = C(E-g, k) / C(E, k)
+  for (var i = 0; i &lt; k; i++) miss *= (E - g - i) / (E - i);
+  return groups * (1 - miss);
+}
+// one forward MoE layer on one GPU
+var remote  = D.nodes * (nodes - 1) / nodes;          // node copies that leave this node: one IB copy each
+var compute = T * k * 2 * 3 * d * de / (hw.fp8 * util);
+function phase(bytes) {                                // FP8 dispatch: 1 byte, BF16 combine: 2 bytes
+  var ib = nodes &gt; 1 ? T * remote * d * bytes / hw.ib : 0;
+  var nv = T * D.gpus * d * bytes / hw.nvl;            // forwarded inside the node over NVLink
+  return Math.max(ib, nv);                             // the links run at once: the slower one sets the time
+}
+var ratio = (phase(1) + phase(2)) / compute;          // T and d cancel out of this ratio</code></pre>
+  </details>
+</div>
+
+<p>Two settings are worth trying. Set EP to 8: everything stays inside one node and the ratio drops to 1.00, but each GPU must hold 81.7 GB of experts, which is the reason EP left the node in the first place. Switch to GB200 NVL72 with EP64: all 64 GPUs are on one NVLink domain, no byte touches IB, and at the same 50% utilisation the layer is 1.15 ms of compute against 0.75 ms of all-to-all, a ratio of 0.65. A larger scale-up domain is the hardware answer to this lesson; the nominal bandwidth there is a ceiling, not a measurement, and the faster GPU raises the compute side too.</p>
+
+<h2>5 · Why a ratio near 1 is a problem</h2>
+
+<p>In the order written in section 2, each step waits for the previous one. While dispatch and combine run, the tensor cores have nothing to do. The fraction of a serial layer spent waiting is <span class="math">r / (1 + r)</span> for a ratio <span class="math">r</span>:</p>
+
+<table>
+<tr><th>setting</th><th>comm ÷ compute</th><th>share of the layer the matmul units sit idle</th></tr>
+<tr><td>V3's own estimate</td><td>≈ 1</td><td>50.0%</td></tr>
+<tr><td>napkin, H800, M = 4, 50% of peak</td><td>2.09</td><td>67.6%</td></tr>
+<tr><td>same, no node limit</td><td>2.80</td><td>73.7%</td></tr>
+<tr><td>GB200 NVL72, EP64, 50% of peak</td><td>0.65</td><td>39.4%</td></tr>
+</table>
+
+<p>Half or more of the most expensive hardware in the building waiting on the network. There are three ways out, and frontier systems use all of them. Send fewer bytes: FP8 dispatch, node-limited routing. Buy faster wires: a larger NVLink domain. And stop waiting: give the GPU something else to compute while the bytes are in flight, which the dependency chain of one micro-batch forbids, but two micro-batches allow.</p>
+
+<h2>Where this points next</h2>
+
+<p>Expert parallelism solved the memory problem by creating a traffic problem. Every MoE layer now contains two all-to-all exchanges whose time, on a multi-node cluster, is set by IB and by how many nodes the router sends each token to. Node-limited routing trims it by a quarter in the random-routing model, and the arithmetic says the exchange and the matmuls still take comparable time, with the token count and the model width cancelling out of the ratio. The all-to-all can take as long as the expert computation, and the GPUs sit idle while it runs. Lesson 10 splits the work into two micro-batches so that one computes while the other's tokens travel, and counts what that overlap really costs.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+<strong>Expert parallelism</strong> gives each of G GPUs E/G experts per layer (V3 at EP64: 4 experts, 10.2 GB of FP8 expert weights per GPU) and turns every MoE layer into <strong>dispatch → expert GEMMs → combine</strong>, about <span class="math">k·d·(b<sub>disp</sub> + b<sub>comb</sub>)</span> bytes per token per layer (V3: 172,032 bytes with FP8 out, BF16 back). Across nodes the IB cost counts <strong>distinct nodes</strong>: random top-8 of 256 experts on 8 nodes touches 8·(1 − C(224,8)/C(256,8)) ≈ 5.3; <strong>node-limited routing</strong> (V3: M = 4) caps it and cuts IB bytes by about a quarter. Comm ÷ compute ≈ n<sub>remote</sub>·(b<sub>disp</sub>+b<sub>comb</sub>)·F·u / (6·k·d<sub>e</sub>·B<sub>IB</sub>), independent of batch and width; DeepSeek put it at about 1:1 for V3, which, if nothing overlaps, leaves the matmul units idle half the time.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why can't DeepSeek-V3's experts sit on one node, and what does EP64 leave per GPU? <em>(§1 — about 654 GB of routed experts at FP8 vs 640 GB per node; 4 experts per layer, about 10.2 GB per GPU.)</em></li>
+<li>Walk through an expert-parallel MoE layer. <em>(§2 — route locally, dispatch tokens to the experts' GPUs, grouped GEMM, combine results back, weighted sum at home.)</em></li>
+<li>How many bytes per token per layer does the all-to-all move for DeepSeek-V3? <em>(§2 — 8·7,168 at FP8 out plus 8·7,168·2 at BF16 back = 172,032 bytes.)</em></li>
+<li>With 256 experts on 8 nodes and random top-8, how many nodes does a token touch? <em>(§3 — 8·(1 − C(224,8)/C(256,8)) ≈ 5.3.)</em></li>
+<li>What is node-limited routing and why does it save IB traffic? <em>(§3 — choose at most M nodes by their top affinity scores, then top-k within them; IB copies count nodes, not experts.)</em></li>
+<li>Why did the V3 report say a token could use about 13 experts at the same communication cost? <em>(§3 — NVLink is 3.2× IB, so after one IB crossing a token reaches about 3.2 experts per node for free; 4 nodes × 3.2.)</em></li>
+<li>Derive comm ÷ compute for an EP layer. What cancels, and what makes it worse? <em>(§4 — T and d cancel; narrower experts, faster GEMMs and more nodes per token raise it; a faster scale-out link lowers it.)</em></li>
+<li>What does GB200 NVL72 change for expert parallelism? <em>(§4 — up to 72 GPUs on one NVLink domain, so an EP64 all-to-all never touches IB.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Node-limited routing, bandwidths, EP64 and the 1:1 estimate: <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> and its <a href="https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json">configuration</a>. Device-limited routing: <a href="https://arxiv.org/abs/2405.04434">DeepSeek-V2</a>. Dispatch and combine kernels, FP8 dispatch and BF16 combine: <a href="https://github.com/deepseek-ai/DeepEP/blob/1fc40d50f3b199758b57b775e85c1d01080482d9/README.md">DeepEP README (March 2025)</a>. Grouped GEMM and the all-to-all dispatcher in a mainstream framework: <a href="https://github.com/NVIDIA/Megatron-LM/blob/main/megatron/core/transformer/moe/README.md">Megatron-Core MoE README</a>. Parallelism background: <a href="../cs336/lessons/09_model_parallel.html">cs336 · 09</a>.
+</div>
+
+<footer class="lesson-nav"><a href="08_how_sparse.html"><span class="dir">Previous</span><span class="ttl">08 · How sparse?</span></a><a class="next" href="10_hiding_the_all_to_all.html"><span class="dir">Next</span><span class="ttl">10 · Hiding the all-to-all</span></a></footer>
+</main>
+
+<script src="moe_lab.js"></script>
+<script>
+(function () {
+  var cv = document.getElementById('w09-canvas');
+  if (!cv || !window.MOE) return;
+  var TS = [256, 512, 1024, 2048, 4096, 8192], DS = [2048, 3072, 4096, 5120, 7168, 8192], DES = [256, 512, 768, 1024, 1536, 2048, 4096], EPS = [8, 16, 32, 64, 128, 256];
+  var E = 256, LAYERS = 58;
+  var HW = {
+    h800:  { name: 'H800 cluster', perNode: 8,  nvl: 160e9, ib: 50e9, fp8: 2 * 989e12 },
+    gb200: { name: 'GB200 NVL72',  perNode: 72, nvl: 900e9, ib: 50e9, fp8: 2 * 2.5e15 }
+  };
+  var cache = {};
+  function $(id) { return document.getElementById(id); }
+  function missAll(E, g, k) { var p = 1; for (var i = 0; i < k; i++) p *= (E - g - i) / (E - i); return p; }
+  function distinctRandom(E, groups, k) { return groups * (1 - missAll(E, E / groups, k)); }
+  function nodeLimited(E, nodes, gpus, k, M, tokens, seed) {
+    var key = [E, nodes, gpus, k, M].join(',');
+    if (cache[key]) return cache[key];
+    var r = MOE.rng(seed), perNode = E / nodes, perGpu = E / gpus, top = Math.max(1, Math.floor(k / M));
+    var s = new Float64Array(E), sumN = 0, sumG = 0;
+    for (var t = 0; t < tokens; t++) {
+      for (var e = 0; e < E; e++) s[e] = r();
+      var nodeScore = [];
+      for (var n = 0; n < nodes; n++) {
+        var sl = Array.prototype.slice.call(s, n * perNode, (n + 1) * perNode).sort(function (a, b) { return b - a; });
+        var v = 0; for (var j = 0; j < top; j++) v += sl[j];
+        nodeScore.push([v, n]);
+      }
+      nodeScore.sort(function (a, b) { return b[0] - a[0]; });
+      var cand = [];
+      for (var m = 0; m < M; m++) { var nn = nodeScore[m][1]; for (e = nn * perNode; e < (nn + 1) * perNode; e++) cand.push(e); }
+      cand.sort(function (a, b) { return s[b] - s[a]; });
+      var ns = {}, gs = {};
+      for (j = 0; j < k; j++) { ns[Math.floor(cand[j] / perNode)] = 1; gs[Math.floor(cand[j] / perGpu)] = 1; }
+      sumN += Object.keys(ns).length; sumG += Object.keys(gs).length;
+    }
+    cache[key] = { nodes: sumN / tokens, gpus: sumG / tokens };
+    return cache[key];
+  }
+  function layer(o) {
+    var hw = HW[o.hw], E = o.E, gpus = o.ep, nodes = Math.max(1, Math.ceil(gpus / hw.perNode));
+    var limited = nodes > 1 && o.M < nodes, D;
+    if (limited) D = nodeLimited(E, nodes, gpus, o.k, o.M, 2000, 5);
+    else D = { nodes: distinctRandom(E, nodes, o.k), gpus: distinctRandom(E, gpus, o.k) };
+    var remote = D.nodes * (nodes - 1) / nodes;
+    var bytesDisp = 1, bytesComb = 2;
+    var flops = o.T * o.k * 2 * 3 * o.d * o.de;
+    var compute = flops / (hw.fp8 * o.util);
+    function phase(b) {
+      var ib = nodes > 1 ? o.T * remote * o.d * b / hw.ib : 0;
+      var nv = o.T * D.gpus * o.d * b / hw.nvl;
+      return { ib: ib, nv: nv, t: Math.max(ib, nv) };
+    }
+    var disp = phase(bytesDisp), comb = phase(bytesComb);
+    return { nodes: nodes, distinctNodes: D.nodes, distinctGpus: D.gpus, remote: remote, bytesPerToken: o.k * o.d * (bytesDisp + bytesComb),
+      ibBytesPerToken: remote * o.d * (bytesDisp + bytesComb), compute: compute, disp: disp, comb: comb,
+      comm: disp.t + comb.t, ratio: (disp.t + comb.t) / compute, limited: limited };
+  }
+  function settings() {
+    var hw = $('w09-hw').value, ep = EPS[+$('w09-ep').value], capped = false;
+    if (hw === 'gb200' && ep > 64) { ep = 64; capped = true; }
+    return { hw: hw, T: TS[+$('w09-t').value], k: +$('w09-k').value, d: DS[+$('w09-d').value], de: DES[+$('w09-de').value],
+      ep: ep, M: +$('w09-m').value, util: +$('w09-u').value / 100, E: E, capped: capped };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 330;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function draw(R) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#6d4aff'), red = css('--red', '#dc3f55'), amb = css('--amber', '#d97706');
+    g.clearRect(0, 0, w, h);
+    var L = 150, T = 14, PW = w - L - 70, rowH = (h - T - 40) / 6;
+    var serial = R.compute + R.comm, max = Math.max(serial, 1e-9);
+    function X(ms) { return L + ms / max * PW; }
+    var rows = [
+      ['expert compute', R.compute, acc, 1],
+      ['dispatch · IB', R.disp.ib, red, R.disp.ib >= R.disp.nv ? 1 : 0.3],
+      ['dispatch · NVLink', R.disp.nv, amb, R.disp.nv > R.disp.ib ? 1 : 0.3],
+      ['combine · IB', R.comb.ib, red, R.comb.ib >= R.comb.nv ? 1 : 0.3],
+      ['combine · NVLink', R.comb.nv, amb, R.comb.nv > R.comb.ib ? 1 : 0.3]
+    ];
+    g.font = '12px sans-serif'; g.textBaseline = 'middle';
+    rows.forEach(function (r, i) {
+      var y = T + i * rowH + rowH * 0.15, bh = rowH * 0.7;
+      g.fillStyle = ink; g.textAlign = 'right'; g.fillText(r[0], L - 8, y + bh / 2);
+      g.globalAlpha = r[3]; g.fillStyle = r[2]; g.fillRect(L, y, Math.max(1, X(r[1]) - L), bh); g.globalAlpha = 1;
+      g.fillStyle = mute; g.textAlign = 'left'; g.fillText((1000 * r[1]).toFixed(2) + ' ms', X(r[1]) + 6, y + bh / 2);
+    });
+    // serial layer: compute + dispatch + combine
+    var y = T + 5 * rowH + rowH * 0.15, bh = rowH * 0.7;
+    g.fillStyle = ink; g.textAlign = 'right'; g.fillText('layer, in sequence', L - 8, y + bh / 2);
+    var x = L;
+    [[R.disp.t, red], [R.compute, acc], [R.comb.t, red]].forEach(function (p) {
+      var wd = X(p[0]) - L; g.fillStyle = p[1]; g.globalAlpha = p[1] === acc ? 1 : 0.55; g.fillRect(x, y, Math.max(1, wd), bh); g.globalAlpha = 1; x += wd;
+    });
+    g.fillStyle = mute; g.textAlign = 'left'; g.fillText((1000 * serial).toFixed(2) + ' ms', x + 6, y + bh / 2);
+    g.strokeStyle = mute; g.beginPath(); g.moveTo(L, T); g.lineTo(L, h - 26); g.stroke();
+    g.textBaseline = 'alphabetic'; g.fillStyle = mute; g.textAlign = 'center';
+    g.fillText('time per MoE layer, forward, one GPU (faded bar = the faster link of the pair)', L + PW / 2, h - 8);
+  }
+  function update() {
+    var o = settings(), R = layer(o), hw = HW[o.hw];
+    $('w09-t-v').textContent = String(o.T);
+    $('w09-k-v').textContent = String(o.k);
+    $('w09-d-v').textContent = String(o.d);
+    $('w09-de-v').textContent = String(o.de);
+    $('w09-ep-v').textContent = String(o.ep) + (o.capped ? ' (64 max in one NVL72 here)' : '');
+    $('w09-m-v').textContent = R.nodes > 1 && o.M < R.nodes ? String(o.M) : o.M + ' (no limit: ' + R.nodes + ' node' + (R.nodes > 1 ? 's' : '') + ')';
+    $('w09-u-v').textContent = Math.round(o.util * 100) + '%';
+    $('w09-n').textContent = R.nodes + (o.hw === 'gb200' ? ' NVLink domain' : (R.nodes > 1 ? ' nodes' : ' node')) + ' · ' + o.ep + ' GPUs';
+    $('w09-b').textContent = R.bytesPerToken.toLocaleString('en-US');
+    $('w09-ib').textContent = Math.round(R.ibBytesPerToken).toLocaleString('en-US');
+    $('w09-dn').textContent = R.distinctNodes.toFixed(2) + (R.limited ? ' (limited)' : '');
+    $('w09-dg').textContent = R.distinctGpus.toFixed(2);
+    $('w09-mem').textContent = (E / o.ep * LAYERS * 3 * o.d * o.de / 1e9).toFixed(1) + ' GB';
+    $('w09-tt').textContent = (1000 * R.compute).toFixed(2) + ' · ' + (1000 * R.comm).toFixed(2);
+    $('w09-r').textContent = R.ratio.toFixed(2);
+    draw(R);
+  }
+  ['w09-t', 'w09-k', 'w09-d', 'w09-de', 'w09-ep', 'w09-m', 'w09-u'].forEach(function (id) { $(id).addEventListener('input', update); });
+  $('w09-hw').addEventListener('change', update);
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

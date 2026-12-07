@@ -1,0 +1,13 @@
+const path = require('path');
+const root = path.resolve(__dirname, '../../../../all_lessons/synthetic_vision_new');
+const SV = require(path.join(root, 'street.js')); require(path.join(root, 'evidence.js')); const L = require(path.join(root, 'l03_camera.js'));
+const n = +process.argv[2] || 4;
+let t0 = Date.now();
+const fl = L.flats(L.STOPS, n, 13000000);
+console.log('flats ms', Date.now() - t0);
+const g = L.fitGamma(fl); console.log('gamma', g);
+const lv = L.levels(fl, g.gamma);
+lv.forEach(o => console.log(o.stop, o.usable ? 'ok ' : 'out', 'dn', o.dn.toFixed(4), 'clip0', o.clip0.toFixed(4), 'clip1', o.clip1.toFixed(3), 'mean', o.mean.toFixed(5), 'var', o.var.toExponential(3), 'varQ', o.varQ.toExponential(2)));
+const law = L.fitLaw(lv); console.log(JSON.stringify(law));
+t0 = Date.now(); const ed = L.edge(n, 13100000); const fe = L.fitEdge(ed, g.gamma); console.log('edge ms', Date.now() - t0, 'sigma', fe.sigma.toFixed(4), fe.per.map(x => x.toFixed(2)).join(' '));
+const logs = SV.evidence.logs(200, 13200000); const pr = L.exposureLevels(logs, g.gamma); console.log('exposure', L.fitExposure(pr));

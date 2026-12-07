@@ -1,0 +1,260 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 11: a decode step of a small model is a few milliseconds of GPU work wrapped in CPU work: scheduling, preparing inputs, launching hundreds of kernels, sampling. Capture decode steps as CUDA graphs per batch size, keep the batch's tensors persistent, sample on the GPU, and run the scheduler in its own process one step ahead, so the GPU never waits on the CPU.">
+<title>11 · The step loop | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">11 · The step loop</span><span class="step-pill">lesson 11 / 19</span></div></header>
+<main>
+
+<h1>The step loop</h1>
+<p class="subtitle">Everything so far has made the GPU's part of a decode step cheaper or fuller. What remains is the CPU's part: deciding the batch, building its input tensors, issuing several hundred kernel launches, turning logits into tokens, and streaming text to clients. For a small model each of these is comparable to the step itself, and in a naive loop they add up in series. This lesson removes them from the critical path one at a time: CUDA graphs for the launches, persistent tensors for the inputs, sampling on the GPU, and a process layout in which the next step is prepared while the current one runs.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>A decode step is a GPU-bound job of a few milliseconds wrapped in CPU work of a similar size. If the CPU work happens <em>between</em> GPU steps, the GPU idles for all of it; if it happens <em>during</em> them, it costs nothing as long as it is shorter. So the loop is redesigned around one rule: the GPU should only ever wait on its own memory bandwidth. vLLM's V1 rewrite is the clearest evidence that this matters: it reported up to 1.7× the throughput of the original engine, attributed to lower CPU overhead, with the GPU kernels "almost identical".</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 10</b>With the memory questions settled, the step loop itself shows overhead: thousands of small kernel launches and Python on the critical path.</span>
+  <span class="this"><b>This step</b>Capture decode steps as CUDA graphs, keep the batch's tensors persistent between steps, and run scheduling in a separate process from the model so the GPU never waits on the CPU.</span>
+  <span><b>Forces 12</b>Decode is still one token per weight read; the only way to get more tokens per read is to guess them.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Write the loop and time its parts for Llama-3.1-8B on one H100. (2) Remove launch overhead with CUDA graphs, and pay for it with fixed shapes: capture sizes and padding. (3) Stop rebuilding inputs every step: the persistent batch. (4) Keep sampling on the GPU, and see why it is a byte argument. (5) Overlap the CPU's step n+1 with the GPU's step n, and split the server into processes so nothing else blocks that overlap. (6) Put it together in a timeline you can push.
+</div>
+
+<h2>1 · One step, timed</h2>
+
+<p>Strip any engine down and its core is four calls in a loop:</p>
+
+<pre><code>while running:
+    batch   = scheduler.schedule()          # who runs this step, how many tokens each (lessons 6-9)
+    inputs  = prepare(batch)                # token ids, positions, block tables, sampling params
+    logits  = model.forward(inputs)         # hundreds of kernels on the GPU
+    tokens  = sample(logits, batch)         # temperature, top-k / top-p, penalties
+    emit(tokens)                            # update requests, detokenize, stream to clients</code></pre>
+
+<p>This is <a href="07_one_token_budget.html">lesson 7</a>'s three-call engine loop (section 5 there: <code>schedule()</code>, <code>execute_model()</code>, <code>update_from_output()</code>) with input preparation and sampling pulled out, because those are where CPU time hides. Lesson 7 also follows a request through the processes (API server, EngineCore, GPU workers); this lesson does not repeat that walk. Every earlier lesson changed one of these calls: the scheduler decides what fits (paging, <a href="06_continuous_batching.html">continuous batching</a>, <a href="07_one_token_budget.html">the token budget and chunked prefill</a>, preemption, prefix hits), and the forward is the kernels of lesson 5. This lesson is about the time the calls spend on the CPU, and about the order they run in.</p>
+
+<p>Price the GPU part first. Llama-3.1-8B in BF16 is about 16 GB of weights. A decode step reads all of them once, plus each request's cache (131,072 bytes per token of context). At batch 1 with a 1,024-token context that is about 16.1 GB, which at the H100's 3.35 TB/s takes 4.82 ms; vLLM's V1 announcement gives the same order for this model, GPU execution "as low as ~5ms" per step. The compute (2 × 8 B FLOPs per token) catches up with the bytes only near batch 295, the ridge point of lesson 1.</p>
+
+<p>Now the CPU part, where the honest answer is "it depends on the code". The numbers below are assumptions, chosen to show the mechanism and adjustable in the widget, not measurements: an eager PyTorch forward issues roughly 400 kernels for 32 layers (about a dozen per layer) at an assumed 15 µs of CPU work each, about 6 ms; scheduling, input preparation and output processing take an assumed 2 ms. In a synchronous loop the step is the sum:</p>
+
+<p class="math block">step = t<sub>cpu</sub> + max(t<sub>gpu</sub>, n<sub>kernels</sub> · t<sub>launch</sub>) = 2 + max(4.82, 6.0) = 8.0 ms</p>
+
+<p>The <span class="math">max</span> is there because launches are asynchronous: the CPU queues a kernel and moves on, so the GPU waits only if kernels are issued slower than they run. Here they are: the average kernel lasts 4.82 ms / 400 ≈ 12 µs, shorter than it takes to issue one. The GPU does useful work for 4.82 of every 8.0 ms, 60%. At batch 256 the GPU part grows to 15.0 ms and the same 2 ms of CPU becomes 12% of the step. CPU overhead is a small-batch, small-model problem, which is exactly the regime of interactive serving.</p>
+
+<h2>2 · CUDA graphs: launch once, replay many</h2>
+
+<p>A CUDA graph records a sequence of kernel launches, with their arguments, once, and replays the whole sequence with a single launch. The GPU runs the same kernels in the same order; the CPU cost of issuing them disappears. In the formula above, <span class="math">n<sub>kernels</sub> · t<sub>launch</sub></span> becomes one launch.</p>
+
+<p>The price is that a graph replays exactly what it recorded:</p>
+<table>
+<tr><th>constraint</th><th>why</th><th>what engines do</th></tr>
+<tr><td>fixed shapes</td><td>each kernel was recorded with its grid and tensor sizes</td><td>capture a set of batch sizes and pad each step up to the nearest one</td></tr>
+<tr><td>fixed addresses</td><td>recorded pointers must stay valid at replay</td><td>persistent input and output buffers, written in place every step (section 3)</td></tr>
+<tr><td>no host-side control flow</td><td>a branch on a CPU value is frozen at capture time</td><td>express choices as tensor operations; leave genuinely dynamic parts outside the graph</td></tr>
+<tr><td>capture takes time and memory</td><td>each captured size is a separate graph with its own buffers</td><td>capture at start-up, a limited set of sizes; vLLM's config notes that more and wider graphs "take memory from the KV cache and lengthen startup"</td></tr>
+</table>
+
+<p><strong>Capture sizes and padding.</strong> A batch of 37 requests replays the graph captured for the next size up, and the extra rows compute garbage that is thrown away. The waste depends on the spacing of the captured sizes. vLLM's long-standing default list, used until Model Runner V2, was [1, 2, 4], then every 8 up to 248, then every 16 from 256 up to a default cap of 512: not powers of two. In v0.34.0 (Nov 2026) the GPU runner (Model Runner V2) keys decode graphs by request count on a finer grid: every count up to 6, then steps of 2 from 8, 4 from 16, 8 from 48, 16 from 128 and 32 from 352, which is 48 sizes up to 512. Batch 37 pads to 40 on both; batch 9 pads to 10 instead of 16; batch 129 to 144 instead of 136. Averaged over batches 1 to 512, the two lists waste about the same share of rows (3.3% and 3.5%), but the worst case falls from 78% (batch 9 run as 16) to 18%. In the memory-bound regime a padded row costs almost nothing anyway, since the weights are read once whatever the batch; it costs real time only near the ridge. A batch larger than every captured size runs eagerly.</p>
+
+<p><strong>Full and piecewise graphs.</strong> Attention is the awkward part: its launch configuration depends on each request's context length and on how prefill and decode tokens are mixed. vLLM's answer, the default <code>FULL_AND_PIECEWISE</code> mode since v0.11, captures one full graph for pure decode batches, where the shape is regular, and <em>piecewise</em> graphs for prefill and mixed batches, in which everything except the incompatible operations (mainly attention) is captured and attention runs eagerly between the pieces. Some attention backends support full graphs only for uniform decode batches, and the engine downgrades the mode accordingly. Here scheduling and kernels become coupled: a fast kernel that cannot be captured can lose to a slower one that can, and the scheduler must produce batches whose shapes the graphs cover.</p>
+
+<h2>3 · The persistent batch</h2>
+
+<p>Before the forward pass, the runner must hand the GPU contiguous tensors: token ids, positions, each request's block table, per-request sampling parameters. Rebuilding them from Python objects every step is slow, and block tables are large (a 32,768-token context at block size 64 is a 512-entry row per request). But consecutive steps are nearly identical: continuous batching changes a few requests per step, and each running request grows by one token.</p>
+
+<p>The persistent batch exploits that. The input tensors live across steps; each step applies only the diff (append one token per request, add rows for joiners, remove rows for leavers), with NumPy rather than Python loops. vLLM V1 adopted the technique, crediting LMDeploy. It also serves the graphs of section 2: the buffers a graph recorded are exactly the persistent tensors, updated in place. Model Runner V2 refines the idea by keeping persistent per-request <em>state</em> separate from the per-step <em>input</em> tensors, which it gathers from that state in the order the attention backend wants, so a request joining or leaving no longer forces a reordering of whole tensors.</p>
+
+<h2>4 · Sample on the GPU, ship token ids</h2>
+
+<p>Sampling looks like CPU work: temperatures, top-k, top-p, penalties, stop strings. Count the bytes instead. Llama 3's vocabulary is 128,256 tokens, so one request's logits are 513,024 bytes in FP32. At batch 256 that is 131 MB per step; over PCIe Gen5 (about 64 GB/s per direction) the copy alone takes 2.05 ms, a seventh of the 15 ms step, and it is a synchronisation point: the CPU must wait for the forward to finish before the copy can start. Sampling on the GPU and copying back only the chosen token ids moves 256 × 4 bytes.</p>
+
+<p>The sampling itself is cheap on the GPU once written as tensor operations. A useful identity: to sample from <span class="math">softmax(z / T)</span>, add independent Gumbel noise <span class="math">g<sub>i</sub> = −log(−log u<sub>i</sub>)</span> and take the argmax:</p>
+
+<p class="math block">argmax<sub>i</sub> (z<sub>i</sub> / T + g<sub>i</sub>)  ~  softmax(z / T)</p>
+
+<p>No normalisation, no cumulative sum, one pass over the vocabulary. Top-k and top-p are masks applied to <span class="math">z</span> first. That is what lets the whole sampler be <strong>one fused kernel</strong>. Written as a chain of separate tensor operations (divide by the temperature, apply each mask, add the noise, take the argmax), every operation is its own launch and its own trip through HBM: at batch 256 the FP32 logits are 131 MB, so each elementwise pass that reads and writes them moves 263 MB, about 78 µs at 3.35 TB/s, and the chain makes several such passes. A fused kernel reads each request's row of logits once, applies the temperature and masks in registers, adds the noise, reduces to the argmax and writes one token id: one launch and one read of the logits. vLLM's Model Runner V2 reimplements sampling "mostly in Triton", including a Gumbel sampling kernel that "avoids explicit softmax materialization and uses stateless in-kernel RNG from seed input"; a per-request seed makes sampling reproducible without any host state, which also keeps it graph-friendly. Detokenization, by contrast, is genuinely CPU work (string handling, partial UTF-8), and it is moved off the critical path entirely in the next section.</p>
+
+<h2>5 · Overlap the CPU with the GPU, and split the processes</h2>
+
+<p>Graphs remove the launch cost and the persistent batch shrinks preparation, but some CPU work per step remains: the scheduler must still decide the batch. The last move is to do it <em>while the GPU runs the previous step</em>. With <strong>async scheduling</strong> the scheduler and runner prepare step <span class="math">n + 1</span> while the GPU executes step <span class="math">n</span>, so the step time becomes</p>
+
+<p class="math block">step = max(t<sub>cpu</sub>, t<sub>gpu</sub>)   instead of   t<sub>cpu</sub> + t<sub>gpu</sub></p>
+
+<p>The catch is that step <span class="math">n + 1</span>'s inputs include step <span class="math">n</span>'s sampled tokens, which do not exist yet when preparation starts. The runner leaves them on the GPU and lets the next forward read them there; the CPU learns them a step late, which is fine for streaming. This only works if nothing in the loop forces the CPU to wait for the GPU, which is why sampling must stay on the GPU (section 4) and why Model Runner V2 is designed "async-first": the model execution loop is a CUDA stream "with no CPU synchronization points". As of vLLM v0.34.0 async scheduling is on by default where compatible. SGLang's "zero-overhead batch scheduler" (v0.4, Dec 2024) applies the same overlap and reported a 1.1× throughput gain from it.</p>
+
+<p>Overlap only helps if nothing else shares the loop's CPU. That is the reason for the process layout <a href="07_one_token_budget.html">lesson 7</a> (section 5) walked through: the API server process handles HTTP, tokenization, multimodal loading and detokenization and talks to the engine over ZMQ sockets; the engine core runs "a busy loop that continuously schedules requests and dispatches work to the GPU workers" and nothing else; each GPU has its own worker process, and with tensor parallelism the workers receive only the step's diff of request state. Seen from this lesson, the split is a latency budget: tokenizing a 100,000-token prompt or detokenizing a thousand streams costs milliseconds of CPU, and in the engine core's process those milliseconds would be added to <span class="math">t<sub>cpu</sub></span> of whatever step they landed in. The architecture docs count the processes: tensor parallelism 4 is 1 API server + 1 engine core + 4 workers = 6; tensor parallelism 2 with data parallelism 4 is 4 + 4 + 8 + 1 coordinator = 17. (vLLM already had a separate API-server process from v0.6.0; V1 isolated the scheduler-and-executor loop as well.)</p>
+
+<h2>6 · The loop, assembled</h2>
+
+<p>The widget puts the pieces together for Llama-3.1-8B on one H100. GPU time per step is the ideal roofline (weights plus each request's 1,024-token cache at 3.35 TB/s, or 2N FLOPs per token at 989 TFLOPS, whichever is larger). The CPU costs are the assumptions of section 1 and are yours to change.</p>
+
+<div class="widget" id="w11">
+  <div class="title">Who waits for whom</div>
+  <div class="hint">Slide the batch size. Top: three consecutive steps on a CPU lane and a GPU lane (blue: CPU work per step; red: issuing eager kernels; orange: copying logits to the host; green: the forward pass; grey: the GPU idle). Bottom: tokens per second against batch size for the three loop designs, with your setting marked.</div>
+  <div class="controls">
+    <label class="inline">batch <input type="range" id="w11-b" min="1" max="512" step="1" value="1"> <span class="val" id="w11-b-v">1</span></label>
+    <label class="inline">loop <select id="w11-mode"><option value="eager">eager, synchronous</option><option value="graph">CUDA graphs, synchronous</option><option value="async" selected>CUDA graphs + async scheduling</option></select></label>
+    <label class="inline">sampling <select id="w11-samp"><option value="gpu" selected>on the GPU</option><option value="cpu">copy logits to the CPU</option></select></label>
+    <label class="inline">CPU work / step (ms, assumed) <input type="range" id="w11-cpu" min="0.5" max="6" step="0.5" value="2"> <span class="val" id="w11-cpu-v">2.0</span></label>
+    <label class="inline">eager CPU / kernel (µs, assumed) <input type="range" id="w11-k" min="2" max="30" step="1" value="15"> <span class="val" id="w11-k-v">15</span></label>
+  </div>
+  <canvas id="w11-canvas" style="height:380px" aria-label="Timeline of CPU and GPU work over three decode steps, and tokens per second against batch size for three loop designs"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">step time</div><div class="v" id="w11-t">—</div></div>
+    <div class="metric"><div class="k">tokens / s</div><div class="v" id="w11-tok">—</div></div>
+    <div class="metric"><div class="k">GPU doing useful work</div><div class="v" id="w11-busy">—</div></div>
+    <div class="metric"><div class="k">graph batch (padded)</div><div class="v" id="w11-bp">—</div></div>
+    <div class="metric"><div class="k">vs eager, synchronous</div><div class="v" id="w11-x">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// GPU time of one decode step: read weights + every request's cache, or compute, whichever is slower
+function fwd11(B) { return Math.max((16e9 + B * 1024 * 131072) / 3.35e12, 2 * 8e9 * B / 989e12); }
+function step11(B, mode, cpu, launch, cpuSample) {
+  var Bp    = mode === 'eager' ? B : pad11(B, grid11(512));       // graphs run the next captured size
+  var issue = mode === 'eager' ? 400 * launch : launch;           // 400 kernels, or one graph launch
+  var gpuPhase = Math.max(fwd11(Bp), issue);                      // GPU waits if kernels arrive too slowly
+  var samp  = cpuSample ? B * 128256 * 4 / 64e9 : 0;              // FP32 logits over PCIe
+  return (mode === 'async' &amp;&amp; !cpuSample)
+    ? Math.max(cpu, gpuPhase)                                     // prepare step n+1 during step n
+    : cpu + gpuPhase + samp;                                      // everything in series
+}</code></pre>
+  </details>
+</div>
+
+<p>At the default (batch 1, graphs plus async scheduling) the step is the GPU's 4.82 ms and the GPU is never idle: 208 tokens per second. Switch to eager, synchronous and the step is 8.0 ms, 125 tokens per second, the GPU busy 60% of the time; graphs alone give 6.82 ms. At batch 64 graphs alone no longer help (the forward's 7.34 ms already exceeds the 6 ms of eager issue) while async scheduling still removes the 2 ms of CPU work: 7.34 ms instead of 9.34. Copy logits to the CPU at batch 256 and async scheduling is lost along with 2.05 ms of copy: 19.1 ms per step instead of 15.0. The real constants differ by engine and version; the shape of the result does not. Whatever is not overlapped is paid in full, and it hurts most where the GPU work is smallest.</p>
+
+<h2>Where this points next</h2>
+
+<p>With the loop overlapped, a decode step costs what the GPU's memory bandwidth says it costs: every step reads all 16 GB of weights to produce one token per request. Lesson 6 already amortised that read over the batch, but a single conversation still gets one token per step however fast the loop is, and at batch 1 the GPU's arithmetic units sit almost entirely idle while the weights stream past: the ridge is at 295 tokens per weight read, and decode uses one. Decode is still one token per weight read; the only way to get more tokens per read is to guess them. Lesson 12 proposes several tokens cheaply and checks them all in one weight read, without changing what the model would have sampled.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A decode step is <strong>t<sub>cpu</sub> + max(t<sub>gpu</sub>, kernels × launch cost)</strong> in a naive loop. <strong>CUDA graphs</strong> collapse the launches into one replay at the price of fixed shapes: capture a grid of batch sizes and pad (vLLM v0.34.0's decode grid adds at most 18% padded rows). The <strong>persistent batch</strong> updates inputs by diff. <strong>Sampling on the GPU</strong> ships 4 bytes per request instead of 513 KB of logits. <strong>Async scheduling</strong> in a dedicated engine-core process, fed by a separate API-server process, turns the step into <strong>max(t<sub>cpu</sub>, t<sub>gpu</sub>)</strong>.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does CPU overhead matter more for an 8B model at batch 1 than for a 70B model at batch 256? <em>(§1 — the GPU step is a few milliseconds and kernels last microseconds, so fixed CPU costs per step and per kernel are a large fraction; large steps hide them.)</em></li>
+<li>Kernel launches are asynchronous. When does launch overhead still slow the GPU? <em>(§1 — when kernels are issued slower than they execute: average kernel time below the CPU cost per launch.)</em></li>
+<li>What does a CUDA graph require of the code it captures, and how do serving engines live with it? <em>(§2 — fixed shapes, fixed addresses, no host control flow; capture a set of batch sizes at start-up, pad to the next size, keep buffers persistent.)</em></li>
+<li>Batch 9 on a [1, 2, 4, 8, 16, 24, …] capture list wastes how much, and how does a finer grid help? <em>(§2 — it runs as 16, 7 padded rows (78% extra); v0.34.0's decode grid pads 9 to 10.)</em></li>
+<li>Why does vLLM use piecewise graphs for prefill and mixed batches? <em>(§2 — attention's launch shape depends on per-request lengths and the prefill/decode mix; piecewise capture leaves attention eager and graphs everything else.)</em></li>
+<li>Why sample on the GPU? <em>(§4 — 128,256 FP32 logits are 513 KB per request, 131 MB at batch 256, plus a sync point; on the GPU only token ids cross PCIe.)</em></li>
+<li>Show that adding Gumbel noise and taking the argmax samples from the softmax. <em>(§4 — argmax(z<sub>i</sub>/T + g<sub>i</sub>) with g = −log(−log u) has the softmax(z/T) distribution; no normalisation or prefix sum is needed.)</em></li>
+<li>What is async scheduling, and what breaks it? <em>(§5 — preparing step n+1 while the GPU runs step n, so step = max(t<sub>cpu</sub>, t<sub>gpu</sub>); any CPU–GPU synchronisation in the loop, such as copying logits to sample on the host.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+vLLM: the <a href="https://github.com/vllm-project/vllm-project.github.io/blob/main/_posts/2025-01-27-v1-alpha-release.md">V1 announcement</a> (EngineCore, persistent batch, 1.7×, ~5 ms steps); <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/arch_overview.md">architecture overview</a> (processes, ZMQ, counts); <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/cuda_graphs.md">CUDA graphs design</a> (modes, dispatch, eager fallback); <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/config/compilation.py">config/compilation.py</a> (capture lists and grids); <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/design/model_runner_v2.md">Model Runner V2</a> (persistent state, async-first, Triton Gumbel sampler); <a href="https://github.com/vllm-project/vllm/releases/tag/v0.11.0">v0.11.0 release notes</a> (FULL_AND_PIECEWISE default). SGLang's overlap scheduler: <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-12-04-sglang-v0-4.md">SGLang v0.4</a>. Hardware: <a href="https://www.nvidia.com/en-us/data-center/h100/">H100 datasheet</a>. Model shape: <a href="https://arxiv.org/abs/2407.21783">Llama 3</a>.
+</div>
+
+<footer class="lesson-nav"><a href="10_kv_beyond_hbm.html"><span class="dir">Previous</span><span class="ttl">10 · KV beyond HBM</span></a><a class="next" href="12_speculative_decoding.html"><span class="dir">Next</span><span class="ttl">12 · Speculative decoding</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w11-canvas');
+  if (!cv) return;
+/*SIM*/
+function grid11(limit) {
+  var g = [], size = 1;
+  while (size < limit) {
+    g.push(size);
+    var stride = 1 << Math.max(0, Math.floor(Math.log2(Math.max(1, 0.65 * Math.pow(size, 2 / 3)))));
+    size = (Math.floor(size / stride) + 1) * stride;
+  }
+  if (limit) g.push(limit);
+  return g;
+}
+function gridOld11() { var g = [1, 2, 4], i; for (i = 8; i < 256; i += 8) g.push(i); for (i = 256; i <= 512; i += 16) g.push(i); return g; }
+function pad11(B, grid) { for (var i = 0; i < grid.length; i++) if (grid[i] >= B) return grid[i]; return B; }
+var H11 = { W: 16e9, kv: 131072, ctx: 1024, bw: 3.35e12, F: 989e12, N: 8e9, V: 128256, pcie: 64e9, kernels: 400 };
+function fwd11(B) { return Math.max((H11.W + B * H11.ctx * H11.kv) / H11.bw, 2 * H11.N * B / H11.F); }
+function step11(B, mode, cpu, launch, cpuSample) {
+  var grid = grid11(512), Bp = mode === 'eager' ? B : pad11(B, grid);
+  var gpu = fwd11(Bp), useful = fwd11(B), samp = cpuSample ? B * H11.V * 4 / H11.pcie : 0, issue = mode === 'eager' ? H11.kernels * launch : launch;
+  var gpuPhase = Math.max(gpu, issue);
+  var t = (mode === 'async' && !cpuSample) ? Math.max(cpu, gpuPhase) : cpu + gpuPhase + samp;
+  return { t: t, Bp: Bp, gpu: gpu, useful: useful, samp: samp, issue: issue, cpu: cpu, tok: B / t, busy: useful / t, async: mode === 'async' && !cpuSample };
+}
+/*ENDSIM*/
+  function $(id) { return document.getElementById(id); }
+  function css(n, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(n) : ''; return (v && v.trim()) || fb; }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 380;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0); return { g: g, w: w, h: h };
+  }
+  var BS = []; (function () { for (var b = 1; b <= 512; b = b < 8 ? b + 1 : Math.round(b * 1.15)) BS.push(b); BS.push(512); })();
+  function draw(B, mode, cpu, launch, cs) {
+    var C = fit(), g = C.g, w = C.w, h = C.h, r = step11(B, mode, cpu, launch, cs);
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), acc = css('--accent', '#2a6fdb'), green = '#16a34a', red = '#dc2626', orange = '#d97706';
+    g.clearRect(0, 0, w, h);
+    var L = 70, R = 14, T = 16, PW = w - L - R, lane = 26;
+    var span = 3 * r.t + (r.async ? r.cpu : 0), sx = PW / Math.max(span, 1e-6);
+    function X(t) { return L + t * sx; }
+    g.font = '11px sans-serif'; g.fillStyle = mute; g.textAlign = 'right';
+    g.fillText('CPU', L - 8, T + lane / 2 + 4); g.fillText('GPU', L - 8, T + lane + 10 + lane / 2 + 4);
+    var yC = T, yG = T + lane + 10, k, t0;
+    g.fillStyle = 'rgba(128,128,128,0.15)'; g.fillRect(L, yG, PW, lane);
+    for (k = 0; k < 3; k++) {
+      if (r.async) {
+        t0 = k * r.t;                                   // CPU prepares step k+1 while the GPU runs step k
+        g.fillStyle = acc; g.fillRect(X(t0), yC, Math.max(1, r.cpu * sx - 1), lane);
+        var gs = r.cpu + k * r.t; g.fillStyle = green; g.fillRect(X(gs), yG, Math.max(1, r.gpu * sx - 1), lane);
+      } else {
+        t0 = k * r.t;
+        g.fillStyle = acc; g.fillRect(X(t0), yC, Math.max(1, r.cpu * sx - 1), lane);
+        if (mode === 'eager') { g.fillStyle = red; g.fillRect(X(t0 + r.cpu), yC, Math.max(1, r.issue * sx - 1), lane); }
+        var phase = Math.max(r.gpu, r.issue), gs2 = t0 + r.cpu + (phase - r.gpu);
+        g.fillStyle = green; g.fillRect(X(gs2), yG, Math.max(1, r.gpu * sx - 1), lane);
+        if (r.samp > 0) { g.fillStyle = orange; g.fillRect(X(t0 + r.cpu + phase), yC, Math.max(1, r.samp * sx - 1), lane); }
+      }
+    }
+    g.fillStyle = mute; g.textAlign = 'left';
+    g.fillText('0', L, yG + lane + 14); g.textAlign = 'right'; g.fillText((span * 1e3).toFixed(1) + ' ms', L + PW, yG + lane + 14);
+    g.textAlign = 'center'; g.fillText('three steps at batch ' + B + (mode === 'eager' ? '' : ' (graph runs ' + r.Bp + ')'), L + PW / 2, yG + lane + 14);
+    // bottom: tokens/s vs batch, three loop designs
+    var T2 = yG + lane + 36, H2 = h - T2 - 30, modes = [['eager', red], ['graph', orange], ['async', green]], maxTok = 0, i;
+    var curves = modes.map(function (md) { return BS.map(function (b) { var v = step11(b, md[0], cpu, launch, cs).tok; if (v > maxTok) maxTok = v; return v; }); });
+    function X2(b) { return L + Math.log(b) / Math.log(512) * PW; }
+    function Y2(v) { return T2 + H2 - v / maxTok * H2; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(L, T2); g.lineTo(L, T2 + H2); g.lineTo(L + PW, T2 + H2); g.stroke();
+    g.fillStyle = mute; g.textAlign = 'right'; g.fillText(Math.round(maxTok / 1000) + 'k tok/s', L - 6, T2 + 8); g.fillText('0', L - 6, T2 + H2 + 4);
+    g.textAlign = 'center'; [1, 4, 16, 64, 256, 512].forEach(function (b) { g.fillText(String(b), X2(b), T2 + H2 + 14); });
+    g.fillText('batch (log scale)', L + PW / 2, T2 + H2 + 27);
+    modes.forEach(function (md, j) {
+      g.strokeStyle = md[1]; g.lineWidth = md[0] === mode ? 2.5 : 1.2; g.beginPath();
+      for (i = 0; i < BS.length; i++) { if (i) g.lineTo(X2(BS[i]), Y2(curves[j][i])); else g.moveTo(X2(BS[i]), Y2(curves[j][i])); }
+      g.stroke();
+    });
+    g.fillStyle = ink; g.beginPath(); g.arc(X2(B), Y2(r.tok), 5, 0, 2 * Math.PI); g.fill();
+    g.textAlign = 'left'; g.font = '11px sans-serif';
+    g.fillStyle = red; g.fillText('eager', L + 8, T2 + 10); g.fillStyle = orange; g.fillText('graphs', L + 56, T2 + 10); g.fillStyle = green; g.fillText('graphs + async', L + 112, T2 + 10);
+  }
+  function update() {
+    var B = +$('w11-b').value, mode = $('w11-mode').value, cs = $('w11-samp').value === 'cpu', cpu = +$('w11-cpu').value / 1e3, launch = +$('w11-k').value / 1e6;
+    var r = step11(B, mode, cpu, launch, cs), base = step11(B, 'eager', cpu, launch, cs);
+    $('w11-b-v').textContent = String(B); $('w11-cpu-v').textContent = (cpu * 1e3).toFixed(1); $('w11-k-v').textContent = String(Math.round(launch * 1e6));
+    $('w11-t').textContent = (r.t * 1e3).toFixed(2) + ' ms' + (mode === 'async' && cs ? ' (async lost)' : '');
+    $('w11-tok').textContent = Math.round(r.tok).toLocaleString('en-US');
+    $('w11-busy').textContent = Math.round(r.busy * 100) + '%';
+    $('w11-bp').textContent = mode === 'eager' ? 'no graph' : String(r.Bp);
+    $('w11-x').textContent = (base.t / r.t).toFixed(2) + '×';
+    draw(B, mode, cpu, launch, cs);
+  }
+  ['w11-b', 'w11-cpu', 'w11-k'].forEach(function (id) { $(id).addEventListener('input', update); });
+  ['w11-mode', 'w11-samp'].forEach(function (id) { $(id).addEventListener('change', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

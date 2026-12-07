@@ -1,0 +1,322 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="RL for LLMs lesson 15: write the loop's step time as generation, scoring, reference, training and weight sync, composed by placement; price each term from first principles; find the bottleneck; and see that a synchronous loop leaves most of its GPU capacity unused.">
+<title>15 · The throughput equation | RL for LLMs, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">RL for LLMs</a><span class="crumb">/</span><span class="crumb">15 · The throughput equation</span><span class="step-pill">lesson 15 / 20</span></div></header>
+<main>
+
+<h1>The throughput equation</h1>
+<p class="subtitle">Lessons 13 and 14 priced the parts one at a time. The loop pays for them in an order set by its dependencies: no training before the last answer is scored, no new generation before the new weights arrive. Written down, that order is one equation for the time of a step. It says which term to attack first, and it says that a synchronous loop, however it is placed, leaves most of its GPUs' capacity unused.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Step time is a composition of five terms: generation τ<sub>R</sub>, scoring τ<sub>V</sub>, the reference pass τ<sub>ref</sub>, training τ<sub>T</sub> and weight sync τ<sub>S</sub>. In a synchronous loop they add, because each depends on the one before; overlapping them requires the next batch to be generated before the current update lands. Pricing each term from the hardware (bandwidth for generation, arithmetic for the reference and training, links for sync) shows generation's long tail dominating and the whole cluster running at well under a quarter of its peak arithmetic. Every throughput optimisation lowers one term; only giving up strict on-policy data changes the composition.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 14</b>Put the pieces into one equation: what sets samples per second for the whole loop?</span>
+  <span class="this"><b>This step</b>Write loop throughput as generation, scoring, training and sync in sequence, find the bottleneck term, and see that the synchronous loop idles most of its GPUs.</span>
+  <span><b>Forces 16</b>The only way to stop idling is to train while generating, which means training on samples from an older policy.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Name the five terms and define useful throughput. (2) Compose them by placement and by how stale the data may be. (3) Price each term from the hardware, and correct two impossible numbers. (4) Compare with what has been measured. (5) Work one 8B run end to end in the widget. (6) Read off the invariants and the order in which to optimise.
+</div>
+
+<h2>1 · Five terms and one definition</h2>
+
+<p>Label the lines of lesson 13's loop by the wall-clock they consume:</p>
+
+<pre><code>for step in range(N):
+    prompts  = sample_batch()                       # cheap
+    rollouts = ROLLOUT.generate(prompts, K)         # tau_R  generation
+    rewards  = REWARD.score(rollouts)               # tau_V  verifier, tests, judge
+    ref_logp = REFERENCE.forward(rollouts)          # tau_ref  (absent if no KL term)
+    loss     = algo(rewards, TRAINER.forward(rollouts), ref_logp)
+    TRAINER.backward(loss); optimizer.step()        # tau_T  forward + backward + step
+    SYNC.push(TRAINER -&gt; ROLLOUT)                   # tau_S  weight sync</code></pre>
+
+<p>The quantity to maximise is not tokens generated but tokens that reach a gradient:</p>
+
+<p class="math block">useful throughput = B · K · L̄ · keep ÷ τ<sub>step</sub></p>
+
+<p>with B prompts per step, K samples per prompt, L̄ mean answer length, and <em>keep</em> the fraction of generated answers that survive filtering. Answers in a group whose rewards are all equal (dropped by DAPO-style dynamic sampling, lesson 5), and answers discarded for any other reason, cost generation time and contribute nothing. Raising <em>keep</em>, for example by choosing prompts of the right difficulty (lesson 10), raises throughput without making any term faster.</p>
+
+<h2>2 · How the terms compose</h2>
+
+<p>The composition is set by two things: placement (lesson 13) and whether the next batch may be generated before this step's update lands.</p>
+
+<table>
+<tr><th>loop</th><th>step time</th><th>data</th></tr>
+<tr><td>colocated, synchronous</td><td>τ<sub>R</sub> + τ<sub>V</sub> + τ<sub>ref</sub> + τ<sub>T</sub> + τ<sub>S</sub>, each on all G GPUs</td><td>on-policy</td></tr>
+<tr><td>split pools, synchronous</td><td>τ<sub>R</sub> + τ<sub>V</sub> + τ<sub>ref</sub> + τ<sub>T</sub> + τ<sub>S</sub>, each on its own pool</td><td>on-policy</td></tr>
+<tr><td>split pools, one step off</td><td>max(τ<sub>R</sub> + τ<sub>V</sub>, τ<sub>ref</sub> + τ<sub>T</sub>) + τ<sub>S</sub></td><td>one version old</td></tr>
+<tr><td>split pools, streaming</td><td>max(τ<sub>R</sub><sup>bulk</sup> + τ<sub>V</sub>, τ<sub>ref</sub> + τ<sub>T</sub>), sync hidden</td><td>several versions old</td></tr>
+</table>
+
+<p>The second row is the one older write-ups get wrong. A split loop is often written as max(τ<sub>R</sub> + τ<sub>V</sub>, τ<sub>ref</sub> + τ<sub>T</sub>) + τ<sub>S</sub>, as if the pools naturally overlapped. They cannot while the data stays on-policy: the rollout pool's next batch must be sampled from the weights the trainer is still computing, so it waits, and while the trainer runs the rollout pool idles. Overlap is the third row, and it is only available by generating batch n + 1 with the weights from before update n. In the overlapped rows the faster pool idles for</p>
+
+<p class="math block">idle band per step = |(τ<sub>R</sub> + τ<sub>V</sub>) − (τ<sub>ref</sub> + τ<sub>T</sub>)| (+ τ<sub>S</sub> when sync is not hidden)</p>
+
+<p>which is why pool sizes must be balanced and why overlap saves at most the smaller of the two sides: if generation takes 0.8 of the step and training 0.1, overlapping saves at most 0.1. The last row goes further: if generation never stops (finished answers are replaced at once and unfinished ones carried across updates, lesson 14's partial rollouts), the rollout pool runs at its bulk rate and the long tail disappears from the step entirely. That row needs data several versions old.</p>
+
+<h2>3 · Pricing each term from the hardware</h2>
+
+<p>Each term sits in a different place on the roofline, so each has its own formula and its own fixes:</p>
+
+<table>
+<tr><th>term</th><th>shape of the work</th><th>bound by</th><th>estimate</th></tr>
+<tr><td>τ<sub>R</sub> generation</td><td>one token per sequence per step</td><td>HBM bandwidth (lesson 14)</td><td>simulate the batch: bulk at the cache-limited batch, then the tail</td></tr>
+<tr><td>τ<sub>ref</sub> reference</td><td>forward over known tokens, all positions at once (prefill-shaped)</td><td>arithmetic</td><td>2 · params · tokens ÷ (GPUs · achieved FLOP/s)</td></tr>
+<tr><td>τ<sub>T</sub> training</td><td>forward and backward over the batch</td><td>arithmetic, then activation memory at long lengths</td><td>6 · params · tokens ÷ (GPUs · achieved FLOP/s); 8 with full recompute</td></tr>
+<tr><td>τ<sub>S</sub> weight sync</td><td>move every weight once</td><td>NVLink or network</td><td>weight bytes ÷ link bandwidth, plus fixed overheads</td></tr>
+<tr><td>τ<sub>V</sub> scoring</td><td>verifier, unit tests, sandbox or judge</td><td>CPU, I/O, or another model</td><td>milliseconds for a rule check; no reliable published figure for sandboxes or judges</td></tr>
+</table>
+
+<p>The reference row corrects an old claim that the reference pass is memory-bound like decode. It is not: the reference scores tokens that already exist, all positions in one pass, exactly like prefill, so it runs at arithmetic speed and costs a third of a training pass (2 against 6 FLOPs per parameter per token). If the framework also recomputes the sampling log-probabilities with the trainer's weights (lesson 13), add another 2.</p>
+
+<p><strong>Achieved FLOP/s is the number to be careful with.</strong> An H100 peaks at about 989 dense BF16 TFLOPS. Meta's Llama 3 405B pretraining, a long-tuned large-batch job, sustained 380–430 TFLOPs per GPU, 38–43% of peak. RL trainers face variable lengths and smaller batches, so 400 TFLOPs per GPU is an optimistic planning number, and "800 TFLOPs sustained" is not a real-world figure. At 400, an H100 trains about 8,300 tokens per second of an 8B model (400 × 10<sup>12</sup> ÷ (6 × 8.03 × 10<sup>9</sup>)), 6,200 with full activation recompute, and about 950 of a 70B model.</p>
+
+<div class="callout bad"><div class="label">Two impossible worked examples</div>
+An older version of this material trained "1M tokens in about 5 s" of a 7B model on 4 H100s (200k tokens per second). That needs 6 × 7 × 10<sup>9</sup> × 2 × 10<sup>5</sup> ÷ 4 ≈ 2,100 TFLOPs per GPU, more than twice the chip's peak. A second example put the training term for 1,048,576 tokens of 7B on 4 H100s at 8 s: 1,376 TFLOPs per GPU, also above peak. At a realistic 400 TFLOPs the same work takes 27.5 s. Always divide FLOPs by GPUs and seconds before trusting a time.
+</div>
+
+<p>For sync the arithmetic is lesson 13's: about 0.036 s to move the 8B model's 16 GB over NVLink at 450 GB/s, seconds for a 70B model across a network, and Kimi K2's full 1T-parameter update in under 30 s. In this lesson's model sync costs 0.5 s colocated (an assumed fixed cost for switching engines and resharding in place) and 0.5 s plus the NVLink transfer between pools.</p>
+
+<h2>4 · What has been measured</h2>
+
+<p>Only some of the shares are measured. Seer reports rollout / training / weight update shares of a synchronous step of 84 / 14 / 2% for Moonlight, 63 / 31 / 6% for Qwen2-VL-72B and 87 / 10 / 3% for Kimi K2, and that the last 10% of requests can take up to 50% of rollout time. OpenRLHF puts inference above 90% of runtime "often". Bands for the verifier (1–10%), the reference (3–8%) or the trainer (10–26%) that circulate without a source are at best illustrative, as is the claim that resharding alone reaches 20% at 70B. The model below is calibrated to nothing except the hardware constants, so it is a check on reasoning, not a prediction: if it disagrees with your profiler, the profiler wins.</p>
+
+<h2>5 · One 8B run, end to end</h2>
+
+<p>The widget prices a step of an 8B model (Llama-3-8B shape) on one node of eight H100s: 64 prompts of 512 tokens, K samples each, log-normal answer lengths with tail width c and a generation limit of 8× the mean. Generation is lesson 14's bandwidth-bound engine run on each rollout GPU's share of whole groups; the reference and trainer run over prompt plus answer at 400 TFLOPs per GPU; scoring is 1 s. Pick a loop and a pool split.</p>
+
+<div class="widget" id="w15">
+  <div class="title">Where the step goes</div>
+  <div class="hint">Top lane: GPUs generating; bottom lane: GPUs training (colocated loops use all eight for both, in turn). Dark blue is generation until 90% of answers are done, light blue is the tail, grey is scoring, purple the reference pass, green training, orange sync, white idle. Times come from hardware constants and two stated assumptions (400 TFLOPs per GPU achieved; decode at the bandwidth floor), so read the shape and the ratios.</div>
+  <div class="controls">
+    <label class="inline">mean answer L̄ <input type="range" id="w15-mu" min="256" max="4096" step="256" value="1024"> <span class="val" id="w15-mu-v">1024</span></label>
+    <label class="inline">samples per prompt K <input type="range" id="w15-k" min="0" max="3" step="1" value="2"> <span class="val" id="w15-k-v">16</span></label>
+    <label class="inline">tail width c <select id="w15-c"><option value="0.5">0.5</option><option value="1" selected>1.0</option><option value="2">2.0</option></select></label>
+    <label class="inline">loop <select id="w15-topo"><option value="colo" selected>colocated, synchronous</option><option value="split">split, synchronous</option><option value="off1">split, one step off</option><option value="stream">split, streaming</option></select></label>
+    <label class="inline">rollout GPUs (split) <input type="range" id="w15-g" min="1" max="7" step="1" value="4"> <span class="val" id="w15-g-v">4</span></label>
+  </div>
+  <canvas id="w15-canvas" style="height:300px" aria-label="Gantt chart of one RL step split into generation, scoring, reference, training and sync"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">step time</div><div class="v" id="w15-step">—</div></div>
+    <div class="metric"><div class="k">samples per hour</div><div class="v" id="w15-sph">—</div></div>
+    <div class="metric"><div class="k">largest term</div><div class="v" id="w15-dom">—</div></div>
+    <div class="metric"><div class="k">tail share of generation</div><div class="v" id="w15-tail">—</div></div>
+    <div class="metric"><div class="k">cluster MFU</div><div class="v" id="w15-mfu">—</div></div>
+    <div class="metric"><div class="k">vs colocated · best split</div><div class="v" id="w15-x">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// terms (seconds) for one step; tokT = prompt + answer tokens the trainer sees
+var tauR   = rolloutTime(lengths, gRoll);                    // lesson 14's engine: max over rollout GPUs (bulk + tail)
+var tauRef = 2 * PARAMS * tokT / (gTrain * 400e12);          // prefill-shaped: compute-bound
+var tauT   = 6 * PARAMS * tokT / (gTrain * 400e12);          // forward + backward
+var tauS   = topo === 'colo' ? 0.5 : 0.5 + 2 * PARAMS / 450e9;   // reshard in place, or NVLink between pools
+if (topo === 'colo' || topo === 'split') step = tauR + tauV + tauRef + tauT + tauS;   // on-policy: terms add
+else if (topo === 'off1') step = Math.max(tauR + tauV, tauRef + tauT) + tauS;       // batch n+1 uses old weights
+else step = Math.max(bulkOnly(tauR) + tauV, tauRef + tauT);                          // streaming: tail never waits
+var mfu = (2 * PARAMS * tokR + 8 * PARAMS * tokT) / (8 * step * 989e12);           // rollout + reference + training FLOPs</code></pre>
+  </details>
+</div>
+
+<p>In this model, at the defaults (L̄ = 1,024, K = 16, c = 1: 1,024 answers, about 1.09M generated tokens, 1.61M tokens through the trainer), the colocated synchronous step takes 86 s. Generation is 52 s, and only 21 s of that is spent before 90% of the answers are done: the tail is 59% of generation. Training is 24 s, the reference 8 s. The cluster's arithmetic is used at 18% of peak. Now change the loop:</p>
+
+<ul>
+<li><strong>Split, synchronous</strong> (4 + 4 GPUs): 127 s, 1.48× slower. Generation barely speeds up with fewer GPUs because the tail, not the bulk, sets it (61 s on four GPUs against 52 s on eight), and training runs on half the GPUs. The best split, 2 + 6, still takes 119 s. This is lesson 13's inequality with the tail added.</li>
+<li><strong>Split, one step off</strong> (4 + 4): 65 s, 1.31× faster than colocated, because generation (61 s) and training (65 s) now overlap. The price is one version of staleness.</li>
+<li><strong>Split, streaming</strong>: at 4 + 4 the rollout pool needs only 22 s at its bulk rate, so the step is trainer-bound at 65 s; move GPUs to training (2 + 6) and it falls to 45 s, 1.9× faster than colocated with no change to any kernel. The price is staleness of several versions and answers that span updates.</li>
+</ul>
+
+<p>The other sliders show the bottleneck moving. Narrow the tail to c = 0.5 and colocated generation drops from 52 s to 30 s. Raise L̄ to 4,096 and colocated generation is 317 s of a 416 s step, MFU falls to 12%, and streaming helps less (1.6× at its best split, 5 + 3) because long contexts fill the cache and the bulk rate itself falls. Halve K to 8 and the step falls only from 86 s to 62 s, because the tail does not halve.</p>
+
+<h2>6 · Invariants, and the order of work</h2>
+
+<p>Three consequences of the equation hold at every scale.</p>
+
+<ul>
+<li><strong>Doubling K is not double the signal.</strong> With a group baseline the gradient's noise standard deviation falls like 1/√K, so doubling K improves the signal-to-noise ratio by √2 ≈ 1.41 while doubling generation and training work, and the tail grows too (lesson 14: +26% from K = 16 to 32 at c = 1). Past some K, larger groups lose useful samples per second faster than they gain signal.</li>
+<li><strong>Long answers hurt twice.</strong> Once in τ<sub>R</sub>, through more decode steps, longer contexts and a longer tail; again in τ<sub>T</sub>, through more tokens and activation memory that grows with length (lesson 14). Length control (lesson 12) is a throughput lever as much as an algorithmic one.</li>
+<li><strong>Placement matters only when the two largest terms are comparable.</strong> Overlap saves at most the smaller side. With rollout at 0.8 of a step and training at 0.1, the engineering of a split buys at most 0.1; with 0.5 and 0.4 it nearly halves the step.</li>
+</ul>
+
+<p>The working method follows: measure each term with a profiler, lower the largest by one change, measure again, because the largest term changes. Applying every patch at once makes the gains impossible to attribute and the regressions impossible to find. The patches sort by term:</p>
+
+<table>
+<tr><th>largest term</th><th>first patches</th><th>where</th></tr>
+<tr><td>τ<sub>R</sub>, bulk</td><td>larger batch through paging and prefix sharing, FP8 weights, fewer discarded answers</td><td>lesson 14; lesson 10 for keep</td></tr>
+<tr><td>τ<sub>R</sub>, tail</td><td>length cap with scored penalty, partial rollouts, tail-aware scheduling, streaming</td><td>lessons 12, 14, 16</td></tr>
+<tr><td>τ<sub>T</sub> and τ<sub>ref</sub></td><td>sequence packing, fused or chunked loss (for example LinkedIn's Liger Kernel), activation recompute, tensor and sequence parallelism, more trainer GPUs</td><td>lesson 14 §5; <a href="../cs336/lessons/09_model_parallel.html">cs336 · 09</a></td></tr>
+<tr><td>τ<sub>S</sub></td><td>bucketed transfers, tree broadcast, FP8 cast before sending, overlap with generation</td><td>lesson 16</td></tr>
+<tr><td>τ<sub>V</sub></td><td>pre-started sandboxes, batched judge calls, scoring overlapped with generation</td><td>lesson 18</td></tr>
+</table>
+
+<p>Two modelling simplifications are worth stating. The table folds scoring into the generation side and the reference into the trainer side, which matches frameworks that score inside the rollout workers and run the reference on the trainer GPUs; with separate reward or reference pools the equation gains more arguments in the max. And every constant is an assumption until measured: real numbers move by 2–3× with lengths, batch shapes and engine versions.</p>
+
+<h2>Where this points next</h2>
+
+<p>The equation makes the cost of strict on-policy training visible. In every synchronous loop the terms add, the tail holds the whole cluster, and the default run above uses 18% of the arithmetic it pays for. The only rows of the table that do better are the ones where generation runs while the trainer trains: batch n + 1 sampled under the weights from before update n, or answers carried across several updates. The only way to stop idling is to train while generating, which means training on samples from an older policy. Lesson 16 bounds how old, and corrects for it.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+<strong>τ<sub>step</sub> = τ<sub>R</sub> + τ<sub>V</sub> + τ<sub>ref</sub> + τ<sub>T</sub> + τ<sub>S</sub></strong> in any synchronous loop, colocated or split; overlap to max(τ<sub>R</sub> + τ<sub>V</sub>, τ<sub>ref</sub> + τ<sub>T</sub>) + τ<sub>S</sub> requires data one version old, and streaming removes the tail only with data several versions old. Generation is bandwidth-bound; the reference pass and training are compute-bound (2 and 6 FLOPs per parameter per token, at about 400 TFLOPs per H100, never 800). For an 8B run on eight H100s the synchronous step is 86 s with a 59% tail share of generation and 18% MFU; one-step-off and streaming cut it to 65 s and 45 s. Measure, lower the largest term, measure again.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Write the step time of a colocated synchronous loop and of a split loop that is one step off-policy. <em>(§2 — sum of the five terms; max(τ<sub>R</sub> + τ<sub>V</sub>, τ<sub>ref</sub> + τ<sub>T</sub>) + τ<sub>S</sub>.)</em></li>
+<li>Why is max(τ<sub>R</sub>, τ<sub>T</sub>) + τ<sub>S</sub> wrong for a synchronous split? <em>(§2 — the next batch must be sampled with the weights still being computed, so the pools take turns and the terms add.)</em></li>
+<li>Is the reference forward pass memory-bound like decode? <em>(§3 — no: it scores known tokens at all positions at once, like prefill, so it is compute-bound at 2 FLOPs per parameter per token.)</em></li>
+<li>Sanity-check "a 7B model trains 1M tokens in 5 s on 4 H100s". <em>(§3 — 6 · 7e9 · 2e5 ÷ 4 ≈ 2,100 TFLOPs per GPU, twice peak; at 400 TFLOPs it takes about 27.5 s.)</em></li>
+<li>What fraction of a synchronous step does Seer measure for rollout, and what does the long tail contribute? <em>(§4 — 63–87%; the last 10% of requests can take up to half of rollout time.)</em></li>
+<li>Why does doubling K not double learning speed? <em>(§6 — noise falls as 1/√K so signal-to-noise rises √2, while cost doubles and the tail grows.)</em></li>
+<li>When is splitting rollout and training into overlapped pools not worth it? <em>(§2, §6 — when one side dominates: overlap saves at most the smaller term.)</em></li>
+<li>Define useful throughput and name a way to raise it without speeding up any kernel. <em>(§1 — B · K · L̄ · keep ÷ τ<sub>step</sub>; raise keep by choosing prompts that produce mixed groups.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Measured shares: <a href="https://arxiv.org/abs/2511.14617">Qin et al., Seer</a>; <a href="https://arxiv.org/abs/2405.11143">Hu et al., OpenRLHF</a>. Achieved FLOPs: <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a>, Table 4. Weight sync anchor: <a href="https://arxiv.org/abs/2507.20534">Kimi K2 §3.3</a>. Dynamic sampling and keep rate: <a href="https://arxiv.org/abs/2503.14476">DAPO</a>. Asynchronous loops: <a href="https://arxiv.org/abs/2505.24298">AReaL</a>; <a href="https://github.com/volcengine/verl">verl</a>. Kernels: <a href="https://github.com/linkedin/Liger-Kernel">Liger Kernel</a>. Hardware constants: H100 SXM, about 989 dense BF16 TFLOPS and 3.35 TB/s.
+</div>
+
+<footer class="lesson-nav"><a href="14_rollout_cost.html"><span class="dir">Previous</span><span class="ttl">14 · Rollout cost</span></a><a class="next" href="16_going_async.html"><span class="dir">Next</span><span class="ttl">16 · Going async</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w15-canvas');
+  if (!cv) return;
+  var BW = 3.35e12, PEAK = 989e12, PARAMS = 8.03e9, WB = 2 * PARAMS, KV = 131072, CAPB = 60e9, PROMPT = 512, G = 8, B = 64, ACH = 400e12, KS = [4, 8, 16, 32];
+  function rng(seed) { return function () { seed = (seed + 0x6D2B79F5) | 0; var t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+  function lengths(N, mu, c, cap) { var r = rng(11), s = Math.sqrt(Math.log(1 + c * c)), out = []; while (out.length < N) { var u = Math.max(r(), 1e-12), v = r(), z = Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v); out.push(Math.min(cap, Math.max(1, Math.round(mu * Math.exp(s * z - s * s / 2))))); } return out; }
+  function gpuRollout(target, K) {
+    var N = target.length, capTok = Math.floor(CAPB / KV), prefill = 2 * PARAMS / (0.5 * PEAK);
+    var waiting = [], active = [], gen = [], live = {}, seen = {}, used = 0, t = 0, i, finish = [];
+    for (i = 0; i < N; i++) { waiting.push(i); gen.push(0); }
+    while (waiting.length || active.length) {
+      while (waiting.length) {
+        var j = waiting[0], p = Math.floor(j / K), need = gen[j] + (live[p] ? 0 : PROMPT) + 1;
+        if (used + need > 0.95 * capTok && active.length) break;
+        waiting.shift(); active.push(j); t += prefill * ((seen[p] ? 0 : PROMPT) + gen[j]); seen[p] = 1; used += need - 1; live[p] = (live[p] || 0) + 1;
+      }
+      var b = active.length, ctx = 0, a;
+      for (a = 0; a < b; a++) ctx += PROMPT + gen[active[a]];
+      t += (WB + ctx * KV) / BW; used += b;
+      for (a = b - 1; a >= 0; a--) { var k = active[a]; gen[k]++; if (gen[k] >= target[k]) { active.splice(a, 1); finish.push(t); var q = Math.floor(k / K); used -= gen[k]; if (--live[q] === 0) used -= PROMPT; } }
+      while (used > capTok && active.length > 1) { var v = active.pop(), q2 = Math.floor(v / K); used -= gen[v]; if (--live[q2] === 0) used -= PROMPT; waiting.unshift(v); }
+    }
+    finish.sort(function (x, y) { return x - y; });
+    return { tau: t, t90: finish[Math.ceil(0.9 * N) - 1] };
+  }
+  var cache = {};
+  function loop(mu, K, c, gR, topo) {
+    var key = [mu, K, c, gR, topo].join('|');
+    if (cache[key]) return cache[key];
+    var N = B * K, Ls = lengths(N, mu, c, 8 * mu), tokR = 0, sq = 0, i;
+    for (i = 0; i < N; i++) { tokR += Ls[i]; sq += Ls[i] * Ls[i]; }
+    var gRoll = topo === 'colo' ? G : gR, gTrain = topo === 'colo' ? G : G - gR, per = Math.ceil(B / gRoll), tauR = 0, t90 = 0, g, p, k;
+    if (topo === 'stream') {                                       // slots refilled at once: steady full batch
+      var ctx = PROMPT + sq / (2 * tokR);                          // mean context of a live sequence
+      var bb = Math.min(N / gRoll, Math.floor(0.95 * CAPB / KV / ctx));
+      tauR = tokR / (gRoll * bb / ((WB + bb * ctx * KV) / BW)); t90 = tauR;
+    } else {
+      for (g = 0; g < gRoll; g++) {                                // whole prompts per GPU: a group stays together
+        var tg = [];
+        for (p = g * per; p < Math.min(B, (g + 1) * per); p++) for (k = 0; k < K; k++) tg.push(Ls[p * K + k]);
+        if (!tg.length) continue;
+        var r = gpuRollout(tg, K); if (r.tau > tauR) tauR = r.tau; if (r.t90 > t90) t90 = r.t90;
+      }
+    }
+    var tokT = tokR + N * PROMPT, tauV = 1;
+    var tauRef = 2 * PARAMS * tokT / (gTrain * ACH), tauT = 6 * PARAMS * tokT / (gTrain * ACH);
+    var tauS = topo === 'colo' ? 0.5 : 0.5 + WB / 450e9;
+    var step;
+    if (topo === 'colo' || topo === 'split') step = tauR + tauV + tauRef + tauT + tauS;
+    else if (topo === 'off1') step = Math.max(tauR + tauV, tauRef + tauT) + tauS;
+    else step = Math.max(tauR + tauV, tauRef + tauT);
+    var flops = 2 * PARAMS * tokR + 8 * PARAMS * tokT;
+    cache[key] = { N: N, tokR: tokR, tokT: tokT, tauR: tauR, t90: t90, tauV: tauV, tauRef: tauRef, tauT: tauT, tauS: tauS, step: step,
+      mfu: flops / (G * step * PEAK), gRoll: gRoll, gTrain: gTrain };
+    return cache[key];
+  }
+  function bestG(mu, K, c, topo) { var b = 1; for (var g = 1; g < G; g++) if (loop(mu, K, c, g, topo).step < loop(mu, K, c, b, topo).step) b = g; return b; }
+  function $(id) { return document.getElementById(id); }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 300;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function draw(r, topo, tmax) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#222'), mute = css('--text-mute', '#888'), line = css('--border', '#ccc');
+    var COL = { R: '#2a6fdb', tail: '#9dbcf0', V: '#8a8a8a', ref: '#7c3aed', T: '#1f9d55', S: '#d97706' };
+    g.clearRect(0, 0, w, h);
+    var L = 120, Rm = 12, top = 24, laneH = (h - 70) / 2;
+    var X = function (t) { return L + t / tmax * (w - L - Rm); };
+    function bar(lane, t0, t1, col, label) {
+      if (t1 <= t0) return;
+      var y = top + lane * (laneH + 10);
+      g.fillStyle = col; g.globalAlpha = 0.9; g.fillRect(X(t0), y, X(t1) - X(t0), laneH); g.globalAlpha = 1;
+      if (label && X(t1) - X(t0) > 30) { g.fillStyle = '#fff'; g.font = '11px sans-serif'; g.textAlign = 'center'; g.fillText(label, (X(t0) + X(t1)) / 2, y + laneH / 2 + 4); }
+    }
+    var lanes = topo === 'colo' ? ['all 8 GPUs', 'all 8 GPUs'] : [r.gRoll + ' rollout GPUs', r.gTrain + ' trainer GPUs'];
+    g.font = '12px sans-serif'; g.textAlign = 'right'; g.fillStyle = ink;
+    for (var k = 0; k < 2; k++) {
+      var y = top + k * (laneH + 10);
+      g.strokeStyle = line; g.strokeRect(L, y, X(r.step) - L, laneH);
+      g.fillText(lanes[k], L - 8, y + laneH / 2 + 4);
+    }
+    var bulk = Math.min(r.t90, r.tauR);
+    if (topo === 'colo' || topo === 'split') {
+      var t = 0, trainLane = topo === 'colo' ? 0 : 1;
+      bar(0, t, t + bulk, COL.R, 'generate'); bar(0, t + bulk, t + r.tauR, COL.tail, 'tail'); t += r.tauR;
+      bar(0, t, t + r.tauV, COL.V); t += r.tauV;
+      bar(trainLane, t, t + r.tauRef, COL.ref, 'ref'); t += r.tauRef;
+      bar(trainLane, t, t + r.tauT, COL.T, 'train'); t += r.tauT;
+      bar(0, t, t + r.tauS, COL.S); if (topo === 'split') bar(1, t, t + r.tauS, COL.S);
+      if (topo === 'colo') { g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'left'; g.fillText('one lane: the same GPUs take turns', L + 4, top + 2 * laneH + 24); }
+    } else {
+      bar(0, 0, bulk, COL.R, 'generate (next batch)'); if (topo === 'off1') bar(0, bulk, r.tauR, COL.tail, 'tail');
+      bar(0, r.tauR, r.tauR + r.tauV, COL.V);
+      bar(1, 0, r.tauRef, COL.ref, 'ref'); bar(1, r.tauRef, r.tauRef + r.tauT, COL.T, 'train (this batch)');
+      if (topo === 'off1') { bar(0, r.step - r.tauS, r.step, COL.S); bar(1, r.step - r.tauS, r.step, COL.S); }
+    }
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'left';
+    g.fillText('0', L, h - 22); g.textAlign = 'right'; g.fillText(tmax.toFixed(0) + ' s', w - Rm, h - 22);
+    g.textAlign = 'center'; g.fillText('one step (time →); white inside a box is idle', (L + w) / 2, h - 6);
+    g.textAlign = 'left'; g.fillStyle = ink; g.font = '12px sans-serif'; g.fillText('step ' + r.step.toFixed(1) + ' s', X(r.step) + 6 > w - 80 ? w - 80 : X(r.step) + 6, top - 8);
+  }
+  function update() {
+    var mu = +$('w15-mu').value, K = KS[+$('w15-k').value], c = +$('w15-c').value, topo = $('w15-topo').value, gR = +$('w15-g').value;
+    $('w15-mu-v').textContent = String(mu); $('w15-k-v').textContent = String(K); $('w15-g-v').textContent = String(gR);
+    var r = loop(mu, K, c, gR, topo), co = loop(mu, K, c, gR, 'colo');
+    $('w15-step').textContent = r.step.toFixed(1) + ' s';
+    $('w15-sph').textContent = Math.round(r.N * 3600 / r.step).toLocaleString('en-US');
+    var terms = [['generation', r.tauR], ['scoring', r.tauV], ['reference', r.tauRef], ['training', r.tauT], ['sync', r.tauS]];
+    terms.sort(function (a, b) { return b[1] - a[1]; });
+    $('w15-dom').textContent = terms[0][0] + ' ' + terms[0][1].toFixed(1) + ' s';
+    $('w15-tail').textContent = topo === 'stream' ? 'none (streaming)' : Math.round(100 * (r.tauR - r.t90) / r.tauR) + '%';
+    $('w15-mfu').textContent = (100 * r.mfu).toFixed(0) + '%';
+    var bg = topo === 'colo' ? 0 : bestG(mu, K, c, topo);
+    $('w15-x').textContent = (co.step / r.step).toFixed(2) + '× · ' + (topo === 'colo' ? '—' : bg + ' + ' + (G - bg) + ': ' + loop(mu, K, c, bg, topo).step.toFixed(0) + ' s');
+    draw(r, topo, Math.max(r.step, 1) * 1.08);
+  }
+  ['w15-mu', 'w15-k', 'w15-g'].forEach(function (id) { $(id).addEventListener('input', update); });
+  ['w15-c', 'w15-topo'].forEach(function (id) { $(id).addEventListener('change', update); });
+  window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

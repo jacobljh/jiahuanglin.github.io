@@ -1,0 +1,271 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 16: in a mixture-of-experts model each expert sees only B·k/E of a decode batch, so the batch that feeds the weights has to be the whole cluster's. Spread experts over many GPUs with data-parallel attention, overlap the all-to-all, and replicate hot experts so no GPU becomes the straggler.">
+<title>16 · Serving MoE | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">16 · Serving MoE</span><span class="step-pill">lesson 16 / 19</span></div></header>
+<main>
+
+<h1>Serving MoE</h1>
+<p class="subtitle">Lessons 6 to 15 made decode cheap by sharing each weight read across a large batch. A mixture-of-experts layer divides that batch among its experts: with E experts and k chosen per token, each expert sees B·k/E tokens. To feed the experts, the serving stack makes the batch the cluster's batch: attention runs data-parallel on many GPUs, the experts are spread across all of them, tokens travel to their experts and back every layer, and the busiest experts get extra copies so no GPU holds up the step.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>An MoE model is cheap in FLOPs and expensive in bytes per useful FLOP: each expert's weights are read for only a slice of the batch. The cure is a batch large enough that every slice is large, and the only place such a batch exists is across many GPUs. That turns a model-serving problem into a placement problem: which GPU runs attention for which sequences, which GPU holds which expert, how tokens move between them, and how to keep every GPU equally busy when traffic prefers some experts. This lesson is the serving-stack view; <a href="../moe/12_serving_moe.html">the MoE series' lesson 12</a> derives the roofline in full and reads DeepSeek's published economics.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 15</b>A mixture-of-experts model breaks the arithmetic: at decode each expert sees only a slice of the batch.</span>
+  <span class="this"><b>This step</b>Spread experts over many GPUs (wide expert parallelism) so the cluster's whole batch feeds each one, overlap the all-to-all, and replicate hot experts.</span>
+  <span><b>Forces 17</b>Serving many fine-tuned variants of one model would multiply every cost above by the number of variants.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) The batch an MoE needs, in one line. (2) The layout that assembles it: data-parallel attention, expert-parallel experts, and DeepSeek's published decode and prefill layouts. (3) The step, traced: dispatch, experts, combine, and why the all-to-all has to be hidden. (4) The straggler: one hot expert slows every GPU. (5) Redundant experts and EPLB, in a simulator. (6) What the engines expose.
+</div>
+
+<h2>1 · The batch an MoE needs</h2>
+
+<p>Lesson 14's decode arithmetic in one sentence: a weight read from HBM does two FLOPs per token that uses it, and an H100 needs about 295 FLOPs per byte to keep its arithmetic busy, so in BF16 a dense model's weights are fed once a step has a couple of hundred sequences. In an MoE layer a token visits only <span class="math">k</span> of <span class="math">E</span> experts, so with balanced routing each expert gets</p>
+
+<p class="math block">tokens per expert = B · k / E</p>
+
+<p>and the batch that brings each expert to the same intensity is <span class="math">E/k</span> times larger. DeepSeek-V3 has 256 routed experts and picks 8, so <span class="math">E/k</span> = 32 and the batch at the H100's ridge is about 9,447 tokens per step. FP8 does not change that number (it halves the bytes and doubles the peak). The derivation, the table for other models and the roofline widget are in <a href="../moe/12_serving_moe.html">MoE lesson 12</a>; here the point is what it demands of the serving stack. Nine thousand sequences decoding together, each with its own KV cache, do not fit on one GPU or one server. The batch has to be spread out, and the experts with it.</p>
+
+<h2>2 · The layout: attention by sequence, experts by GPU</h2>
+
+<p>Lesson 14 ended with data-parallel attention for MLA models: each GPU runs attention for its own subset of sequences and holds only their cache. Wide expert parallelism adds the other half. Across <span class="math">G</span> GPUs:</p>
+
+<ul>
+<li><strong>Attention (and, in DeepSeek's design, the shared expert) is data-parallel.</strong> Each GPU decodes <span class="math">B/G</span> sequences, keeps their cache, and runs the always-on shared expert on its own tokens with no communication.</li>
+<li><strong>Routed experts are expert-parallel.</strong> Each GPU holds a few experts. Every MoE layer, each token is sent to the GPUs holding its <span class="math">k</span> experts (<strong>dispatch</strong>) and the results are sent back and summed (<strong>combine</strong>), two all-to-all exchanges per layer.</li>
+</ul>
+
+<p>The effect is the whole point: every expert receives tokens from all <span class="math">G</span> GPUs' sequences, so it sees <span class="math">B·k/E</span> of the <em>cluster's</em> batch, while each GPU holds the cache of only <span class="math">B/G</span> sequences. The width of expert parallelism divides the per-GPU batch without dividing the per-expert batch.</p>
+
+<p>DeepSeek's published V3/R1 layout (about 1 March 2025) is this shape, at a different width per phase: decode puts routed experts at <strong>EP144</strong> and attention plus the shared expert at DP144 (units of 18 nodes, <strong>2 routed + 1 shared expert per GPU</strong>), prefill uses EP32/DP32 (4 nodes, 9 routed + 1 shared per GPU), and both add 32 redundant experts, so 256 + 32 = 288 slots = 144 × 2 = 32 × 9. At the ridge batch of 9,447 tokens, EP144 means about 66 sequences per GPU; prefill can be narrow because a prompt brings thousands of tokens per sequence, and the widths can differ only because the phases run on separate machines (lesson 15). The V3 technical report's earlier decode layout (December 2024: <strong>EP320</strong>, one expert per GPU on 40 nodes) is a different deployment; <a href="../moe/12_serving_moe.html">MoE lesson 12</a> sets the two side by side with the weights each GPU holds.</p>
+
+<h2>3 · One decode step, traced</h2>
+
+<p>Follow one MoE layer on one GPU of the EP144 layout. Attention runs on the GPU's own sequences. The router picks 8 experts per token; the GPU's tokens are dispatched to the GPUs that hold those experts, while tokens from other GPUs arrive for its own two experts. It runs its experts on whatever arrived (a grouped matmul whose row counts change every step), sends the outputs back, and combines the 8 weighted results per token with the local shared expert's output. Then the next layer's attention.</p>
+
+<p>The arithmetic part is small. Two FP8 experts of DeepSeek-V3's shape (3 × 7,168 × 2,048 weights each) are about 88 MB, read in about 26 µs at 3.35 TB/s. The communication is not: DeepEP's low-latency kernels, built for exactly this step, measured (March 2025, H800) 163 µs to dispatch and 318 µs to combine at EP8, rising to 194 µs and 360 µs at EP256, for 128 tokens per batch. Moving the tokens costs an order of magnitude more than computing on them. So the step has to overlap them: DeepSeek's decode runs two micro-batches, so one's attention and experts run while the other's tokens are in flight, and splits attention into two parts to make a five-stage pipeline. The low-latency receive in that release could return a hook, so data arrives when the hook is called rather than occupying the GPU's cores while waiting; later DeepEP releases changed that interface, so date any such claim.</p>
+
+<p>Two more constraints come from earlier lessons. Lesson 11 captured decode steps as CUDA graphs, which need fixed shapes, but the number of tokens each expert receives is decided on the GPU every step and the CPU does not know it. DeepGEMM's "masked" grouped-GEMM layout exists for this case: fixed-size buffers per expert plus a count of valid rows, so the graph can be replayed whatever the routing. And lesson 9's prefix cache and lesson 15's transfer still apply, but per data-parallel rank: each GPU's sequences and cache live on that GPU.</p>
+
+<h2>4 · The straggler</h2>
+
+<p>An expert-parallel step ends when the last GPU finishes its experts, and every other GPU waits for the next all-to-all. So the step's expert time is set by the <em>busiest</em> GPU:</p>
+
+<p class="math block">step slowdown = max over GPUs of tokens processed ÷ mean tokens per GPU</p>
+
+<p>Training balanced the experts on average (lessons 3 and 7 of the MoE series), but serving traffic is not the training mix, and it shifts with the users: a burst of code requests heats the experts code prefers. At EP144 every GPU holds just two routed experts, so one expert that receives three times its share makes its GPU's load about twice the average, and every GPU's expert phase runs at half speed. The wider the expert parallelism, the fewer experts per GPU, and the less a hot expert is averaged out by cold neighbours. That is the price of section 2's layout.</p>
+
+<p>A second source of imbalance survives even perfectly even expected loads: the counts in one step are random. At a batch of 4,096, the 4,096 × 8 = 32,768 token-to-expert assignments spread over 144 GPUs give each GPU about 228 tokens to expect (fewer than two experts' 128 each, because the 32 copies share load), give or take about 15, and the maximum over 144 GPUs lands well above the mean. Balancing can only aim at expected load; the per-step noise is a floor that only a larger batch lowers.</p>
+
+<h2>5 · Hot experts: copies and packing</h2>
+
+<p>The fix is the 32 redundant slots of section 2: DeepSeek's <strong>EPLB</strong> duplicates the heaviest experts into them and packs the copies so every GPU's estimated load is even (a hierarchical policy for prefill's narrow EP, a global one for decode's wide EP; <a href="../moe/12_serving_moe.html">MoE lesson 12</a> describes it). A token routed to a replicated expert goes to one of its copies, and the load estimate, left to the user, is a moving window of history re-chosen periodically.</p>
+
+<div class="widget" id="w16">
+  <div class="title">Place 256 experts on GPUs, then serve one decode step</div>
+  <div class="hint">Expert popularity is seeded and skewed (each expert's share is proportional to e<sup>skew·z</sup>, z a fixed random normal per expert); each expert's token count in the step is drawn around B·k·share, with top-8 routing. Top row: experts placed in order, no copies. Bottom row: an EPLB-style placement, built from the load seen over the previous 1,000 steps: give the spare slots to the experts with most load per copy, then put the heaviest copies on the least-loaded GPUs. Bars are tokens per GPU in this step, sorted; the line is the mean. The step waits for the tallest bar.</div>
+  <div class="controls">
+    <label class="inline">routing skew <input type="range" id="w16-k" min="0" max="15" step="1" value="6"> <span class="val" id="w16-k-v">0.6</span></label>
+    <label class="inline">EP size <input type="range" id="w16-g" min="0" max="5" step="1" value="4"> <span class="val" id="w16-g-v">144</span></label>
+    <label class="inline">batch B <input type="range" id="w16-b" min="0" max="6" step="1" value="3"> <span class="val" id="w16-b-v">4,096</span></label>
+    <label class="inline">extra slots per GPU <input type="range" id="w16-x" min="0" max="2" step="1" value="0"> <span class="val" id="w16-x-v">0</span></label>
+  </div>
+  <canvas id="w16-canvas" style="height:320px" aria-label="Tokens per GPU in one decode step, sorted, for contiguous placement and for a balanced placement with redundant experts"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">tokens per expert (B·k/E)</div><div class="v" id="w16-t">—</div></div>
+    <div class="metric"><div class="k">sequences per GPU</div><div class="v" id="w16-s">—</div></div>
+    <div class="metric"><div class="k">slots per GPU · copies</div><div class="v" id="w16-r">—</div></div>
+    <div class="metric"><div class="k">hottest expert vs even</div><div class="v" id="w16-h">—</div></div>
+    <div class="metric"><div class="k">busiest ÷ mean, in order</div><div class="v" id="w16-a">—</div></div>
+    <div class="metric"><div class="k">busiest ÷ mean, balanced</div><div class="v" id="w16-e">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// EPLB-style placement: replicate the hottest, then pack copies onto GPUs by load
+function placeBalanced(est, G, slots) {
+  var E = est.length, R = G * slots - E, reps = est.map(function () { return 1; });
+  for (var i = 0; i &lt; R; i++) {                     // next copy to the expert with most load per copy
+    var best = 0; for (var e = 1; e &lt; E; e++) if (est[e] / reps[e] &gt; est[best] / reps[best]) best = e;
+    reps[best]++;
+  }
+  var items = [];                                     // every copy carries load / copies
+  est.forEach(function (l, e) { for (var c = 0; c &lt; reps[e]; c++) items.push({ e: e, l: l / reps[e] }); });
+  items.sort(function (a, b) { return b.l - a.l || a.e - b.e; });
+  // heaviest copy first, onto the least-loaded GPU that still has a free slot
+  items.forEach(function (it) { var bg = argminLoadWithFreeSlot(); gpus[bg].push(it.e); load[bg] += it.l; });
+}
+// the step: an expert's tokens split evenly across its copies; the slowest GPU sets the time
+var gl = gpuLoads(gpus, now), straggler = Math.max.apply(null, gl) / mean(gl);</code></pre>
+  </details>
+</div>
+
+<p>The defaults are DeepSeek's decode shape: 256 experts, top-8, EP144, a batch of 4,096 (28 sequences per GPU, 128 tokens per expert), and a skew at which the hottest expert receives about 3.5 times its even share. Placed in order, without copies, the busiest GPU processes 2.46 times the mean: the step's expert phase runs at about 40% efficiency. The balanced placement with the 32 spare slots brings it to 1.19, a best case, because this placement knows the true popularity (see the note below the list). Now try the knobs:</p>
+
+<ul>
+<li><strong>Skew to 0.</strong> In order: 1.30, because 256 experts on 144 GPUs leave some GPUs with two experts and some with one, plus noise. Balanced: 1.27, almost all of it the per-step noise of section 4, which no placement removes.</li>
+<li><strong>Batch to 512, then 32,768.</strong> The balanced placement goes from 1.53 to 1.09: a bigger batch shrinks the noise floor, another reason wide EP wants the cluster's whole batch.</li>
+<li><strong>EP size to 32.</strong> Eight experts per GPU: even in order the hot ones are diluted (1.55), and packing alone, with no copies, reaches 1.06. At 256 with no extra slots there is one expert per GPU, nothing to pack or copy, and balancing does nothing (3.51 both ways): replication needs spare memory.</li>
+<li><strong>Extra slots per GPU to 1.</strong> At EP144 that is 176 copies; the step improves only from 1.19 to 1.12, because the noise floor, not the hot experts, is now the limit. Spare slots cost memory that could have held cache.</li>
+</ul>
+
+<p>The simulator is a toy in one honest respect: its load estimate comes from the same popularity that generates the step, so it predicts perfectly in expectation. Real traffic drifts between rebalances, which is why the estimate is a moving window and the placement is redone periodically.</p>
+
+<h2>6 · What the engines expose</h2>
+
+<p>The pieces are now ordinary engine features. In vLLM (documentation at v0.34.0, November 2026), expert parallelism is switched on with <code>--enable-expert-parallel</code> and pairs with data parallelism: the expert-parallel size is the tensor-parallel size times the data-parallel size, and attention is replicated across data-parallel ranks when tensor parallelism is 1. EPLB is <code>--enable-eplb</code>, with the number of redundant experts, the load window (default 1,000 engine steps) and the rebalancing interval (default every 3,000 steps) set through <code>--eplb-config</code>. The all-to-all backend is chosen per phase: DeepEP's high-throughput kernels for multi-node prefill, its low-latency kernels (with CUDA graph support and the masked layout) for multi-node decode, and the documentation pairs them with disaggregated prefill and decode instances that move the cache through NIXL or another KV connector. SGLang reported the same combination (prefill–decode disaggregation, large-scale expert parallelism with DeepEP, DeepGEMM and EPLB) on 96 H100s at up to 5× the output throughput of plain tensor parallelism on the same GPUs.</p>
+
+<p>What DeepSeek's production numbers show about the result is read carefully in <a href="../moe/12_serving_moe.html">MoE lesson 12</a>: about 14.8k output tokens per second per H800 node in decode, a batch per step of the same order as the ridge, and a 56.3% cache-hit rate on input tokens from an on-disk KV cache (lesson 10's tiers). The serving stack in this lesson, disaggregated phases, data-parallel attention, wide expert parallelism, overlapped all-to-all and redundant experts, is how a batch that large is assembled.</p>
+
+<h2>Where this points next</h2>
+
+<p>Every lesson so far served one model: one set of weights, read as rarely as possible, shared by as many tokens as possible. Production rarely has one model. Teams fine-tune the same base for different products and customers, and each fine-tune is a full set of weights. Run each as its own deployment and every cost above, the weight memory, the replicas, the expert placement, the cache pools, is paid again per variant, and each variant's batch is only its own traffic. Serving many fine-tuned variants of one model would multiply every cost above by the number of variants. Lesson 17 shares the base and batches the differences.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+Each expert sees <strong>B·k/E</strong> tokens, so an MoE needs an <strong>E/k</strong>-times larger batch (DeepSeek-V3: 32×, about 9,447 tokens per step on an H100). The serving stack builds it across GPUs: <strong>data-parallel attention and shared expert</strong>, <strong>expert-parallel routed experts</strong>, two all-to-alls per layer. DeepSeek's decode: <strong>EP144, 2 routed + 1 shared expert per GPU</strong>, 32 redundant experts (256 + 32 = 288 = 144 × 2); prefill: EP32, 9 + 1 per GPU, possible because the phases are disaggregated. The all-to-all costs far more than the expert math (163–360 µs vs about 26 µs), so it is overlapped with <strong>two micro-batches</strong>. The step waits for the busiest GPU; <strong>EPLB</strong> replicates hot experts and packs copies by load (in the widget's default, 2.46× → 1.19×), down to a per-step noise floor that only a larger batch lowers.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why does an MoE need a much larger decode batch than a dense model of the same active size? <em>(§1 — each expert sees B·k/E tokens; to give each expert the same reuse the batch must be E/k times larger, 32× for DeepSeek-V3.)</em></li>
+<li>How do data-parallel attention and expert parallelism combine, and what does each GPU hold? <em>(§2 — each GPU decodes B/G sequences with their cache and shared expert, and holds a few routed experts that receive tokens from every GPU.)</em></li>
+<li>Describe DeepSeek's V3/R1 decode layout. <em>(§2 — EP144 for routed experts, DP144 for attention and shared expert, 18 nodes, 32 redundant experts, 2 routed + 1 shared per GPU.)</em></li>
+<li>Why does prefill use EP32 and decode EP144? <em>(§2 — prompts bring thousands of tokens per sequence, decode brings one; separate machines make different widths possible.)</em></li>
+<li>Where does a wide-EP decode step spend its time, and how is that hidden? <em>(§3 — in dispatch and combine (DeepEP low-latency: 163–360 µs vs ~26 µs of expert reads); two micro-batches overlap one's communication with the other's compute.)</em></li>
+<li>Why does a hot expert hurt more at EP144 than at EP8? <em>(§4 — with two experts per GPU it is not averaged out by cold neighbours, and the step waits for the busiest GPU.)</em></li>
+<li>What does EPLB do, and what can it not fix? <em>(§5 — replicates hot experts into spare slots and packs copies by estimated load; it cannot remove per-step random imbalance, which only a larger batch reduces, nor help with no spare slots.)</em></li>
+<li>Why do CUDA graphs need a special grouped-GEMM layout for MoE decode? <em>(§3 — per-expert token counts change every step and are unknown to the CPU; the masked layout uses fixed buffers plus valid counts.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+Layouts and production numbers: <a href="https://github.com/deepseek-ai/open-infra-index/blob/main/202502OpenSourceWeek/day_6_one_more_thing_deepseekV3R1_inference_system_overview.md">DeepSeek-V3/R1 Inference System Overview</a>; the earlier layout and the expert shape: <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> (§3.4). Redundant experts: <a href="https://github.com/deepseek-ai/EPLB">EPLB</a>. All-to-all kernels: <a href="https://github.com/deepseek-ai/DeepEP/blob/1fc40d50f3b199758b57b775e85c1d01080482d9/README.md">DeepEP README (March 2025)</a>. Masked grouped GEMM: <a href="https://github.com/deepseek-ai/DeepGEMM">DeepGEMM</a>. vLLM flags and backends: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/serving/expert_parallel_deployment.md">Expert Parallel Deployment, v0.34.0</a>. SGLang at scale: <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2025-05-05-large-scale-ep.md">large-scale EP (May 2025)</a> and <a href="https://github.com/lm-sys/lm-sys.github.io/blob/main/blog/2024-12-04-sglang-v0-4.md">DP attention (v0.4)</a>. The shrinking batch, the roofline and the economics in full: <a href="../moe/12_serving_moe.html">MoE series · 12 Serving MoE</a>; expert parallelism in training: <a href="../moe/09_expert_parallelism.html">MoE series · 09</a>.
+</div>
+
+<footer class="lesson-nav"><a href="15_disaggregation.html"><span class="dir">Previous</span><span class="ttl">15 · Prefill and decode apart</span></a><a class="next" href="17_many_models_one_engine.html"><span class="dir">Next</span><span class="ttl">17 · Many models, one engine</span></a></footer>
+</main>
+
+<script>
+(function () {
+/* core:begin */
+function rng(seed) { var s = seed >>> 0; return function () { s = (s + 0x6D2B79F5) >>> 0; var t = s;
+  t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; }
+function gauss(r) { return Math.sqrt(-2 * Math.log(1 - r())) * Math.cos(2 * Math.PI * r()); }
+function poisson(r, mean) {                                 // exact for small means, normal approximation above 30
+  if (mean > 30) return Math.max(0, Math.round(mean + Math.sqrt(mean) * gauss(r)));
+  var L = Math.exp(-mean), k = 0, p = 1; do { k++; p *= r(); } while (p > L); return k - 1;
+}
+// expert popularity: share_e proportional to exp(skew * z_e), z_e fixed per expert
+function shares(E, skew, seed) {
+  var r = rng(seed), w = [], s = 0;
+  for (var e = 0; e < E; e++) { w.push(Math.exp(skew * gauss(r))); s += w[e]; }
+  return w.map(function (x) { return x / s; });
+}
+// tokens each expert receives in one decode step of B tokens, top-k routing
+function stepLoads(sh, B, k, seed) { var r = rng(seed); return sh.map(function (p) { return poisson(r, B * k * p); }); }
+// placement: list of GPUs, each a list of expert ids (an expert may appear on several GPUs = replicas)
+function placeContiguous(E, G) {
+  var gpus = []; for (var g = 0; g < G; g++) gpus.push([]);
+  for (var e = 0; e < E; e++) gpus[Math.floor(e * G / E)].push(e);
+  return gpus;
+}
+function placeBalanced(est, G, slots) {               // EPLB-style: replicate the hottest, then pack by load
+  var E = est.length, R = G * slots - E, reps = est.map(function () { return 1; });
+  for (var i = 0; i < R; i++) {                          // give the next copy to the expert with most load per copy
+    var best = 0; for (var e = 1; e < E; e++) if (est[e] / reps[e] > est[best] / reps[best]) best = e;
+    reps[best]++;
+  }
+  var items = []; est.forEach(function (l, e) { for (var c = 0; c < reps[e]; c++) items.push({ e: e, l: l / reps[e] }); });
+  items.sort(function (a, b) { return b.l - a.l || a.e - b.e; });
+  var gpus = [], load = [];
+  for (var g = 0; g < G; g++) { gpus.push([]); load.push(0); }
+  items.forEach(function (it) {                           // heaviest copy to the least-loaded GPU with a free slot
+    var bg = -1; for (var g = 0; g < G; g++) if (gpus[g].length < slots && (bg < 0 || load[g] < load[bg])) bg = g;
+    gpus[bg].push(it.e); load[bg] += it.l;
+  });
+  return gpus;
+}
+// actual per-GPU tokens: an expert's tokens are split evenly across its copies
+function gpuLoads(gpus, loads) {
+  var copies = loads.map(function () { return 0; });
+  gpus.forEach(function (l) { l.forEach(function (e) { copies[e]++; }); });
+  return gpus.map(function (l) { return l.reduce(function (s, e) { return s + loads[e] / copies[e]; }, 0); });
+}
+function summary(gl) {
+  var mean = gl.reduce(function (a, b) { return a + b; }, 0) / gl.length, max = Math.max.apply(null, gl);
+  return { mean: mean, max: max, straggler: max / mean };
+}
+function scenario(o) {   // o: { E, k, G, B, skew, extra, policy, seed }
+  var sh = shares(o.E, o.skew, o.seed);
+  var hist = stepLoads(sh, o.B * 1000, o.k, o.seed + 1);      // the last 1,000 steps: the load estimate
+  var now = stepLoads(sh, o.B, o.k, o.seed + 2);              // the step being served
+  var slots = Math.ceil(o.E / o.G) + o.extra;
+  var gpus = o.policy === 'eplb' ? placeBalanced(hist, o.G, slots) : placeContiguous(o.E, o.G);
+  var gl = gpuLoads(gpus, now), s = summary(gl);
+  var hot = now.slice().sort(function (a, b) { return b - a; });
+  return { gpus: gpus, gl: gl, s: s, slots: slots, redundant: o.policy === 'eplb' ? o.G * slots - o.E : 0,
+           perExpert: o.B * o.k / o.E, hottest: hot[0], perGpuSeqs: o.B / o.G };
+}
+/* core:end */
+
+  var cv = document.getElementById('w16-canvas');
+  if (!cv) return;
+  function $(id) { return document.getElementById(id); }
+  var GS = [8, 16, 32, 64, 144, 256], BS = [512, 1024, 2048, 4096, 8192, 16384, 32768], cache = {};
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 320;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function get(o) { var k = JSON.stringify(o); if (!cache[k]) cache[k] = scenario(o); return cache[k]; }
+  function row(g, x0, y0, W, H, gl, ymax, col, mute, ink, label) {
+    var s = gl.slice().sort(function (a, b) { return b - a; }), n = s.length, bw = W / n;
+    var mean = s.reduce(function (a, b) { return a + b; }, 0) / n;
+    for (var i = 0; i < n; i++) { var bh = s[i] / ymax * H; g.fillStyle = col; g.globalAlpha = 0.8; g.fillRect(x0 + i * bw, y0 + H - bh, Math.max(1, bw - (n > 64 ? 0 : 1)), bh); }
+    g.globalAlpha = 1;
+    g.strokeStyle = ink; g.setLineDash([4, 3]); g.lineWidth = 1; g.beginPath(); g.moveTo(x0, y0 + H - mean / ymax * H); g.lineTo(x0 + W, y0 + H - mean / ymax * H); g.stroke(); g.setLineDash([]);
+    g.strokeStyle = mute; g.beginPath(); g.moveTo(x0, y0 + H); g.lineTo(x0 + W, y0 + H); g.stroke();
+    g.fillStyle = ink; g.font = '12px sans-serif'; g.textAlign = 'right';
+    g.fillText(label + ': busiest ' + (s[0] / mean).toFixed(2) + '× the mean', x0 + W, y0 + 12);
+    g.fillStyle = mute; g.textAlign = 'right'; g.font = '10px sans-serif';
+    g.fillText(Math.round(ymax), x0 - 4, y0 + 8); g.fillText('0', x0 - 4, y0 + H);
+  }
+  function update() {
+    var skew = +$('w16-k').value / 10, G = GS[+$('w16-g').value], B = BS[+$('w16-b').value], extra = +$('w16-x').value;
+    $('w16-k-v').textContent = skew.toFixed(1); $('w16-g-v').textContent = String(G);
+    $('w16-b-v').textContent = B.toLocaleString('en-US'); $('w16-x-v').textContent = String(extra);
+    var base = { E: 256, k: 8, G: G, B: B, skew: skew, extra: extra, seed: 11 };
+    var a = get(Object.assign({ policy: 'none' }, base)), e = get(Object.assign({ policy: 'eplb' }, base));
+    $('w16-t').textContent = String(Math.round(e.perExpert));
+    $('w16-s').textContent = (e.perGpuSeqs).toFixed(1);
+    $('w16-r').textContent = e.slots + ' · ' + e.redundant + ' spare';
+    $('w16-h').textContent = (e.hottest / e.perExpert).toFixed(1) + '×';
+    $('w16-a').textContent = a.s.straggler.toFixed(2) + '×';
+    $('w16-e').textContent = e.s.straggler.toFixed(2) + '×';
+    var c = fit(), g = c.g, w = c.w, h = c.h, mute = css('--text-mute', '#888'), ink = css('--text', '#222');
+    g.clearRect(0, 0, w, h);
+    var ymax = Math.max(Math.max.apply(null, a.gl), Math.max.apply(null, e.gl)) * 1.05, H = (h - 60) / 2;
+    row(g, 44, 10, w - 60, H, a.gl, ymax, css('--amber', '#d98a00'), mute, ink, 'experts in order, no copies');
+    row(g, 44, 30 + H, w - 60, H, e.gl, ymax, css('--accent', '#2a6fdb'), mute, ink, 'EPLB-style: copies + packing');
+    g.fillStyle = mute; g.font = '11px sans-serif'; g.textAlign = 'center';
+    g.fillText(G + ' GPUs, sorted by tokens processed this step (dashed line: mean)', 44 + (w - 60) / 2, h - 8);
+  }
+  ['w16-k', 'w16-g', 'w16-b', 'w16-x'].forEach(function (id) { $(id).addEventListener('input', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

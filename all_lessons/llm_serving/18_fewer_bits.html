@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 18: quantisation for serving. Weight-only INT4 (GPTQ, AWQ), FP8 weights and activations, and the block-scaled FP4 formats MXFP4 and NVFP4 on GB200/GB300 NVL72: what each costs in accuracy, what it saves in bytes, and why decode gains most.">
+<title>18 · Fewer bits | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">18 · Fewer bits</span><span class="step-pill">lesson 18 / 19</span></div></header>
+<main>
+
+<h1>Fewer bits</h1>
+<p class="subtitle">Decode reads every weight and every cached key and value once per step and does little arithmetic with them, so its time is bytes divided by bandwidth. Store a weight in 4 bits instead of 16 and the same step reads a quarter of the bytes. The catch is in two places: the number format has to keep enough of each weight to leave quality intact, which is why every modern format attaches a scale to a small block of numbers; and the multiply has to turn those bits back into something a tensor core can use without spending the time it saved.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>Quantisation is two decisions that look like one. The <em>storage</em> decision (how many bits per weight, and how many weights share one scale) sets the bytes and the error. The <em>compute</em> decision (are the bits dequantised to BF16 before the multiply, or does the tensor core multiply 8-bit or 4-bit numbers directly) sets which phase gains. Weight-only formats cut bytes and leave the arithmetic in BF16, so they speed up memory-bound decode and do nothing for compute-bound prefill. Formats that also quantise activations (FP8, and FP4 on Blackwell) raise the arithmetic rate too. Block scaling, from GPTQ's groups of 128 through DeepSeek-V3's 128 × 128 FP8 blocks to the 32- and 16-element FP4 blocks of MXFP4 and NVFP4, is what makes the bits few enough without the outliers ruining the rest.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 17</b>Every remaining bottleneck is bytes; storing weights in fewer bits attacks all of them at once.</span>
+  <span class="this"><b>This step</b>Quantise weights (weight-only INT4/AWQ/GPTQ, FP8, block-scaled FP4) and see where it pays: decode, which is bound by bytes, gains most; the kernels must dequantise for free.</span>
+  <span><b>Forces 19</b>Every piece is in place: assemble an engine and check its bill.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Seven moves. (1) Count where a decode step's bytes go and show that time follows bytes below a batch size the roofline fixes. (2) Build the formats from integers, floats and scales, and measure their error on one block of numbers. (3) Weight-only INT4 (GPTQ, AWQ) and the dequantising kernel. (4) Weights and activations in 8 bits: SmoothQuant and FP8, and DeepSeek-V3's block-scaled FP8. (5) Block-scaled FP4 on Blackwell: MXFP4 and NVFP4. (6) The KV cache in fewer bits, and the whole byte budget. (7) Where fewer bits do not pay.
+</div>
+
+<h2>1 · Where the bytes go, and when they set the time</h2>
+
+<p>One decode step of Llama-3.1-70B reads the weights once, about 140 GB in BF16, and reads each running request's cache. At batch 64 with 4,096 tokens of context per request, the cache is 64 × 4,096 × 327,680 B ≈ 85.9 GB (lesson 2's 320 KiB per token). That is 226 GB per step, against which the arithmetic is small: about 2 FLOPs per weight per token.</p>
+
+<p>Make that precise for one weight matrix of <span class="math">P</span> numbers, stored at <span class="math">b</span> bytes each and multiplied against a batch of <span class="math">B</span> tokens: it does <span class="math">2PB</span> FLOPs and reads <span class="math">Pb</span> bytes. Its arithmetic intensity is</p>
+
+<p class="math block">FLOPs per byte = 2B / b</p>
+
+<p>In BF16 (<span class="math">b</span> = 2) that is just <span class="math">B</span>. An H100 does 989 dense BF16 TFLOPS from 3.35 TB/s of HBM: its ridge point is 295 FLOPs per byte (lesson 1). So a BF16 weight matrix is memory-bound until the batch reaches about 295 tokens, and below that its time is bytes over bandwidth. Halve <span class="math">b</span> and the time halves; quarter it and it quarters. That is the whole case for quantisation in decode, and it already contains its limit: fewer bytes per weight raise the intensity, so the batch at which the matrix turns compute-bound falls. A 4-bit weight is four times as intense as a BF16 one, and at large batch the saving disappears unless the arithmetic itself gets cheaper.</p>
+
+<p>Fewer bits also buy space. Weights at 140 GB, 70 GB (8 bits) or about 36 GB (4 bits with group scales) leave very different room for the cache on the same GPUs, and lesson 2 showed that room is the batch. On one 80 GB H100, a 4-bit 70B model leaves about 44 GB for KV; in BF16 it does not fit at all.</p>
+
+<h2>2 · Formats: integers, floats, and the scale</h2>
+
+<p>Every format here stores a small number per weight and a scale shared by some group of weights; the weight is the small number times the scale. Two choices define a format.</p>
+
+<p><strong>What the small number is.</strong> An integer grid (here symmetric about zero: INT8 −127…127, INT4 −7…7; checkpoints with a zero point shift the grid instead) spaces its values evenly. A floating-point grid spaces them logarithmically, so it keeps relative precision for small values. FP8 comes in two layouts: E4M3 (4 exponent bits, 3 mantissa bits, largest normal value 448) and E5M2 (largest 57,344); the FP8 proposal recommends E4M3 for weights and activations and E5M2 for gradients. The 4-bit float, E2M1, has only fifteen distinct values: ±{0, 0.5, 1, 1.5, 2, 3, 4, 6}.</p>
+
+<p><strong>How many weights share a scale.</strong> One scale per tensor is cheapest, but the scale must cover the largest magnitude in the tensor, so a single outlier stretches the grid and every ordinary weight lands on a coarse step. One scale per group of <span class="math">g</span> weights confines the damage to the outlier's group, at a cost of (scale bits)/<span class="math">g</span> per weight: a 16-bit scale per 128 weights adds 0.125 bits.</p>
+
+<table>
+<tr><th>format</th><th>element</th><th>block</th><th>scale</th><th>bits per weight</th></tr>
+<tr><td>BF16</td><td>float, 8 exp / 7 mantissa</td><td>—</td><td>—</td><td>16</td></tr>
+<tr><td>FP8 per tensor</td><td>E4M3</td><td>tensor</td><td>FP32</td><td>8</td></tr>
+<tr><td>INT4, group 128 (GPTQ / AWQ style)</td><td>integer −7…7</td><td>128</td><td>FP16</td><td>4.125</td></tr>
+<tr><td>MXFP4 (OCP microscaling)</td><td>E2M1</td><td>32</td><td>E8M0 (a power of two)</td><td>4.25</td></tr>
+<tr><td>NVFP4</td><td>E2M1</td><td>16</td><td>E4M3, plus one FP32 per tensor</td><td>4.5</td></tr>
+</table>
+
+<p>The widget below quantises one block of 4,096 numbers: draws from a unit normal (seeded, so it is the same every time) in which one value in 256 is replaced by an outlier of a chosen size. Each format's error is the relative RMS error, √(Σ(w − ŵ)² / Σw²). Toy truths, not model accuracy: the toy shows how a format's grid and scale granularity treat outliers, which is the mechanism behind every accuracy result quoted later.</p>
+
+<p>At the default outlier size of 12σ the readouts are: BF16 0.13%, FP8 per tensor 2.1%, INT8 per tensor 2.2%, INT4 per tensor 39%, INT4 with groups of 128 28%, MXFP4 12%, NVFP4 9.1%. Three lessons are in those numbers. Eight bits survive a per-tensor scale (FP8 because its grid is logarithmic, INT8 because 127 steps are still fine). Four bits do not: with a per-tensor integer grid the outliers set a step so large that most ordinary values round to zero. And at four bits, with outliers present, <em>block size decides</em>: in this block one value in 256 is an outlier, so half the groups of 128 contain one, one block of 32 in eight, one block of 16 in sixteen, so the error falls 28% → 12% → 9.1%. Now slide the outliers down to 1σ (a plain normal tensor): INT4 per tensor is 16%, INT4 with groups 12%, MXFP4 11%, NVFP4 9.4%. Without outliers every 4-bit format sits near the same floor of about 10%, the price of having only fifteen or so values; scale granularity is what keeps a real tensor's tail from pushing it far above that floor. FP8's 2.6% and BF16's 0.16% are the floors of their grids.</p>
+
+<h2>3 · Weight-only INT4: GPTQ, AWQ, and a kernel that dequantises</h2>
+
+<p>The workhorse for decode on Hopper is 4-bit weights with BF16 or FP16 activations ("W4A16"). Two algorithms produce the checkpoints:</p>
+<ul>
+<li><strong>GPTQ</strong> quantises one layer at a time using approximate second-order information: as each column is rounded, the remaining columns are adjusted to compensate for the error on calibration data. It quantised 175B-parameter models to 3–4 bits in about four GPU hours "with negligible accuracy degradation".</li>
+<li><strong>AWQ</strong> observes that "protecting only 1% salient weights can greatly reduce quantization error", finds those channels from activation magnitudes (not weight magnitudes), and protects them by scaling them up before quantisation with an equivalent inverse scale on the activations. No backpropagation, no reconstruction; groups of 128 in its experiments. Its calibration is less sensitive to the domain of the calibration set than GPTQ's.</li>
+</ul>
+
+<p>The checkpoint is half the job. A 4-bit weight is not something an H100 tensor core can multiply (its datasheet lists no 4-bit rate), so the kernel must read packed nibbles, apply each group's scale (and zero point, if any), produce BF16 operands in registers, and feed them to the tensor cores, all without the dequantisation becoming the new bottleneck. Done well, the matrix stays bound by the packed bytes; done badly, the dequantisation work costs more than the bytes saved. Marlin, a family of FP16 × INT4 kernels from IST Austria and Neural Magic (not an NVIDIA library), is the reference point: about 3.9× faster than FP16 at small batch on an A10, "towards 1.5× at batch size 128, as the problem becomes compute-bound", and up to 2.8× end to end in vLLM.</p>
+
+<p>That falloff is section 1's arithmetic. At 4.125 bits a weight is 0.516 bytes, so on an H100 the matrix turns compute-bound at a batch of about 76 instead of 295. Below 76 the ideal speedup is 16/4.125 = 3.88×; above it, the BF16 arithmetic sets the time and the gain shrinks toward 1×: the widget's ceiling at batch 128 is 2.31×. Weight-only quantisation is a decode optimisation. It does nothing for prefill, whose batch is thousands of tokens, except shave memory.</p>
+
+<p>The checkpoint format and the kernel must agree exactly: bit packing, group size, scale layout, with or without zero points. That is why engines ship format-specific paths. vLLM (v0.34.0) lists, among others, <code>gptq</code>, <code>awq</code>, their Marlin variants <code>gptq_marlin</code> and <code>awq_marlin</code>, and <code>compressed-tensors</code>; Machete is the name of vLLM's mixed-input GEMM path for Hopper. The practical rule from the kernel side: always benchmark against a tuned BF16 baseline on the same GPU; "we quantised to 4 bits" is not by itself a speedup.</p>
+
+<h2>4 · Weights and activations in 8 bits: SmoothQuant and FP8</h2>
+
+<p>To make prefill faster, the multiply itself must run in fewer bits, which means quantising activations too. Activations are harder than weights: they change per token, so their scale must be found at run time, and a few channels carry much larger values than the rest. A per-tensor activation scale stretched by those channels leaves the others with very little resolution. And the error compounds: each layer's quantised output is the next layer's input.</p>
+
+<p><strong>SmoothQuant</strong> (W8A8 INT8) "smooths the activation outliers by offline migrating the quantization difficulty from activations to weights with a mathematically equivalent transformation": divide each activation channel by a factor and multiply the matching weight row by it. The weights, which tolerate it, absorb the outliers; it reports up to 1.56× speedup and 2× memory reduction with negligible accuracy loss.</p>
+
+<p><strong>FP8</strong> is the route Hopper made standard. E4M3 for weights and activations with a scale; the H100's dense FP8 rate is 1,979 TFLOPS, twice BF16. Both terms of the roofline improve together: half the bytes and twice the arithmetic, so the ridge stays at the same batch (about 295) and prefill gains as well as decode. A 70B model is about 70 GB in FP8.</p>
+
+<p>DeepSeek-V3 shows how far block scaling goes. Its team trained the model in FP8 and found per-tensor scaling "highly sensitive to activation outliers", so they scaled on small groups instead: "for activations, we group and scale elements on a 1x128 tile basis (i.e., per token per 128 channels); and (2) for weights ... on a 128x128 block basis". The released checkpoint is stored that way (its configuration says E4M3, <code>weight_block_size</code> [128, 128], dynamic activation scales): 671 B parameters at one byte each, about 671 GB, more than the 640 GB of one node of eight 80 GB H100s. They also recorded what it cost on Hopper: the tensor cores support only per-tensor scaling, so partial sums have to be copied to CUDA cores to apply the group scales, and they asked for future chips to let "Tensor Cores ... receive scaling factors and implement MMA with group scaling".</p>
+
+<h2>5 · Block-scaled FP4 on Blackwell: MXFP4 and NVFP4</h2>
+
+<p>Blackwell's tensor cores take scaled blocks as a native format. NVIDIA's description is that they "can automatically handle the microscaled FP4 data including the grouping of elements, dynamic scaling", and that Blackwell supports three 4-bit float formats: plain FP4, MXFP4 and NVFP4. The two block formats differ exactly in the two choices of section 2.</p>
+<ul>
+<li><strong>MXFP4</strong> (from the OCP Microscaling specification; the same family defines MXFP8, MXFP6 and MXINT8): E2M1 elements in blocks of 32 sharing one E8M0 scale, an 8-bit exponent, so the scale is a power of two. 4 + 8/32 = 4.25 bits per element.</li>
+<li><strong>NVFP4</strong> (NVIDIA, June 2025): E2M1 elements in blocks of 16, each block scaled by an E4M3 number (not just a power of two), plus one FP32 scale per tensor that places the block scales inside E4M3's range. 4 + 8/16 = 4.5 bits.</li>
+</ul>
+
+<p>They are not the same format and should not be described as one. NVFP4 spends a quarter-bit more per element to get blocks half as long and scales that are not rounded to a power of two; in the widget that is the difference between 12% and 9.1% error at the default setting. NVIDIA reports NVFP4 at "approximately 3.5x" less memory than FP16 and "1.8x" less than FP8 (consistent with 16/4.5 and 8/4.5), and "1% or less accuracy degradation" on DeepSeek-R1-0528 (a vendor-reported result).</p>
+
+<p>On a GB200 NVL72 rack each Blackwell GPU has about 186 GB of HBM at 8 TB/s and, dense, about 2.5 PFLOPS in BF16, 5 in FP8 and 10 in NVFP4 (NVIDIA quotes sparse figures per two-GPU superchip; dense is half). Two consequences follow. First, a 4-bit weight with 4-bit activations keeps the whole roofline: bytes fall 3.6× and arithmetic rises 4×, so 4-bit pays in prefill too, which weight-only INT4 on Hopper never did. Second, capacity: DeepSeek-V3 is about 1,342 GB in BF16, 671 GB in FP8 and about 377 GB in NVFP4, so its weights need at least four GB200 GPUs in FP8 and three in NVFP4, out of 72 in one NVLink domain. (No GB300 figures are used in this track.)</p>
+
+<p>gpt-oss shows the formats shipping in a model, not just a GPU: its MoE weights, over 90% of the parameters, are released in MXFP4 (OpenAI states 4.25 bits per parameter), which is how gpt-oss-120b's checkpoint (60.8 GiB) fits on one 80 GB GPU. On an H100, which has no FP4 tensor-core rate, those weights are a weight-only format: dequantised for a BF16 multiply, with section 3's decode-only gains.</p>
+
+<div class="widget" id="w18">
+  <div class="title">Bits, error and speed</div>
+  <div class="hint">Left: relative error of each format on the same block of 4,096 numbers (log axis), the selected one highlighted; slide the outlier size. Right: the ideal speedup of one weight matrix over BF16 on the chosen GPU, against batch size (log axis), from the roofline: time = max(bytes / bandwidth, FLOPs / peak). Weight-only formats multiply in BF16; FP8 multiplies in FP8; on GB200 the FP4 formats multiply in FP4 (MXFP4 assumed at the same rate NVIDIA quotes for NVFP4). The dequantisation slider stretches a weight-only kernel's memory time by that fraction, the cost of dequantising that does not hide under the loads. Ideal ceilings, not benchmarks; activations and KV are left out.</div>
+  <div class="controls">
+    <label class="inline">batch B <input type="range" id="w18-b" min="0" max="10" step="1" value="0"> <span class="val" id="w18-b-v">1</span></label>
+    <label class="inline">outlier size (σ) <input type="range" id="w18-o" min="1" max="40" step="1" value="12"> <span class="val" id="w18-o-v">12</span></label>
+    <label class="inline">format <select id="w18-f"><option value="bf16">BF16</option><option value="fp8">FP8 E4M3, per tensor</option><option value="int8">INT8, per tensor</option><option value="int4">INT4, per tensor</option><option value="int4g" selected>INT4, groups of 128</option><option value="mxfp4">MXFP4</option><option value="nvfp4">NVFP4</option></select></label>
+    <label class="inline">GPU <select id="w18-h"><option value="h100" selected>H100 SXM</option><option value="gb200">GB200 (one GPU)</option></select></label>
+    <label class="inline">dequant cost <input type="range" id="w18-d" min="0" max="100" step="5" value="0"> <span class="val" id="w18-d-v">0%</span></label>
+  </div>
+  <canvas id="w18-canvas" style="height:340px" aria-label="Bar chart of quantisation error per format and curves of ideal speedup against batch size"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">bits per weight</div><div class="v" id="w18-bits">—</div></div>
+    <div class="metric"><div class="k">70B weights</div><div class="v" id="w18-gb">—</div></div>
+    <div class="metric"><div class="k">relative error</div><div class="v" id="w18-err">—</div></div>
+    <div class="metric"><div class="k">ideal speedup vs BF16</div><div class="v" id="w18-sp">—</div></div>
+    <div class="metric"><div class="k">turns compute-bound at B ≈</div><div class="v" id="w18-ridge">—</div></div>
+    <div class="metric"><div class="k">regime</div><div class="v" id="w18-reg">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>// round to a float grid with m mantissa bits, smallest exponent emin, largest value maxv
+function roundFP(x, m, emin, maxv) {
+  var a = Math.abs(x); if (a === 0) return 0;
+  var e = Math.max(Math.floor(Math.log2(a)), emin), step = Math.pow(2, e - m);
+  return Math.sign(x) * Math.min(Math.round(a / step) * step, maxv);
+}
+var e4m3 = function (x) { return roundFP(x, 3, -6, 448); };
+var e2m1 = function (x) { return roundFP(x, 1, 0, 6); };      // ±{0, .5, 1, 1.5, 2, 3, 4, 6}
+// MXFP4: 32 values share a power-of-two scale chosen so the block max lands near 4..6
+function mxfp4(block) {
+  var amax = maxAbs(block), X = Math.pow(2, Math.floor(Math.log2(amax)) - 2);
+  return block.map(function (w) { return e2m1(w / X) * X; });
+}
+// NVFP4: 16 values share an E4M3 scale; one FP32 scale per tensor keeps block scales in range
+function nvfp4(block, tensorAmax) {
+  var g = tensorAmax / (448 * 6), s = e4m3(maxAbs(block) / 6 / g) * g;
+  return block.map(function (w) { return e2m1(w / s) * s; });
+}
+// roofline for one weight matrix, per parameter: bytes = bits/8, FLOPs = 2·B
+function time(bits, B, peak, bw, dq) { return Math.max(bits / 8 * (1 + dq) / bw, 2 * B / peak); }</code></pre>
+  </details>
+</div>
+
+<p>Read the right panel at the default (INT4 with groups of 128, H100, batch 1): an ideal 3.88× over BF16, memory-bound, turning compute-bound at a batch of about 76. Move the batch to 128 and the ceiling falls to 2.31×; to 1,024 and it is 1.0×. Select FP8 instead: 2.0× at every batch, because bytes and arithmetic both halve. Raise the dequantisation cost to 50% on INT4 at batch 1 and the ceiling drops from 3.88× to 2.59×; at 100% it is 1.94×, barely better than FP8. Then switch the GPU to GB200 and select NVFP4: 3.56× at batch 1 (the byte ratio, 16/4.5) and 4.00× at batch 1,024 (the arithmetic ratio): the FP4 multiply keeps pace with the FP4 bytes, so the gain never collapses.</p>
+
+<h2>6 · The cache in fewer bits, and the whole byte budget</h2>
+
+<p>Section 1's step read 140 GB of weights and 85.9 GB of cache. Weight quantisation touches only the first. FP8 KV (lesson 3; <code>--kv-cache-dtype fp8</code> in vLLM) halves the second, and halving the cache per token has two effects that compound: each step reads half the cache bytes, and the same memory holds twice the tokens, so the batch can double. vLLM's FP8 KV takes per-tensor scales by default (1.0 without calibration) or calibrated per-head scales, and can keep sensitive layers at full precision.</p>
+
+<table>
+<tr><th>Llama-3.1-70B, batch 64, 4,096 tokens each</th><th>weights</th><th>KV cache</th><th>bytes per step</th></tr>
+<tr><td>BF16 weights, BF16 cache</td><td>140 GB</td><td>85.9 GB</td><td>226 GB</td></tr>
+<tr><td>FP8 weights, FP8 cache</td><td>70 GB</td><td>42.9 GB</td><td>113 GB</td></tr>
+<tr><td>INT4 (g128) weights, FP8 cache</td><td>36.1 GB</td><td>42.9 GB</td><td>79.0 GB</td></tr>
+<tr><td>NVFP4 weights, FP8 cache</td><td>39.4 GB</td><td>42.9 GB</td><td>82.3 GB</td></tr>
+</table>
+
+<p>Two things stand out. At this batch and context the FP8 cache is already larger than the 4-bit weights, so past this point KV precision, not weight precision, sets the step; at longer contexts it dominates outright. And the ratio between the first and third rows, 2.9×, is the most a memory-bound decode step can gain from these choices here, before any kernel inefficiency.</p>
+
+<h2>7 · Where fewer bits do not pay</h2>
+
+<ul>
+<li><strong>Prefill under weight-only formats.</strong> Prefill is compute-bound (lesson 1), and W4A16 multiplies in BF16. It saves memory, not time; a poorly tuned dequantising kernel can even be slower than BF16.</li>
+<li><strong>Large decode batches.</strong> Section 3: the ceiling for W4A16 on an H100 falls from 3.88× at batch 1 to 2.31× at 128. A server that already runs big batches gains less than a latency-bound one.</li>
+<li><strong>Accuracy you did not measure.</strong> Every accuracy claim above was measured by its authors on their models and tasks. Calibration data, group size and format all matter; the evaluation has to be your own (lesson 19's benchmarking rules apply).</li>
+<li><strong>A kernel that does not match the checkpoint.</strong> Group size, packing and scale layout must match a fast kernel on your GPU, or the engine falls back to a slow path or refuses. Read the backend's support matrix as constraints, not preferences.</li>
+<li><strong>Formats your GPU cannot multiply.</strong> FP4 on an H100 is a storage format: section 3's decode gains, none of section 5's.</li>
+</ul>
+
+<h2>Where this points next</h2>
+
+<p>That was the last lever. Bytes per token (lessons 2, 3, 18), bytes wasted by allocation (4), bytes read by attention (5), weights shared by the batch (6, 7), memory pressure (8), prefill skipped (9, 10), overhead between kernels (11), tokens per weight read (12), format (13), more GPUs (14, 15, 16), variants (17), and now bits per weight. Every piece is in place: assemble an engine and check its bill. Lesson 19 traces one request through vLLM and SGLang, compares the two engines piece by piece, and sizes a deployment down to GPUs, batch, latency and cost per million tokens.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A weight matrix's intensity is <strong>2B / bytes per weight</strong>; below the GPU's ridge, time is bytes over bandwidth, so fewer bits mean proportionally faster decode. <strong>Weight-only INT4</strong> (GPTQ, AWQ; 4.125 bits with groups of 128) gives an H100 an ideal 3.88× at small batch, falling as the batch passes about 76, and nothing in prefill; the kernel must dequantise in registers (Marlin: ~3.9× per layer on an A10, 2.8× end to end in vLLM). <strong>FP8</strong> halves bytes and doubles the arithmetic rate, so it helps both phases; DeepSeek-V3 ships 671 GB of block-scaled FP8. <strong>MXFP4</strong> (32-element blocks, power-of-two scale, 4.25 bits) and <strong>NVFP4</strong> (16-element blocks, E4M3 scale, 4.5 bits) are block formats that Blackwell multiplies natively, so on GB200 4-bit pays in prefill too. Smaller blocks, lower error.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Derive the arithmetic intensity of a weight matrix in decode and say when quantisation stops speeding it up. <em>(§1 — 2B / bytes per weight; once that passes the ridge, compute sets the time.)</em></li>
+<li>Why does per-tensor INT4 fail, and why do smaller blocks help? <em>(§2 — one outlier sets every weight's step; a block scale confines it to its block, so blocks of 128 → 32 → 16 contain fewer outliers, at (scale bits)/(block size) extra bits per weight.)</em></li>
+<li>What do GPTQ and AWQ each do to choose quantised values? <em>(§3 — GPTQ compensates rounding error with second-order information; AWQ scales the ~1% of channels with large activations before quantising.)</em></li>
+<li>Marlin is ~3.9× faster than FP16 at small batch but ~1.5× at batch 128. Why? <em>(§3 — 4-bit weights are 4× more intense; the matrix turns compute-bound in BF16 arithmetic.)</em></li>
+<li>Why does FP8 W8A8 help prefill when W4A16 does not? <em>(§4 — FP8 doubles the tensor-core rate; W4A16 still multiplies in BF16.)</em></li>
+<li>Compare MXFP4 and NVFP4. <em>(§5 — both E2M1; MXFP4: 32-element blocks, E8M0 power-of-two scale, 4.25 bits; NVFP4: 16-element blocks, E4M3 scale plus FP32 per tensor, 4.5 bits.)</em></li>
+<li>How many GB200 GPUs do DeepSeek-V3's weights need in FP8 and in NVFP4? <em>(§5 — 671 GB → 4 of 186 GB; ~377 GB → 3, before any cache.)</em></li>
+<li>At batch 64 and 4K context, a team quantises a 70B model's weights to INT4 and sees less gain than expected. Where are the bytes? <em>(§6 — the cache is ~86 GB in BF16, more than the 36 GB of 4-bit weights; quantise the KV too.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://arxiv.org/abs/2210.17323">Frantar et al., GPTQ (ICLR 2023)</a>; <a href="https://arxiv.org/abs/2306.00978">Lin et al., AWQ (MLSys 2024)</a>; <a href="https://arxiv.org/abs/2211.10438">Xiao et al., SmoothQuant (ICML 2023)</a>; <a href="https://arxiv.org/abs/2209.05433">Micikevicius et al., FP8 Formats for Deep Learning (2022)</a>; <a href="https://arxiv.org/abs/2310.10537">Rouhani et al., Microscaling Data Formats for Deep Learning</a>; <a href="https://developer.nvidia.com/blog/introducing-nvfp4-for-efficient-and-accurate-low-precision-inference/">NVIDIA, Introducing NVFP4 (June 2025)</a>; <a href="https://arxiv.org/abs/2408.11743">Frantar et al., MARLIN: Mixed-Precision Auto-Regressive Parallel Inference (2024)</a>; <a href="https://arxiv.org/abs/2412.19437">DeepSeek-V3 Technical Report</a> and its <a href="https://huggingface.co/deepseek-ai/DeepSeek-V3/blob/main/config.json">config.json</a>; <a href="https://arxiv.org/abs/2508.10925">gpt-oss-120b &amp; gpt-oss-20b Model Card</a>. Engine support: <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/model_executor/layers/quantization/__init__.py">vLLM v0.34.0 quantization methods</a>, <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/docs/features/quantization/quantized_kvcache.md">vLLM quantized KV cache</a>. Hardware: <a href="https://www.nvidia.com/en-us/data-center/h100/">H100</a>, <a href="https://www.nvidia.com/en-us/data-center/gb200-nvl72/">GB200 NVL72</a>.
+</div>
+
+<footer class="lesson-nav"><a href="17_many_models_one_engine.html"><span class="dir">Previous</span><span class="ttl">17 · Many models, one engine</span></a><a class="next" href="19_capstone.html"><span class="dir">Next</span><span class="ttl">19 · Capstone: an engine, assembled</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w18-canvas');
+  if (!cv) return;
+  function $(id) { return document.getElementById(id); }
+  var N = 4096, PARAMS = 70e9;
+  var FMTS = [
+    { id: 'bf16', name: 'BF16', bits: 16 },
+    { id: 'fp8', name: 'FP8 per tensor', bits: 8 },
+    { id: 'int8', name: 'INT8 per tensor', bits: 8 },
+    { id: 'int4', name: 'INT4 per tensor', bits: 4 },
+    { id: 'int4g', name: 'INT4 g128', bits: 4.125 },
+    { id: 'mxfp4', name: 'MXFP4', bits: 4.25 },
+    { id: 'nvfp4', name: 'NVFP4', bits: 4.5 }
+  ];
+  var HW = {
+    h100: { name: 'H100', bw: 3.35e12, bf16: 989e12, fp8: 1979e12, fp4: 0 },
+    gb200: { name: 'GB200', bw: 8e12, bf16: 2.5e15, fp8: 5e15, fp4: 10e15 }
+  };
+  function rng(seed) {
+    var a = seed >>> 0;
+    return function () {
+      a = (a + 0x6D2B79F5) >>> 0;
+      var t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  var base = (function () {
+    var R = rng(18), out = [], i, u, v;
+    for (i = 0; i < N; i++) { u = R() || 1e-12; v = R(); out.push(Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v)); }
+    return out;
+  })();
+  function block(outl) {
+    return base.map(function (x, i) { return i % 256 === 7 ? (x >= 0 ? outl : -outl) : x; });
+  }
+  function roundFP(x, m, emin, maxv) {
+    var a = Math.abs(x); if (a === 0) return 0;
+    var e = Math.max(Math.floor(Math.log2(a)), emin), step = Math.pow(2, e - m);
+    return Math.sign(x) * Math.min(Math.round(a / step) * step, maxv);
+  }
+  function e4m3(x) { return roundFP(x, 3, -6, 448); }
+  function e2m1(x) { return roundFP(x, 1, 0, 6); }
+  function bf16(x) { return roundFP(x, 7, -126, 3.0e38); }
+  function maxAbs(a, lo, hi) { var m = 0; for (var i = lo; i < hi; i++) m = Math.max(m, Math.abs(a[i])); return m; }
+  function quant(id, w) {
+    var out = new Array(w.length), i, j, n = w.length, s, amax = maxAbs(w, 0, n);
+    if (id === 'bf16') { for (i = 0; i < n; i++) out[i] = bf16(w[i]); return out; }
+    if (id === 'fp8') { s = amax / 448; for (i = 0; i < n; i++) out[i] = e4m3(w[i] / s) * s; return out; }
+    if (id === 'int8' || id === 'int4') {
+      var Q = id === 'int8' ? 127 : 7; s = amax / Q;
+      for (i = 0; i < n; i++) out[i] = Math.max(-Q, Math.min(Q, Math.round(w[i] / s))) * s; return out;
+    }
+    var G = id === 'int4g' ? 128 : id === 'mxfp4' ? 32 : 16, g = amax / (448 * 6);
+    for (j = 0; j < n; j += G) {
+      var bm = maxAbs(w, j, j + G);
+      for (i = j; i < j + G; i++) {
+        if (bm === 0) { out[i] = 0; continue; }
+        if (id === 'int4g') { s = bm / 7; out[i] = Math.max(-7, Math.min(7, Math.round(w[i] / s))) * s; }
+        else if (id === 'mxfp4') { s = Math.pow(2, Math.floor(Math.log2(bm)) - 2); out[i] = e2m1(w[i] / s) * s; }
+        else { s = e4m3(bm / 6 / g) * g; out[i] = s > 0 ? e2m1(w[i] / s) * s : 0; }
+      }
+    }
+    return out;
+  }
+  function relErr(id, w) {
+    var q = quant(id, w), num = 0, den = 0;
+    for (var i = 0; i < w.length; i++) { num += (w[i] - q[i]) * (w[i] - q[i]); den += w[i] * w[i]; }
+    return Math.sqrt(num / den);
+  }
+  var errCache = {};
+  function errs(outl) {
+    if (!errCache[outl]) { var w = block(outl), o = {}; FMTS.forEach(function (f) { o[f.id] = relErr(f.id, w); }); errCache[outl] = o; }
+    return errCache[outl];
+  }
+  function path(id, hw) {
+    if (id === 'bf16') return { peak: hw.bf16, weightOnly: false };
+    if (id === 'fp8') return { peak: hw.fp8, weightOnly: false };
+    if ((id === 'mxfp4' || id === 'nvfp4') && hw.fp4 > 0) return { peak: hw.fp4, weightOnly: false };
+    return { peak: hw.bf16, weightOnly: true };
+  }
+  function bitsOf(id) { for (var i = 0; i < FMTS.length; i++) if (FMTS[i].id === id) return FMTS[i].bits; return 16; }
+  function tPer(id, hw, B, dq) {
+    var p = path(id, hw), d = p.weightOnly ? dq : 0;
+    return Math.max(bitsOf(id) / 8 * (1 + d) / hw.bw, 2 * B / p.peak);
+  }
+  function speedup(id, hw, B, dq) { return tPer('bf16', hw, B, 0) / tPer(id, hw, B, dq); }
+  function ridge(id, hw, dq) { var p = path(id, hw), d = p.weightOnly ? dq : 0; return bitsOf(id) / 8 * (1 + d) * p.peak / (2 * hw.bw); }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 640, h = cv.clientHeight || 340;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(name, fb) {
+    var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(name) : '';
+    return (v && v.trim()) || fb;
+  }
+  function pct(x) { return (100 * x).toFixed(x < 0.01 ? 2 : x < 0.1 ? 1 : 0) + '%'; }
+  function draw(st) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var ink = css('--text', '#20202a'), mute = css('--text-mute', '#626273'), soft = css('--border', '#deddea'), acc = css('--accent', '#6d4aff');
+    var amber = css('--amber', '#d97706'), green = css('--green', '#15935a'), cyan = css('--cyan', '#0891b2');
+    g.clearRect(0, 0, w, h);
+    g.font = '12px sans-serif';
+    // left: error bars, log axis 0.1% .. 100%
+    var LX = 104, LW = w * 0.42 - LX, T = 30, rowH = (h - 70) / FMTS.length;
+    var lo = Math.log10(0.001), hi = Math.log10(1);
+    function ex(v) { return LX + LW * Math.max(0, Math.min(1, (Math.log10(Math.max(v, 0.001)) - lo) / (hi - lo))); }
+    g.fillStyle = ink; g.textAlign = 'left'; g.fillText('relative error, outliers ' + st.outl + 'σ', 8, 16);
+    FMTS.forEach(function (f, i) {
+      var y = T + i * rowH, e = st.err[f.id];
+      g.fillStyle = soft; g.fillRect(LX, y, LW, rowH * 0.62);
+      g.fillStyle = f.id === st.fmt ? acc : mute; g.globalAlpha = f.id === st.fmt ? 1 : 0.5;
+      g.fillRect(LX, y, Math.max(1, ex(e) - LX), rowH * 0.62); g.globalAlpha = 1;
+      g.fillStyle = ink; g.textAlign = 'right'; g.fillText(f.name, LX - 6, y + rowH * 0.45);
+      g.textAlign = 'left'; g.fillText(pct(e), Math.min(ex(e) + 4, LX + LW - 34), y + rowH * 0.45);
+    });
+    g.fillStyle = mute; g.textAlign = 'center';
+    [0.001, 0.01, 0.1, 1].forEach(function (v) { g.fillText(pct(v), ex(v), h - 22); });
+    // right: speedup vs batch
+    var RX = w * 0.42 + 46, RW = w - RX - 16, RT = 26, RH = h - 74, ymax = 4.2;
+    function X(b) { return RX + RW * Math.log2(b) / 10; }
+    function Y(v) { return RT + RH - RH * Math.min(v, ymax) / ymax; }
+    g.strokeStyle = mute; g.lineWidth = 1; g.beginPath(); g.moveTo(RX, RT); g.lineTo(RX, RT + RH); g.lineTo(RX + RW, RT + RH); g.stroke();
+    g.fillStyle = mute; g.textAlign = 'center';
+    [1, 4, 16, 64, 256, 1024].forEach(function (b) { g.fillText(String(b), X(b), RT + RH + 14); });
+    g.fillText('batch B (tokens per weight read)', RX + RW / 2, RT + RH + 30);
+    g.textAlign = 'right'; [1, 2, 3, 4].forEach(function (v) { g.fillText(v + '×', RX - 4, Y(v) + 4); });
+    g.textAlign = 'left'; g.fillStyle = ink; g.fillText('ideal speedup over BF16 on ' + st.hw.name, RX, 16);
+    var curves = [['fp8', amber], ['int4g', cyan], ['nvfp4', green], [st.fmt, acc]];
+    curves.forEach(function (cu, ci) {
+      g.strokeStyle = cu[1]; g.lineWidth = cu[0] === st.fmt ? 2.6 : 1.3; g.beginPath();
+      for (var k = 0; k <= 100; k++) { var b = Math.pow(2, k / 10), v = speedup(cu[0], st.hw, b, st.dq); if (k === 0) g.moveTo(X(b), Y(v)); else g.lineTo(X(b), Y(v)); }
+      g.stroke();
+      if (ci < 3) { g.fillStyle = cu[1]; g.fillText(cu[0] === 'int4g' ? 'INT4 g128' : cu[0] === 'fp8' ? 'FP8' : 'NVFP4', RX + RW - 70, RT + 12 + ci * 14); }
+    });
+    g.strokeStyle = ink; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(X(st.B), RT); g.lineTo(X(st.B), RT + RH); g.stroke(); g.setLineDash([]);
+    g.fillStyle = acc; g.beginPath(); g.arc(X(st.B), Y(st.sp), 5, 0, 2 * Math.PI); g.fill();
+  }
+  function update() {
+    var B = Math.pow(2, +$('w18-b').value), outl = +$('w18-o').value, fmt = $('w18-f').value, hw = HW[$('w18-h').value], dq = +$('w18-d').value / 100;
+    var err = errs(outl), bits = bitsOf(fmt), sp = speedup(fmt, hw, B, dq), rg = ridge(fmt, hw, dq);
+    $('w18-b-v').textContent = String(B);
+    $('w18-o-v').textContent = String(outl);
+    $('w18-d-v').textContent = Math.round(dq * 100) + '%';
+    $('w18-bits').textContent = String(bits);
+    $('w18-gb').textContent = (PARAMS * bits / 8 / 1e9).toFixed(1) + ' GB';
+    $('w18-err').textContent = pct(err[fmt]);
+    $('w18-sp').textContent = sp.toFixed(2) + '×';
+    $('w18-ridge').textContent = String(Math.round(rg));
+    $('w18-reg').textContent = (B < rg ? 'memory-bound' : 'compute-bound') + (path(fmt, hw).weightOnly && fmt !== 'bf16' ? ', BF16 math' : '');
+    draw({ B: B, outl: outl, fmt: fmt, hw: hw, dq: dq, err: err, sp: sp });
+  }
+  ['w18-b', 'w18-o', 'w18-f', 'w18-h', 'w18-d'].forEach(function (id) {
+    $(id).addEventListener('input', update);
+    $(id).addEventListener('change', update);
+  });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

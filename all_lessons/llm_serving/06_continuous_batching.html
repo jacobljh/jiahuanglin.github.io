@@ -1,0 +1,272 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="description" content="LLM Serving lesson 6: a decode step reads all the weights whatever the batch, so batching is nearly free throughput. Static batches waste slots on stragglers and make new requests wait; iteration-level scheduling rebuilds the batch every step.">
+<title>06 · Continuous batching | LLM Serving, from first principles</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><a class="crumb-link" href="index.html">LLM Serving</a><span class="crumb">/</span><span class="crumb">06 · Continuous batching</span><span class="step-pill">lesson 6 / 19</span></div></header>
+<main>
+
+<h1>Continuous batching</h1>
+<p class="subtitle">A decode step reads every weight whether it serves one request or sixty-four, so a bigger batch is almost free throughput. But requests do not arrive or finish together. A batch formed once and run to completion holds every slot until its longest member is done, and makes new arrivals wait outside. Rebuilding the batch on every step, letting finished requests leave and waiting ones join at token granularity, removes both wastes.</p>
+
+<div class="callout source-note"><div class="label">The thesis, here</div>The unit of scheduling should be the unit of work. A decode request's work comes one token, one forward pass, at a time, and nobody knows in advance how many passes it will need, because the model decides when to stop. A scheduler that decides once per batch is guessing about the future and paying for its guesses in idle slots. A scheduler that decides once per step needs no guess: it looks at who is still running, fills the empty seats, and runs one step. That only works if a request can join mid-flight without finding a contiguous run of memory, which is why it arrived together with paging.</div>
+
+<div class="callout"><div class="label">Linear position</div>
+<div class="chain">
+  <span><b>Forced by 05</b>A fast kernel is wasted if the GPU runs one request at a time; requests arrive and finish at different moments.</span>
+  <span class="this"><b>This step</b>Rebuild the batch every step: finished requests leave and waiting ones join at token granularity, so the weights read per step are shared by as many tokens as fit.</span>
+  <span><b>Forces 07</b>A long prompt joining the batch makes everyone's next token wait for its whole prefill.</span>
+</div>
+</div>
+
+<div class="callout"><div class="label">The plan</div>
+Six moves. (1) Price a decode step at different batch sizes and see why batching is the main lever. (2) Run a static batch and count its waste exactly. (3) Write the per-step scheduler (Orca's iteration-level scheduling). (4) Show what it needs from memory, and why paging made it practical. (5) Simulate both on one workload. (6) Add admission and queueing, and find where the win shrinks.
+</div>
+
+<h2>1 · The weight read is shared, so batch</h2>
+
+<p>Lesson 5 ended on a floor: a decode step reads all the weights. For Llama-3.1-8B that is 16.06 GB (8.03 B parameters in BF16), 4.8 ms at the H100's 3.35 TB/s, whether the step produces one token or many. Each request adds only its own cache, 131,072 bytes per token of context. Price a step with every request at 2,048 tokens of context (compute at an assumed 50% of the 989 TFLOPS peak; memory at full bandwidth; the step takes the larger):</p>
+
+<table>
+<tr><th>batch</th><th>bytes read</th><th>memory time</th><th>compute time</th><th>tokens per second</th></tr>
+<tr><td>1</td><td>16.3 GB</td><td>4.87 ms</td><td>0.03 ms</td><td>205</td></tr>
+<tr><td>8</td><td>18.2 GB</td><td>5.44 ms</td><td>0.28 ms</td><td>1,472</td></tr>
+<tr><td>64</td><td>33.2 GB</td><td>9.92 ms</td><td>2.22 ms</td><td>6,448</td></tr>
+<tr><td>238 (all that fit)</td><td>80.0 GB</td><td>23.87 ms</td><td>8.25 ms</td><td>9,969</td></tr>
+</table>
+
+<p>Going from one request to 64 makes each step 2.04× longer and the GPU 31.4× more productive. Compute never becomes the limit here: the weight GEMMs do about <span class="math">B</span> FLOPs per byte, and the H100's ridge is near 295, but the cache runs out first. With 80 GB of HBM and 16 GB of weights, only about 238 requests of 2,048 tokens fit (ignoring activations and runtime overhead, so a real server fits fewer), which is lesson 2's point arriving from the other side: the batch is capped by cache, not by FLOPs.</p>
+
+<p>So the goal of the scheduler is plain. Keep the batch as large as the cache allows, on every step. Everything below is about the two things that stop that from happening: requests that finish at different times, and requests that arrive at different times.</p>
+
+<h2>2 · A static batch runs as long as its longest member</h2>
+
+<p>The training habit is to take <span class="math">B</span> requests, run them in lockstep, and return them together. In training every example costs the same one forward and backward pass. In generation each request emits one token per step and stops when the model emits end-of-sequence, at a step nobody knows in advance. A batch with output lengths <span class="math">T<sub>1</sub>, …, T<sub>B</sub></span> therefore runs for <span class="math">max<sub>i</sub> T<sub>i</sub></span> steps, and every slot whose request finished early keeps computing padding that is thrown away (the kernel's shapes are fixed for the batch). The share of slot-steps doing useful work is</p>
+
+<p class="math block">η<sub>static</sub> = (Σ<sub>i</sub> T<sub>i</sub>) / (B · max<sub>i</sub> T<sub>i</sub>) = mean(T) / max(T)</p>
+
+<p>This number has nothing to do with the kernel; it is set by the spread of output lengths. Take four requests with outputs of 50, 60, 400 and 80 tokens:</p>
+
+<p class="math block">η = (50 + 60 + 400 + 80) / (4 · 400) = 590 / 1,600 = 36.9%</p>
+
+<pre><code>step  0 ───────────────────────────────────────── 400
+A: 50  █████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   waits 350 steps in its slot
+B: 60  ██████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   waits 340
+C: 400 ████████████████████████████████████████   the straggler
+D: 80  ████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░   waits 320</code></pre>
+
+<p>For 320 of the 400 steps (80%), three of the four slots do nothing useful, yet each step still reads every weight. The four slots do the useful work of 1.48 fully busy slots. And the waste has a second half that the formula does not show: a request arriving at step 5 cannot join, because the batch's shapes are fixed. It waits until step 400 for the batch to drain, and then for enough other requests to form the next batch. Its time to first token is set by somebody else's straggler.</p>
+
+<h2>3 · Schedule per iteration, not per request</h2>
+
+<p>The Orca paper (OSDI 2022) named the fix <em>iteration-level scheduling</em>: the scheduler "invokes the execution engine to run only a single iteration of the model on the batch", then decides again. The batch becomes a set whose membership is re-decided at every step:</p>
+
+<pre><code>while waiting or running:
+    running = [r for r in running if not r.finished]      # 1. evict: whoever emitted EOS leaves
+    while waiting and len(running) &lt; max_batch and fits(waiting[0]):
+        running.append(waiting.pop(0))                    # 2. admit: fill the empty seats
+    step(running)                                         # 3. one forward pass, one token each</code></pre>
+
+<p>A request that finishes at step <span class="math">k</span> is gone at step <span class="math">k</span> + 1, and its seat goes to whoever is waiting. Nobody idles behind a straggler, because the straggler shares its 400 steps with a stream of short requests that come and go around it. While the queue is non-empty every seat does useful work, so the waste term in η disappears. The name everyone uses now, <em>continuous batching</em>, came later; Orca's own words are iteration-level scheduling.</p>
+
+<p>Orca's second idea makes the first one runnable. Requests in the same step have different context lengths, so their attention tensors have different shapes. Orca's <em>selective batching</em> batches every operation except attention (the projections and MLP see one flat matrix of all the step's tokens) and runs attention per request. That is exactly the ragged-batch problem lesson 5's kernels solve: FlashInfer's offset arrays and load-balancing scheduler exist so that attention over requests of unequal length can still run as one efficient launch.</p>
+
+<p>Orca reported 36.9× higher throughput than NVIDIA FasterTransformer on GPT-3 175B at the same latency (0.185 against 6.81 requests per second, on A100 40 GB GPUs). That figure is against a request-level batcher on Orca's own workloads; it is not a universal multiplier.</p>
+
+<h2>4 · What admission needs from memory</h2>
+
+<p>Step 2 of the loop says "admit if it fits". With a contiguous cache, a request needs one unbroken run of memory, and Orca reserved the request's maximum length up front (<code>max_tokens</code> slots, in its Algorithm 1). After some churn, with requests ending and starting every few steps, HBM is a pattern of holes: a free run here of 50 tokens, there of 60. A new request either finds a run long enough for its worst case or waits, and reserving the worst case means most of the reserved memory holds nothing. The PagedAttention paper measured that systems of this kind used only 20.4–38.2% of their KV memory for actual token states.</p>
+
+<p>With paging (lesson 4), admission is "take as many free blocks as the prompt needs now, and point the request's block table at them". No contiguous run is needed, and the request grows a block at a time. That is why paging and continuous batching are one story: paging is what lets a per-step scheduler fill every seat the cache can support. The vLLM paper measured the combined effect as 2–4× higher throughput than FasterTransformer and Orca at the same latency, with 2.2× more requests batched than Orca (Oracle) and 4.3× more than Orca (Max) on OPT-13B. (Against Orca, which already scheduled per iteration, that gain comes from memory management, not from the scheduling loop: 2–4× is not a continuous-batching number.)</p>
+
+<div class="widget" id="w06">
+  <div class="title">Static vs continuous batching on one workload</div>
+  <div class="hint">48 requests arrive one every few steps; most want 10–40 tokens, some want hundreds. Top: static batches of B (grey = a slot held after its request finished). Bottom: the same requests with per-step admit and evict, at most B at once. Raise the share of long requests and watch the grey grow on top while the bottom barely changes. Then set B to 4: continuous batching still wins, but the queue starts to wait.</div>
+  <div class="controls">
+    <label class="inline">long requests <input type="range" id="w06-pl" min="0" max="60" step="5" value="20"> <span class="val" id="w06-pl-v">20%</span></label>
+    <label class="inline">max batch B <input type="range" id="w06-b" min="1" max="32" step="1" value="8"> <span class="val" id="w06-b-v">8</span></label>
+    <label class="inline">steps between arrivals <input type="range" id="w06-g" min="0" max="30" step="1" value="12"> <span class="val" id="w06-g-v">12</span></label>
+    <label class="inline">long length <input type="range" id="w06-ll" min="100" max="800" step="50" value="400"> <span class="val" id="w06-ll-v">400</span></label>
+  </div>
+  <canvas id="w06-canvas" style="height:380px" aria-label="Two Gantt charts of request lifetimes, static batching above and continuous batching below"></canvas>
+  <div class="readout">
+    <div class="metric"><div class="k">static: steps</div><div class="v" id="w06-ss">—</div></div>
+    <div class="metric"><div class="k">continuous: steps</div><div class="v" id="w06-cs">—</div></div>
+    <div class="metric"><div class="k">static: slot use η</div><div class="v" id="w06-se">—</div></div>
+    <div class="metric"><div class="k">continuous: slot use</div><div class="v" id="w06-ce">—</div></div>
+    <div class="metric"><div class="k">static: mean latency</div><div class="v" id="w06-sl">—</div></div>
+    <div class="metric"><div class="k">continuous: mean latency</div><div class="v" id="w06-cl">—</div></div>
+    <div class="metric"><div class="k">static: mean wait to start</div><div class="v" id="w06-sw">—</div></div>
+    <div class="metric"><div class="k">continuous: mean wait to start</div><div class="v" id="w06-cw">—</div></div>
+    <div class="metric"><div class="k">static ÷ continuous steps</div><div class="v" id="w06-x">—</div></div>
+  </div>
+  <details><summary>Show the core JS</summary>
+<pre><code>function simStatic(reqs, B) {                      // fixed membership, run to the longest
+  var t = 0;
+  for (var i = 0; i &lt; reqs.length; i += B) {
+    var batch = reqs.slice(i, i + B);
+    var start = Math.max(t, batch[batch.length - 1].arrive);   // needs all B to have arrived
+    var len = Math.max.apply(null, batch.map(function (r) { return r.out; }));
+    batch.forEach(function (r) { r.start = start; r.finish = start + r.out; r.slotEnd = start + len; });
+    t = start + len;
+  }
+}
+function simContinuous(reqs, B) {                  // re-decide membership every step
+  var t = 0, i = 0, running = [];
+  while (i &lt; reqs.length || running.length) {
+    while (i &lt; reqs.length &amp;&amp; reqs[i].arrive &lt;= t &amp;&amp; running.length &lt; B) { reqs[i].start = t; running.push(reqs[i++]); }
+    if (!running.length) { t = reqs[i].arrive; continue; }
+    t += 1;                                        // one step: every running request gets a token
+    running = running.filter(function (r) { r.done++; if (r.done &gt;= r.out) { r.finish = t; return false; } return true; });
+  }
+}</code></pre>
+  </details>
+</div>
+
+<h2>5 · Reading the simulation</h2>
+
+<p>At the default (20% long requests of about 400 tokens, batches of 8, one arrival every 12 steps) the static scheduler needs 2,540 steps and keeps 26% of its slot-steps useful; continuous batching finishes the same 48 requests in 924 steps, 2.75× fewer, and mean latency falls from 1,295 steps to 148. Four things to read off it.</p>
+
+<p><strong>The worst case for static batching is a few long requests among many short ones.</strong> With no long requests, static η is 70%: every output is 10–40 tokens and the straggler is never far from the mean. At 5% long it drops to 31%, because the occasional long request drags a whole batch of short ones behind it. At 50% long it climbs back to 45%, because most batches now hold several long requests of similar length. Chat traffic, with many short answers and a few long ones, sits in the bad middle.</p>
+
+<p><strong>Latency improves more than throughput.</strong> The largest change is the wait to start, 885 steps against 42 at the default: under static batching a short request sits behind whole batches of stragglers, and behind the arrivals needed to fill its own batch; under continuous batching it starts as soon as a seat frees. This is time to first token, the number a user feels first. Even with no long requests, where both schedulers finish at nearly the same step (603 against 599) because arrivals set the pace, mean latency falls from 80 steps to 27.</p>
+
+<p><strong>The batch limit is a latency lever.</strong> Outputs average about 100 tokens here, so 4 seats finish a request about every 25 steps, slower than one arrives. Set B to 4 and the continuous queue's mean wait climbs to 326 steps; at 16 it is 0. The default of 8 sits right at the edge (8 seats finish a request about every 12.5 steps, against one arrival every 12), which is why a short queue still forms there. In queueing terms, once the arrival rate exceeds the rate the batch can finish requests, the queue grows without bound; below that, Little's law (requests in the system = arrival rate × time in the system) says that shorter stays mean fewer requests holding cache at once.</p>
+
+<p><strong>Light load leaves seats empty either way.</strong> Spread arrivals to one every 30 steps and continuous batching fills only 38% of its seats: there is no one to admit. It still cuts mean latency from 998 steps to 107, because it never waits to fill a batch.</p>
+
+<h2>6 · Admission, the queue, and where the win shrinks</h2>
+
+<p>A real admission test has two limits, and whichever bites first stops admission: a cap on running requests (vLLM's <code>max_num_seqs</code>, 1,024 by default on H100-class and larger GPUs and 256 on others, the A100 included, as of v0.34.0 in November 2026) and the free blocks in the cache. The cache is usually the one that bites, which is why the cache-shrinking of lessons 2–4 translates directly into batch size.</p>
+
+<p>The win shrinks in two regimes. When the batch is always full and output lengths are similar, a static batch wastes little and the two schedulers converge. When load is light and the queue is often empty, continuous batching runs partial batches; it still beats static batching (which would wait to fill a batch), but nobody is getting the shared weight read. The regime it was built for is moderate to heavy load with very unequal lengths, which is what chat and agent traffic look like.</p>
+
+<p>Something has been missing from this whole lesson: the simulation charges one step per token, as if every request were already decoding. A request's first step is not like that. Its prompt, perhaps thousands of tokens, has to be prefilled, and that pass is compute-bound and long. In the loop above, admitting a request means running its whole prefill in the next step.</p>
+
+<h2>Where this points next</h2>
+
+<p>Price that with section 1's numbers. A decode step for 64 requests takes about 10 ms. An 8,192-token prompt on the same Llama-3.1-8B is about 1.5 × 10<sup>14</sup> FLOPs, roughly 0.3 s at the assumed 50% of peak. If the scheduler admits it the way this lesson's loop does, that step lasts 0.3 s, and all 64 running requests see a thirty-fold gap between two of their tokens. A long prompt joining the batch makes everyone's next token wait for its whole prefill. Lesson 7 cuts the prefill into pieces and gives every step one token budget that decodes and prefill chunks share.</p>
+
+<div class="callout ok"><div class="label">Takeaway</div>
+A decode step reads all the weights regardless of batch, so <strong>batch 64 costs about 2× the time of batch 1 and delivers about 31× the tokens</strong> (Llama-3.1-8B, H100), until the cache runs out. Static batching wastes <strong>1 − mean(T)/max(T)</strong> of its slots and makes arrivals wait for the batch to drain. <strong>Iteration-level scheduling</strong> (Orca, 2022) re-decides membership every step; selective batching handles the ragged attention; <strong>paging</strong> makes mid-flight admission cheap. The gain grows with length variance and shrinks when lengths are equal or load is light.
+</div>
+
+<h2>Interview prompts</h2>
+<ul class="prompt-list">
+<li>Why is going from batch 1 to batch 64 nearly free at decode? <em>(§1 — the 16 GB weight read is shared; the step grows only by the caches, about 2×, for 31× the tokens.)</em></li>
+<li>Give the utilisation of a static batch with output lengths T<sub>i</sub>. <em>(§2 — Σ T<sub>i</sub> / (B · max T<sub>i</sub>) = mean/max; 36.9% for 50, 60, 400, 80.)</em></li>
+<li>Write the continuous-batching loop in three lines. <em>(§3 — evict finished; admit waiting while it fits; run one step.)</em></li>
+<li>What is selective batching and why was it needed? <em>(§3 — batch every op except attention, whose shapes differ per request; today's ragged attention kernels do the rest.)</em></li>
+<li>Why did continuous batching need paged KV to become practical? <em>(§4 — admitting mid-flight needs memory now, not a contiguous worst-case reservation; paging makes it a block grab.)</em></li>
+<li>What does Orca's 36.9× compare, and what is vLLM's 2–4×? <em>(§3, §4 — Orca vs FasterTransformer on GPT-3 175B; vLLM vs FasterTransformer and Orca, from paging.)</em></li>
+<li>When does continuous batching barely beat static batching? <em>(§5, §6 — equal output lengths with a full batch, or light load.)</em></li>
+<li>Arrivals outpace what the batch can finish. What happens to time to first token, and which knob helps? <em>(§5 — the queue grows without bound; raise the batch cap if the cache allows, or shed load.)</em></li>
+</ul>
+
+<div class="callout source-note"><div class="label">Sources</div>
+<a href="https://www.usenix.org/conference/osdi22/presentation/yu">Orca: A Distributed Serving System for Transformer-Based Generative Models</a> (Yu et al., OSDI 2022; <a href="https://www.usenix.org/system/files/osdi22-yu.pdf">PDF</a>); <a href="https://arxiv.org/abs/2309.06180">Efficient Memory Management for Large Language Model Serving with PagedAttention</a> (Kwon et al., SOSP 2023); <a href="https://github.com/vllm-project/vllm/blob/v0.34.0/vllm/engine/arg_utils.py">vLLM v0.34.0 engine arguments</a> (default <code>max_num_seqs</code>); <a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models</a> (model shapes); <a href="https://www.nvidia.com/en-us/data-center/h100/">NVIDIA H100</a>.
+</div>
+
+<footer class="lesson-nav"><a href="05_attention_kernels_for_serving.html"><span class="dir">Previous</span><span class="ttl">05 · Attention kernels for serving</span></a><a class="next" href="07_one_token_budget.html"><span class="dir">Next</span><span class="ttl">07 · One token budget</span></a></footer>
+</main>
+
+<script>
+(function () {
+  var cv = document.getElementById('w06-canvas');
+  if (!cv) return;
+  var NREQ = 48;
+  function $(id) { return document.getElementById(id); }
+  function mulberry32(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; var t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+  function workload(pctLong, longLen, gap) {
+    var rng = mulberry32(7), out = [];
+    for (var i = 0; i < NREQ; i++) {
+      var isLong = rng() < pctLong / 100, u = rng();
+      var L = isLong ? Math.round(longLen * (0.7 + 0.6 * u)) : Math.round(10 + 30 * u);
+      out.push({ id: i, arrive: i * gap, out: L, isLong: isLong, done: 0 });
+    }
+    return out;
+  }
+  function clone(reqs) { return reqs.map(function (r) { return { id: r.id, arrive: r.arrive, out: r.out, isLong: r.isLong, done: 0 }; }); }
+  function simStatic(reqs, B) {
+    var t = 0, busy = 0, useful = 0;
+    for (var i = 0; i < reqs.length; i += B) {
+      var batch = reqs.slice(i, i + B);
+      var start = Math.max(t, batch[batch.length - 1].arrive);
+      var len = Math.max.apply(null, batch.map(function (r) { return r.out; }));
+      batch.forEach(function (r) { r.start = start; r.finish = start + r.out; r.slotEnd = start + len; useful += r.out; });
+      busy += len * B; t = start + len;
+    }
+    return { reqs: reqs, steps: t, eta: useful / busy };
+  }
+  function simContinuous(reqs, B) {
+    var t = 0, i = 0, running = [], useful = 0, seatSteps = 0;
+    while (i < reqs.length || running.length) {
+      while (i < reqs.length && reqs[i].arrive <= t && running.length < B) { reqs[i].start = t; running.push(reqs[i++]); }
+      if (!running.length) { t = reqs[i].arrive; continue; }
+      t += 1; useful += running.length; seatSteps += B;
+      running = running.filter(function (r) { r.done++; if (r.done >= r.out) { r.finish = t; return false; } return true; });
+    }
+    return { reqs: reqs, steps: t, eta: useful / seatSteps };
+  }
+  function stats(sim) {
+    var lat = 0, wait = 0;
+    sim.reqs.forEach(function (r) { lat += (r.slotEnd !== undefined ? r.slotEnd : r.finish) - r.arrive; wait += r.start - r.arrive; });
+    return { lat: lat / sim.reqs.length, wait: wait / sim.reqs.length };
+  }
+  function fit() {
+    var dpr = window.devicePixelRatio || 1, w = cv.clientWidth || 680, h = cv.clientHeight || 380;
+    cv.width = Math.round(w * dpr); cv.height = Math.round(h * dpr);
+    var g = cv.getContext('2d'); g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    return { g: g, w: w, h: h };
+  }
+  function css(n, fb) { var v = window.getComputedStyle ? getComputedStyle(document.documentElement).getPropertyValue(n) : ''; return (v && v.trim()) || fb; }
+  function pane(g, x0, y0, w, h, sim, label, tMax, cols) {
+    g.fillStyle = cols.ink; g.font = '12px sans-serif'; g.textAlign = 'left';
+    g.fillText(label, x0, y0 - 6);
+    var rowH = h / NREQ, px = w / Math.max(1, tMax);
+    sim.reqs.forEach(function (r, i) {
+      var y = y0 + i * rowH;
+      g.fillStyle = cols.wait; g.fillRect(x0 + r.arrive * px, y, Math.max(0, (r.start - r.arrive) * px), Math.max(1, rowH - 1));
+      g.fillStyle = r.isLong ? cols.long : cols.short;
+      g.fillRect(x0 + r.start * px, y, Math.max(1, (r.finish - r.start) * px), Math.max(1, rowH - 1));
+      if (r.slotEnd !== undefined && r.slotEnd > r.finish) { g.fillStyle = cols.grey; g.fillRect(x0 + r.finish * px, y, (r.slotEnd - r.finish) * px, Math.max(1, rowH - 1)); }
+    });
+    g.strokeStyle = cols.mute; g.beginPath(); g.moveTo(x0, y0 + h + 1); g.lineTo(x0 + w, y0 + h + 1); g.stroke();
+  }
+  function draw(st, co) {
+    var c = fit(), g = c.g, w = c.w, h = c.h;
+    var cols = { ink: css('--text', '#222'), mute: css('--text-mute', '#888'), short: css('--accent', '#2a6fdb'), long: '#d97706', grey: '#c3c9d3', wait: 'rgba(220,38,38,0.25)' };
+    g.clearRect(0, 0, w, h);
+    var x0 = 10, pw = w - 20, ph = (h - 90) / 2, tMax = Math.max(st.steps, co.steps);
+    pane(g, x0, 22, pw, ph, st, 'static batching · ' + st.steps.toLocaleString('en-US') + ' steps', tMax, cols);
+    pane(g, x0, 22 + ph + 38, pw, ph, co, 'continuous batching · ' + co.steps.toLocaleString('en-US') + ' steps', tMax, cols);
+    var ly = h - 14, items = [[cols.short, 'short, running'], [cols.long, 'long, running'], [cols.grey, 'slot held, finished'], [cols.wait, 'waiting to start']], lx = x0;
+    g.font = '11px sans-serif';
+    items.forEach(function (it) { g.fillStyle = it[0]; g.fillRect(lx, ly - 9, 10, 10); g.fillStyle = cols.mute; g.fillText(it[1], lx + 14, ly); lx += 30 + it[1].length * 6; });
+    g.textAlign = 'right'; g.fillText('steps →', w - 10, ly);
+  }
+  function n0(x) { return Math.round(x).toLocaleString('en-US'); }
+  function update() {
+    var pl = +$('w06-pl').value, B = +$('w06-b').value, gap = +$('w06-g').value, ll = +$('w06-ll').value;
+    $('w06-pl-v').textContent = pl + '%'; $('w06-b-v').textContent = String(B); $('w06-g-v').textContent = String(gap); $('w06-ll-v').textContent = String(ll);
+    var base = workload(pl, ll, gap);
+    var st = simStatic(clone(base), B), co = simContinuous(clone(base), B), ss = stats(st), cs = stats(co);
+    $('w06-ss').textContent = n0(st.steps); $('w06-cs').textContent = n0(co.steps);
+    $('w06-se').textContent = (100 * st.eta).toFixed(0) + '%'; $('w06-ce').textContent = (100 * co.eta).toFixed(0) + '%';
+    $('w06-sl').textContent = n0(ss.lat) + ' steps'; $('w06-cl').textContent = n0(cs.lat) + ' steps';
+    $('w06-sw').textContent = n0(ss.wait) + ' steps'; $('w06-cw').textContent = n0(cs.wait) + ' steps';
+    $('w06-x').textContent = (st.steps / co.steps).toFixed(2) + '×';
+    draw(st, co);
+  }
+  ['w06-pl', 'w06-b', 'w06-g', 'w06-ll'].forEach(function (id) { $(id).addEventListener('input', update); $(id).addEventListener('change', update); });
+  if (window.addEventListener) window.addEventListener('resize', update);
+  update();
+})();
+</script>
+</body>
+</html>

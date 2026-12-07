@@ -1,0 +1,2 @@
+function sim(F,kappa,tau,cap,n0,D,T){ var A=100,c=20; var pi=function(x){return (A-c)*(A-c)/((x+1)*(x+1))-F;}; var n=[n0]; for(var t=0;t<T;t++){ var lag=pi(n[Math.max(0,t-tau)]); var nx=Math.max(1,n[t]+kappa*lag/D); if(cap) nx=Math.min(nx,cap); n.push(nx);} return n; }
+[[2,0.6],[2,1.0],[3,0.6],[3,0.9],[4,0.5],[1,1.0],[1,2.0],[0,2.0]].forEach(function(c){ var n=sim(79,c[1],c[0],0,1.5,100,40); console.log('tau',c[0],'kappa',c[1], n.slice(0,32).map(function(x){return x.toFixed(1)}).join(' ')); });
