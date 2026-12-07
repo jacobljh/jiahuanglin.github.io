@@ -38,8 +38,8 @@ LESSON_ROOT = ROOT / "all_lessons"
 HERE = Path(__file__).resolve().parent
 
 SERIES = {
-    "3d": dict(json="batons_3d.json", dirname="computer_vision_3d", engines=["flatland.js"],
-               next_last="../world_models/01_what_is_a_world_model.html"),
+    # "3d" retired 2026-12-07: computer_vision_3d was rewritten as a bilingual track checked by
+    # tools/vision_qa/verify_vision.js; its last baton (lessons_3d.json) is still tied to World Models S00-01 below.
     "wm": dict(json="batons_wm.json", dirname="world_models", engines=["courtyard.js"],
                next_last="../robot_model_training/01_the_policy_contract.html"),
     "rob": dict(json="batons_rob.json", dirname="robot_model_training", engines=["bench.js"],
@@ -457,10 +457,11 @@ def check_batons(S: Series, info: dict, strict_index: bool) -> list[str]:
 
 def check_cross_series(sers: dict[str, Series]) -> list[str]:
     errs: list[str] = []
-    if "3d" in sers and "wm" in sers:
-        a, b = sers["3d"].batons["S14-x"], sers["wm"].batons["S00-01"]
+    j3 = ROOT / "tools" / "vision_qa" / "lessons_3d.json"
+    if "wm" in sers and j3.exists():
+        a, b = json.loads(j3.read_text(encoding="utf-8"))[-1]["forces"], sers["wm"].batons["S00-01"]
         if a != b:
-            errs.append(f"cross-series baton: 3D S14-x != World Models S00-01\n      {a!r}\n      {b!r}")
+            errs.append(f"cross-series baton: 3D lesson 14 forces (lessons_3d.json) != World Models S00-01\n      {a!r}\n      {b!r}")
     # the last World Models lessons (17-31) are older lessons without baton spans; their two ends are still tied to the batons
     wmt = LESSON_ROOT / "world_models" / "17_two_seats_one_tuple.html"
     if "wm" in sers and wmt.exists():

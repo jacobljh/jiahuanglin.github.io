@@ -1132,6 +1132,325 @@ D.plot = function (ctx, xs, ys, bx, by, bw, bh, o) {
   return { X: X, Y: Y };
 };
 
+
+/* ═══════════════ additions for "3D Vision, from the warehouse floor" (2026-12) ═══════════════
+ * Everything below is new; nothing above was changed.  Logged in tools/vision_qa/ENGINE_NOTES.md under "3D".
+ *   FL.lens      a camera may carry cx (principal point, px), k1, k2 (radial distortion).  project / ray honour them.
+ *   FL.rayHit    exact ray–shape intersection (boxes, circles; blobs fall back to sphere tracing) with the face normal.
+ *   FL.renderCam an exact, lens-aware 1D render with optional supersampling and per-shape gloss.
+ *   FL.warehouse the shared world: an aisle between loaded shelf rows, a pillar, the charging dock, walls,
+ *                optional parcels / person / forklift.  FL.scenes.warehouse(o) is the same scene.
+ *   FL.robot     the robot's footprint and its cameras (front camera, stereo pair);  FL.draw.robot draws it.
+ */
+/* local aliases: inside a sandbox (the headless page checker runs pages in a vm context) every global lookup is slow,
+ * so the hot loops below never touch the globals Math / Infinity directly.  Behaviour is identical. */
+var Mth = Math, INF = 1 / 0;
+
+
+/* ── lens model ──
+ * normalised coordinate x = xc/zc (the slope of the ray), distorted xd = x·(1 + k1·x² + k2·x⁴), pixel u = cx + f·xd.
+ * With cx = W/2 and k1 = k2 = 0 this is exactly FL.project / FL.pixelRay.  k1 < 0 is barrel distortion (wide lenses). */
+FL.lens = {
+  distort: function (x, k1, k2) { var r2 = x * x; return x * (1 + (k1 || 0) * r2 + (k2 || 0) * r2 * r2); },
+  /* invert distort by Newton's method; valid while the distorted slope still grows with x (the usable field of view) */
+  undistort: function (xd, k1, k2) {
+    k1 = k1 || 0; k2 = k2 || 0;
+    if (!k1 && !k2) return xd;
+    var x = xd;
+    for (var i = 0; i < 40; i++) {
+      var r2 = x * x, g = x * (1 + k1 * r2 + k2 * r2 * r2) - xd, dg = 1 + 3 * k1 * r2 + 5 * k2 * r2 * r2;
+      if (dg < 1e-6) break;
+      var st = g / dg; x -= st;
+      if (Mth.abs(st) < 1e-14) break;
+    }
+    return x;
+  },
+  cx: function (cam) { return cam.cx === undefined ? cam.W / 2 : cam.cx; },
+  /* a camera with a principal point and distortion: FL.camera(o) plus cx, k1, k2 */
+  camera: function (o) { var c = FL.camera(o); c.cx = o.cx === undefined ? c.W / 2 : o.cx; c.k1 = o.k1 || 0; c.k2 = o.k2 || 0; return c; },
+  /* the same camera moved (keeps cx, k1, k2, which FL.moved would drop) */
+  moved: function (cam, dx, dz, da) { var c = FL.moved(cam, dx, dz, da); c.cx = cam.cx; c.k1 = cam.k1; c.k2 = cam.k2; return c; },
+  project: function (cam, px, pz) {
+    var c = FL.toCam(cam, px, pz), x = c.xc / c.zc;
+    return { u: FL.lens.cx(cam) + cam.f * FL.lens.distort(x, cam.k1, cam.k2), x: x, zc: c.zc, xc: c.xc };
+  },
+  /* unit ray through pixel coordinate u; also returns the undistorted slope x */
+  ray: function (cam, u) {
+    var A = FL.camAxes(cam), x = FL.lens.undistort((u - FL.lens.cx(cam)) / cam.f, cam.k1, cam.k2), l = Mth.sqrt(x * x + 1);
+    return { ox: cam.x, oz: cam.z, dx: (x * A.rx + A.fx) / l, dz: (x * A.rz + A.fz) / l, k: 1 / l, x: x };
+  }
+};
+
+/* ── exact ray casting ── returns {hit, t, x, z, id, nx, nz}; (nx, nz) is the outward normal of the face that was hit */
+function hitShapeExact(sh, ox, oz, dx, dz) {
+  if (sh.type === 'box') {
+    var c = Mth.cos(sh.a), s = Mth.sin(sh.a), qx = ox - sh.x, qz = oz - sh.z;
+    var lo = [c * qx + s * qz, -s * qx + c * qz], ld = [c * dx + s * dz, -s * dx + c * dz], hh = [sh.hx, sh.hz];
+    var t0 = -INF, t1 = INF, ax = -1, sg = 0;
+    for (var k = 0; k < 2; k++) {
+      if (Mth.abs(ld[k]) < 1e-15) { if (Mth.abs(lo[k]) > hh[k]) return null; continue; }
+      var ta = (-hh[k] - lo[k]) / ld[k], tb = (hh[k] - lo[k]) / ld[k], sgn = -1;
+      if (ta > tb) { var tt = ta; ta = tb; tb = tt; sgn = 1; }
+      if (ta > t0) { t0 = ta; ax = k; sg = sgn; }
+      if (tb < t1) t1 = tb;
+    }
+    if (t0 > t1 || t0 <= 1e-9 || ax < 0) return null;            // miss, or the ray starts inside the box
+    var lnx = ax === 0 ? sg : 0, lnz = ax === 1 ? sg : 0;
+    return { t: t0, nx: c * lnx - s * lnz, nz: s * lnx + c * lnz };
+  }
+  if (sh.type === 'circle') {
+    var px = ox - sh.x, pz = oz - sh.z, b = px * dx + pz * dz, cc = px * px + pz * pz - sh.r * sh.r, aa = dx * dx + dz * dz;
+    var disc = b * b - aa * cc;
+    if (disc < 0) return null;
+    var t = (-b - Mth.sqrt(disc)) / aa;
+    if (t <= 1e-9) return null;
+    return { t: t, nx: (px + t * dx) / sh.r, nz: (pz + t * dz) / sh.r };
+  }
+  var one = { shapes: [sh], stepScale: 0.6, far: 60 }, h = FL.raycast(one, ox, oz, dx, dz, 60);   // blob: sphere tracing
+  if (!h.hit) return null;
+  var n = FL.normal(one, h.x, h.z);
+  return { t: h.t, nx: n.x, nz: n.z };
+}
+FL.rayHit = function (scene, ox, oz, dx, dz, tmax) {
+  tmax = tmax || scene.far || 30;
+  var best = null, id = -1;
+  for (var i = 0; i < scene.shapes.length; i++) {
+    var h = hitShapeExact(scene.shapes[i], ox, oz, dx, dz);
+    if (h && h.t < tmax && (!best || h.t < best.t)) { best = h; id = i; }
+  }
+  if (!best) return { hit: false, t: tmax, x: ox + dx * tmax, z: oz + dz * tmax, id: -1, nx: 0, nz: 0 };
+  return { hit: true, t: best.t, x: ox + dx * best.t, z: oz + dz * best.t, id: id, nx: best.nx, nz: best.nz };
+};
+
+/* albedo with one extra pattern: sh.checker = square size (m) paints alternating squares along the box's long (local x) side,
+ * colours sh.col and sh.col2 (a calibration board).  Every other shape gets FL.albedo. */
+FL.albedoX = function (sh, x, z) {
+  if (sh.checker) {
+    var c = Mth.cos(sh.a), s = Mth.sin(sh.a), lx = c * (x - sh.x) + s * (z - sh.z);
+    var k = Mth.floor((lx + sh.hx) / sh.checker + 1e-9);
+    return (k % 2 === 0) ? sh.col : (sh.col2 || [0.08, 0.08, 0.09]);
+  }
+  var m = 1;                                               // identical to FL.albedo, kept local for speed
+  if (sh.stripes) m = 0.74 + 0.26 * Mth.sin(sh.stripes * Mth.atan2(z - sh.z, x - sh.x) + sh.sp);
+  return [sh.col[0] * m, sh.col[1] * m, sh.col[2] * m];
+};
+/* Lambert shading of an exact hit (same lighting as FL.shade), plus per-shape gloss sh.spec (shrink-wrap, polished paint) */
+FL.shadeHit = function (scene, h, ray, opts) {
+  opts = opts || {};
+  var sh = scene.shapes[h.id], a = FL.albedoX(sh, h.x, h.z);
+  if (opts.flat) return a;
+  var L = scene.light, ll = Mth.sqrt(L[0] * L[0] + L[1] * L[1]), lx = L[0] / ll, lz = L[1] / ll;
+  var amb = scene.amb === undefined ? 0.3 : scene.amb, I = amb + (1 - amb) * Mth.max(0, h.nx * lx + h.nz * lz);
+  var out = [a[0] * I, a[1] * I, a[2] * I], ks = sh.spec || 0;
+  if (ks > 0) {
+    var hx = lx - ray.dx, hz = lz - ray.dz, hl = Mth.sqrt(hx * hx + hz * hz) || 1;
+    var sp = ks * Mth.pow(Mth.max(0, h.nx * hx / hl + h.nz * hz / hl), 24);
+    out[0] += sp; out[1] += sp; out[2] += sp;
+  }
+  return out;
+};
+/* Exact, lens-aware render of a 1D image.  opts: ss (sub-rays per pixel, default 1), far, flat.
+ * Returns {W, r, g, b, depth (zc of the centre ray's hit, 0 = miss), id (-1 = miss), nx, nz (face normal), hx, hz}.
+ * Geometry (id, depth, normal, hit point) is always that of the ray through the pixel centre. */
+FL.renderCam = function (scene, cam, opts) {
+  opts = opts || {};
+  var W = cam.W, ss = Mth.max(1, opts.ss || 1), far = opts.far || scene.far || 30, A = FL.camAxes(cam), bg = scene.bg;
+  var out = { W: W, r: new Float32Array(W), g: new Float32Array(W), b: new Float32Array(W), depth: new Float32Array(W),
+              id: new Int16Array(W), nx: new Float32Array(W), nz: new Float32Array(W), hx: new Float32Array(W), hz: new Float32Array(W) };
+  for (var i = 0; i < W; i++) {
+    var r = 0, g = 0, b = 0, k, ray, h, c;
+    for (k = 0; k < ss; k++) {
+      ray = FL.lens.ray(cam, ss === 1 ? i + 0.5 : i + (k + 0.5) / ss);
+      h = FL.rayHit(scene, ray.ox, ray.oz, ray.dx, ray.dz, far);
+      c = h.hit ? FL.shadeHit(scene, h, ray, opts) : bg;
+      r += c[0]; g += c[1]; b += c[2];
+    }
+    out.r[i] = Mth.min(1, r / ss); out.g[i] = Mth.min(1, g / ss); out.b[i] = Mth.min(1, b / ss);
+    if (ss !== 1) { ray = FL.lens.ray(cam, i + 0.5); h = FL.rayHit(scene, ray.ox, ray.oz, ray.dx, ray.dz, far); }
+    out.id[i] = h.id;
+    if (h.hit) {
+      out.depth[i] = (h.x - cam.x) * A.fx + (h.z - cam.z) * A.fz;
+      out.nx[i] = h.nx; out.nz[i] = h.nz; out.hx[i] = h.x; out.hz[i] = h.z;
+    }
+  }
+  return out;
+};
+/* pixel runs of one shape in a render: [{i0, i1}] with i1 exclusive (pixel i covers u in [i, i+1]) */
+FL.runs = function (img, id, test) {
+  var out = [], i0 = -1;
+  for (var i = 0; i <= img.W; i++) {
+    var on = i < img.W && img.id[i] === id && (!test || test(img, i));
+    if (on && i0 < 0) i0 = i;
+    if (!on && i0 >= 0) { out.push({ i0: i0, i1: i }); i0 = -1; }
+  }
+  return out;
+};
+/* number of pixels whose colour differs (any channel by more than tol) between two renders */
+FL.diffCount = function (A, B, tol) {
+  tol = tol === undefined ? 1e-6 : tol;
+  var n = 0;
+  for (var i = 0; i < A.W; i++) if (Mth.abs(A.r[i] - B.r[i]) > tol || Mth.abs(A.g[i] - B.g[i]) > tol || Mth.abs(A.b[i] - B.b[i]) > tol) n++;
+  return n;
+};
+
+/* ── the warehouse ──
+ * Metres, top-down: x to the east (right), z to the north (up).  One corner of the 60 m × 40 m building:
+ *   walls:     west x = −9 (with the roll-up dock door, a gap at z 4…8), east x = 9, south z = −3, north z = 19.5 (blank paint);
+ *   racks:     four shelf rows, 1 m deep, from z = 2 to z = 14, centred on x = −6, −2, 2, 6.  The MAIN AISLE runs between
+ *              the rows at x = ±2: x in [−1.5, 1.5], 3 m wide.  The robot drives up its centre line x = 0, facing north (+z).
+ *              The two main rows hold real loads (cartons, totes, a shrink-wrapped pallet, a black carton) in bays 4 m long
+ *              between blue uprights at z = 2, 6, 10, 14; the outer rows (x = ±6) are simplified to one textured block per bay.
+ *   cross-aisle z in [14, 19.5]; a square concrete PILLAR 0.5 m wide, centred (1.0, 16.5), front face at z = 16.25;
+ *   the charging DOCK against the south wall, centred (−3.0, −2.8), its face (with a 0.30 m marker) at z = −2.6.
+ * Each shape carries name and mat ('card', 'tote', 'wrap', 'black', 'steel', 'paint', 'concrete', 'dock', 'person', 'forklift').
+ * Options: parcels [{x, z, w, d, a, col, name}] (free-standing cartons, x/z = centre), person {x, z}, forklift {x, z, a},
+ *          noRacks (walls, pillar and dock only), seed (layout of the loads; default 7). */
+var WH = {
+  BOUNDS: [-9, 9, -3, 19.5],
+  AISLE: { x0: -1.5, x1: 1.5, z0: 2, z1: 14 },
+  ROW_X: [-6, -2, 2, 6], ROW_DEPTH: 1, ROW_Z: [2, 14], BAY: 4,
+  PILLAR: { x: 1.0, z: 16.5, half: 0.25 },
+  DOCK: { x: -3.0, z: -2.8, face: -2.6, marker: 0.30 },
+  COL: { card: [0.72, 0.53, 0.33], card2: [0.80, 0.62, 0.40], card3: [0.62, 0.45, 0.28], tote: [0.20, 0.42, 0.78], white: [0.88, 0.88, 0.85],
+         wrap: [0.78, 0.84, 0.86], black: [0.10, 0.10, 0.11], steel: [0.16, 0.30, 0.62], beam: [0.93, 0.48, 0.12], wall: [0.86, 0.86, 0.84],
+         concrete: [0.66, 0.66, 0.64], safety: [0.95, 0.78, 0.10], dock: [0.10, 0.62, 0.36], person: [0.95, 0.55, 0.10], forklift: [0.96, 0.76, 0.12] }
+};
+WH.tag = function (sh, mat, extra) { sh.mat = mat; if (extra) for (var k in extra) sh[k] = extra[k]; return sh; };
+/* a cardboard carton: w = width across (local x), d = depth (local z), centre (x, z), rotated by o.a */
+WH.parcel = function (x, z, w, d, o) {
+  o = o || {};
+  return WH.tag(FL.box(x, z, w / 2, d / 2, o.col || WH.COL.card, { a: o.a || 0, stripes: o.stripes === undefined ? 3 : o.stripes, sp: o.sp || 0.4, name: o.name || 'parcel' }), o.mat || 'card');
+};
+/* the loads of one main-row bay, on the aisle side `side` (−1 = west row, face at x = −1.5; +1 = east row, face at x = +1.5) */
+function whBay(shapes, side, z0, z1, rng, bayNo) {
+  var z = z0 + 0.06, kinds = ['card', 'card2', 'tote', 'card3', 'white', 'card'];
+  while (z < z1 - 0.3) {
+    var len = 0.35 + 0.5 * rng(), gap = 0.03 + 0.07 * rng();
+    if (z + len > z1 - 0.06) len = z1 - 0.06 - z;
+    if (len < 0.25) break;
+    var depth = 0.45 + 0.45 * rng(), back = 0.06 * rng(), kind = kinds[Mth.floor(rng() * kinds.length)];
+    var mat = kind === 'tote' ? 'tote' : 'card', col = WH.COL[kind], spec = 0;
+    if (bayNo === 2 && side > 0 && z > z0 + 1.0 && z < z0 + 2.2) { kind = 'wrap'; mat = 'wrap'; col = WH.COL.wrap; spec = 0.55; len = Mth.min(1.2, z1 - 0.06 - z); depth = 0.95; back = 0; }
+    if (bayNo === 1 && side < 0 && z > z0 + 2.0 && z < z0 + 2.8) { mat = 'black'; col = WH.COL.black; }
+    var cx = side * (1.5 + back + depth / 2), cz = z + len / 2;
+    var sh = FL.box(cx, cz, depth / 2, len / 2, col, { stripes: mat === 'wrap' || mat === 'black' ? 0 : 2 + Mth.floor(3 * rng()), sp: 6 * rng(), name: mat === 'wrap' ? 'shrink-wrapped pallet' : mat === 'tote' ? 'tote' : 'carton' });
+    WH.tag(sh, mat, spec ? { spec: spec } : null);
+    shapes.push(sh);
+    z += len + gap;
+  }
+}
+WH.scene = function (o) {
+  o = o || {};
+  var s = [], C = WH.COL, rng = FL.rng(o.seed || 7), i, k;
+  s.push(WH.tag(FL.box(0, 19.65, 9.3, 0.15, C.wall, { name: 'north wall' }), 'paint'));
+  s.push(WH.tag(FL.box(0, -3.15, 9.3, 0.15, C.wall, { name: 'south wall' }), 'paint'));
+  s.push(WH.tag(FL.box(9.15, 8.25, 0.15, 11.4, C.wall, { name: 'east wall' }), 'paint'));
+  s.push(WH.tag(FL.box(-9.15, 0.5, 0.15, 3.5, C.wall, { name: 'west wall (south of the door)' }), 'paint'));
+  s.push(WH.tag(FL.box(-9.15, 13.75, 0.15, 5.75, C.wall, { name: 'west wall (north of the door)' }), 'paint'));
+  if (!o.noRacks) {
+    for (k = 0; k < 4; k++) {                                  // blue uprights at the aisle faces of the two main rows
+      var zu = WH.ROW_Z[0] + k * WH.BAY;
+      s.push(WH.tag(FL.box(-1.56, zu, 0.06, 0.06, C.steel, { name: 'upright' }), 'steel'));
+      s.push(WH.tag(FL.box(1.56, zu, 0.06, 0.06, C.steel, { name: 'upright' }), 'steel'));
+    }
+    for (k = 0; k < 3; k++) {
+      var z0 = WH.ROW_Z[0] + k * WH.BAY + 0.06, z1 = WH.ROW_Z[0] + (k + 1) * WH.BAY - 0.06;
+      whBay(s, -1, z0, z1, rng, k);
+      whBay(s, 1, z0, z1, rng, k);
+      for (i = -1; i <= 1; i += 2)                              // outer rows: one textured block per bay
+        s.push(WH.tag(FL.box(i * 6, (z0 + z1) / 2, 0.5, (z1 - z0) / 2, [C.card, C.card2, C.card3][k], { stripes: 9, sp: k, name: 'outer rack' }), 'card'));
+    }
+  }
+  s.push(WH.tag(FL.box(WH.PILLAR.x, WH.PILLAR.z, WH.PILLAR.half, WH.PILLAR.half, C.concrete, { stripes: 8, name: 'pillar' }), 'concrete'));
+  s.push(WH.tag(FL.box(WH.DOCK.x, WH.DOCK.z, 0.4, 0.2, C.dock, { name: 'charging dock' }), 'dock'));
+  (o.parcels || []).forEach(function (p) { s.push(WH.parcel(p.x, p.z, p.w, p.d === undefined ? p.w : p.d, p)); });
+  if (o.person) s.push(WH.tag(FL.circle(o.person.x, o.person.z, 0.25, C.person, { name: 'person' }), 'person'));
+  if (o.forklift) s.push(WH.tag(FL.box(o.forklift.x, o.forklift.z, 0.55, 1.2, C.forklift, { a: o.forklift.a || 0, stripes: 2, name: 'forklift' }), 'forklift'));
+  return { name: 'warehouse', shapes: s, light: [0.35, -0.9], amb: 0.42, bg: [0.93, 0.94, 0.96], far: 40, stepScale: 0.8,
+           layout: { bounds: WH.BOUNDS, aisle: WH.AISLE, pillar: WH.PILLAR, dock: WH.DOCK } };
+};
+/* the index of the first shape with this name (e.g. 'pillar'), or −1 */
+WH.find = function (scene, name) { for (var i = 0; i < scene.shapes.length; i++) if (scene.shapes[i].name === name) return i; return -1; };
+FL.warehouse = WH;
+FL.scenes.warehouse = function (o) { return WH.scene(o); };
+
+/* ── the robot ── pose {x, z, a}: the centre of its 0.6 m × 0.7 m footprint and its heading.
+ * front(pose, o):  the wide-angle front camera at the front edge, centre line (defaults f 640 px, W 1280 px: a 90° view).
+ * stereo(pose, o): {L, R}, the stereo pair at the front edge, baseline b = 0.12 m, f = 700 px, W = 1280 px.
+ * camPose(cam):    the robot pose whose front camera is `cam` (handy when a lesson places the camera first). */
+FL.robot = {
+  W: 0.6, L: 0.7, FRONT: 0.35, STEREO_B: 0.12,
+  front: function (pose, o) {
+    o = o || {};
+    var c = Mth.cos(pose.a), s = Mth.sin(pose.a), F = FL.robot.FRONT;
+    return FL.lens.camera({ x: pose.x + F * c, z: pose.z + F * s, a: pose.a, f: o.f || 640, W: o.W || 1280, cx: o.cx, k1: o.k1, k2: o.k2 });
+  },
+  stereo: function (pose, o) {
+    o = o || {};
+    var c = Mth.cos(pose.a), s = Mth.sin(pose.a), F = FL.robot.FRONT, hb = (o.b || FL.robot.STEREO_B) / 2;
+    var rx = s, rz = -c;                                   // the robot's right-hand direction
+    var mk = function (side) { return FL.lens.camera({ x: pose.x + F * c + side * hb * rx, z: pose.z + F * s + side * hb * rz, a: pose.a, f: o.f || 700, W: o.W || 1280 }); };
+    return { L: mk(-1), R: mk(1), b: 2 * hb };
+  },
+  camPose: function (cam) { return { x: cam.x - FL.robot.FRONT * Mth.cos(cam.a), z: cam.z - FL.robot.FRONT * Mth.sin(cam.a), a: cam.a }; }
+};
+/* draw the robot from above: body, a heading notch, and its camera(s) as small dots.  o: color, cams [camera...], ghost (dashed outline) */
+D.robot = function (ctx, v, pose, o) {
+  o = o || {};
+  var c = Mth.cos(pose.a), s = Mth.sin(pose.a), hw = FL.robot.W / 2, hl = FL.robot.L / 2, col = o.color || FL.C.ink;
+  var pts = [[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]].map(function (p) {   // (forward, left) → world
+    return [v.X(pose.x + p[0] * c - p[1] * s), v.Y(pose.z + p[0] * s + p[1] * c)];
+  });
+  ctx.save();
+  ctx.beginPath(); ctx.moveTo(pts[0][0], pts[0][1]); for (var i = 1; i < 4; i++) ctx.lineTo(pts[i][0], pts[i][1]); ctx.closePath();
+  if (o.ghost) { ctx.setLineDash([4, 3]); ctx.strokeStyle = col; ctx.lineWidth = 1.2; ctx.stroke(); }
+  else { ctx.fillStyle = o.fill || 'rgba(31,36,48,0.14)'; ctx.fill(); ctx.strokeStyle = col; ctx.lineWidth = 1.5; ctx.stroke(); }
+  ctx.restore();
+  var tip = [pose.x + (hl - 0.05) * c, pose.z + (hl - 0.05) * s], back = [pose.x - 0.12 * c, pose.z - 0.12 * s];
+  D.line(ctx, v.X(back[0]), v.Y(back[1]), v.X(tip[0]), v.Y(tip[1]), col, 1.5);
+  (o.cams || []).forEach(function (cam) { D.dot(ctx, v.X(cam.x), v.Y(cam.z), 2.5, o.camColor || FL.C.blue); });
+};
+
+/* exact outline of a shape as n points (boxes: walked along the 4 sides; circles: evenly in angle; blobs: FL.boundary) */
+FL.outline = function (sh, n) {
+  n = n || 120;
+  var pts = [], i;
+  if (sh.type === 'box') {
+    var c = Mth.cos(sh.a), s = Mth.sin(sh.a), P = 4 * (sh.hx + sh.hz);
+    for (i = 0; i < n; i++) {
+      var d = P * i / n, lx, lz;
+      if (d < 2 * sh.hx) { lx = -sh.hx + d; lz = -sh.hz; }
+      else if ((d -= 2 * sh.hx) < 2 * sh.hz) { lx = sh.hx; lz = -sh.hz + d; }
+      else if ((d -= 2 * sh.hz) < 2 * sh.hx) { lx = sh.hx - d; lz = sh.hz; }
+      else { d -= 2 * sh.hx; lx = -sh.hx; lz = sh.hz - d; }
+      pts.push({ x: sh.x + c * lx - s * lz, z: sh.z + s * lx + c * lz });
+    }
+    return pts;
+  }
+  if (sh.type === 'circle') { for (i = 0; i < n; i++) { var t = 2 * Mth.PI * i / n; pts.push({ x: sh.x + sh.r * Mth.cos(t), z: sh.z + sh.r * Mth.sin(t) }); } return pts; }
+  return FL.boundary(sh, n);
+};
+/* like D.scene (soft fill + a textured outline), but with exact outlines: much faster for box/circle scenes such as the
+ * warehouse.  o: fillAlpha, lineWidth, n (outline points per shape, default 120), skip (function(sh, i) → true to omit) */
+D.sceneX = function (ctx, scene, v, o) {
+  o = o || {};
+  for (var si = 0; si < scene.shapes.length; si++) {
+    var sh = scene.shapes[si];
+    if (o.skip && o.skip(sh, si)) continue;
+    var pts = FL.outline(sh, o.n || 120), i;
+    ctx.save();
+    ctx.beginPath();
+    for (i = 0; i < pts.length; i++) { var X = v.X(pts[i].x), Y = v.Y(pts[i].z); if (i) ctx.lineTo(X, Y); else ctx.moveTo(X, Y); }
+    ctx.closePath(); ctx.fillStyle = rgb(sh.col, o.fillAlpha === undefined ? 0.22 : o.fillAlpha); ctx.fill();
+    ctx.lineWidth = o.lineWidth || 3.5;
+    for (i = 0; i < pts.length; i++) {
+      var p = pts[i], q = pts[(i + 1) % pts.length], col = FL.albedoX(sh, p.x, p.z);
+      ctx.strokeStyle = rgb(col); ctx.beginPath(); ctx.moveTo(v.X(p.x), v.Y(p.z)); ctx.lineTo(v.X(q.x), v.Y(q.z)); ctx.stroke();
+    }
+    ctx.restore();
+  }
+};
+
 root.FL = FL;
 if (typeof module !== 'undefined' && module.exports) module.exports = FL;
 })(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));
