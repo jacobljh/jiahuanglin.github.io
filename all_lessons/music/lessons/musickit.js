@@ -657,7 +657,7 @@
         var pv = parseVoice(v.notes, v), merged = mergeTies(pv.events), hold = v.hold || 0;
         merged.forEach(function (e) {
           if (e.rest || e.beat < skip - 1e-9) return;
-          var d = e.d, bt = e.beat;
+          var d = e.d, bt = e.beat, endN = e.beat + e.d;   // endN = 记谱上的结束拍（摇摆时也要映射，否则会和下一个音重叠）
           if (hold) {
             var endHold = origin + (Math.floor((e.beat - origin) / hold + 1e-9) + 1) * hold;
             if (endHold - e.beat > d) d = endHold - e.beat;
@@ -668,10 +668,10 @@
             if (Math.abs(sv - 0.5) > 1e-9) {
               var smap = function (x) { var w0 = Math.floor(x + 1e-9); return w0 + swingPos(x - w0, sv); };
               var nb = smap(e.beat), ne = smap(e.beat + d);
-              bt = nb; d = Math.max(0.02, ne - nb);
+              bt = nb; d = Math.max(0.02, ne - nb); endN = smap(e.beat + e.d);
             }
           }
-          evs.push({ beat: bt, d: d, dNotated: e.d, midi: e.midi, vel: e.vel, gate: e.gate, letter: e.letter, acc: e.acc, oct: e.oct, hz: e.hz, token: e.token, chord: e.chord });
+          evs.push({ beat: bt, d: d, dNotated: e.d, endNotated: endN, midi: e.midi, vel: e.vel, gate: e.gate, letter: e.letter, acc: e.acc, oct: e.oct, hz: e.hz, token: e.token, chord: e.chord });
           endSec = Math.max(endSec, T(bt + d));
         });
       }
@@ -695,7 +695,7 @@
         var late = lateAt(e.beat);
         var t0 = Math.max(0, T(e.beat) + late), t1 = Math.max(t0, T(e.beat + e.d) + late);
         var evHz = e.drum ? null : (e.hz != null ? e.hz : tunedHz(e.midi, piece.tuning));
-        all.push({ voice: vi, t0: t0, t1: e.dNotated != null ? T(e.beat + e.dNotated) + late : t1, beat: e.beat, d: e.dNotated != null ? e.dNotated : e.d, midi: e.midi, hz: evHz, vel: e.vel, drum: e.drum, letter: e.letter, acc: e.acc, oct: e.oct, token: e.token });
+        all.push({ voice: vi, t0: t0, t1: e.endNotated != null ? T(e.endNotated) + late : t1, beat: e.beat, d: e.dNotated != null ? e.dNotated : e.d, midi: e.midi, hz: evHz, vel: e.vel, drum: e.drum, letter: e.letter, acc: e.acc, oct: e.oct, token: e.token });
         if (skipV) return;
         var i0 = Math.round(t0 * sr), buf;
         if (e.drum) {

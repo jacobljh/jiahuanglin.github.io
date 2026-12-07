@@ -22,6 +22,8 @@
   var isWeChat = /MicroMessenger/i.test(ua);
   var isAndroid = /Android/i.test(ua);
   var canWav = (function () { try { var a = document.createElement('audio'); return !!(a.canPlayType && a.canPlayType('audio/wav')); } catch (e) { return false; } })();
+  /* 能不能走"WAV Blob → <audio>"这条路（没有 Audio / Blob / createObjectURL 的环境——很老的浏览器、无头测试桩——只画图、不发声） */
+  var canPlay = typeof Audio === 'function' && typeof Blob === 'function' && typeof URL !== 'undefined' && !!URL.createObjectURL;
 
   function el(tag, cls, html) { var e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
   function fmtTime(s) { s = Math.max(0, s); var m = Math.floor(s / 60), r = Math.floor(s % 60); return m + ':' + (r < 10 ? '0' : '') + r; }
@@ -145,13 +147,14 @@
     setState(pl, 'idle');
   }
   function publish(pl, samples) {
+    if (!canPlay) { pl.url = null; return; }
     var wav = MK.encodeWav(samples, pl.r.sr);
     var blob = new Blob([wav], { type: 'audio/wav' });
     var old = pl.url;
     pl.url = URL.createObjectURL(blob);
     if (old) setTimeout(function () { try { URL.revokeObjectURL(old); } catch (e) { } }, 4000);
   }
-  function ensure(pl) { if (!pl.url) renderPlayer(pl); }
+  function ensure(pl) { if (canPlay ? !pl.url : !pl.r) renderPlayer(pl); }
 
   /* ───────────── 钢琴卷帘 ───────────── */
   var VOICE_COLORS = ['#60a5fa', '#fbbf24', '#34d399', '#f472b6', '#a78bfa', '#fb923c', '#22d3ee'];
@@ -399,6 +402,7 @@
     pl.btn.addEventListener('click', function () { onPlayClick(pl); });
     pl.stopBtn.addEventListener('click', function () { if (T.cur === pl) { stopCurrent(); } });
     pl.canvas.addEventListener('click', function (ev) {
+      if (!canPlay) { onPlayClick(pl); return; }
       ensure(pl);
       var rect = pl.canvas.getBoundingClientRect(), u = (ev.clientX - rect.left - pl.pad.l) / pl.pad.w;
       var t = Math.max(0, Math.min(1, u)) * pl.geom.dur;
@@ -410,6 +414,7 @@
   }
 
   function onPlayClick(pl) {
+    if (!canPlay) { ensure(pl); drawRoll(pl, -1); say(pl, '这个浏览器不能播放合成的 WAV 音频（缺少 Audio / Blob）。卷帘图仍然有效；请换用较新的浏览器收听。', true); return; }
     var a = audioEl();
     if (T.cur === pl && !a.paused && !a.ended) { a.pause(); return; }
     ensure(pl);
@@ -478,10 +483,15 @@
   function clip(piece, opts) {
     opts = opts || {};
     if (!piece.id) piece.id = 'clip-' + (++clipSeq);
-    var a = audioEl();
     var pl = { piece: piece, speed: opts.tempoScale || 1, mask: [], clip: true, state: 'idle', root: null };
     var r = MK.render(piece, { tempoScale: pl.speed, room: opts.room });
     pl.r = r;
+    if (!canPlay) {                        // 不能发声：照样返回事件与时长（小部件可以只画图），并立刻告诉调用者"已结束"
+      if (opts.onState) opts.onState('idle');
+      if (opts.onEnd) opts.onEnd();
+      return { events: r.events, duration: r.duration, timeOf: r.timeOf, stop: function () { }, silent: true };
+    }
+    var a = audioEl();
     publish(pl, r.samples);
     if (lastClipUrl) { var stale = lastClipUrl; setTimeout(function () { try { URL.revokeObjectURL(stale); } catch (e) { } }, 4000); }
     lastClipUrl = pl.url;
@@ -527,12 +537,13 @@
       '<div class="controls"><button type="button" class="primary sc-a">▶ 测试 1：试听样本通道</button><button type="button" class="sc-w">▶ 测试 2：实时发声通道</button></div>' +
       '<div class="kpi-grid"><div class="kpi"><div class="k">设备</div><div class="v sc-dev">—</div></div><div class="kpi"><div class="k">试听通道</div><div class="v sc-ra">未测试</div></div><div class="kpi"><div class="k">实时通道</div><div class="v sc-rw">未测试</div></div></div>' +
       '<div class="hint sc-tip"></div>';
+    var q = function (sel) { return root.querySelector(sel) || { textContent: '', addEventListener: function () { } }; };   // 容错：外壳没建出来时不至于整页脚本中断
     var dev = isIOS ? 'iPhone/iPad' : isAndroid ? 'Android' : /Mac/.test(ua) ? 'Mac' : /Windows/.test(ua) ? 'Windows' : '电脑/其他';
     if (isWeChat) dev += ' · 微信';
-    root.querySelector('.sc-dev').textContent = dev;
-    var ra = root.querySelector('.sc-ra'), rw = root.querySelector('.sc-rw'), tip = root.querySelector('.sc-tip');
+    q('.sc-dev').textContent = dev;
+    var ra = q('.sc-ra'), rw = q('.sc-rw'), tip = q('.sc-tip');
     tip.textContent = isIOS ? 'iPhone 小提示：如果测试 1 有声、测试 2 没有声，几乎可以肯定是机身侧面的静音拨片——拨到响铃一侧即可。' : '如果两个都"在播放"但没有声音，请检查系统音量、耳机/蓝牙输出，以及浏览器标签页是否被静音。';
-    root.querySelector('.sc-a').addEventListener('click', function () {
+    q('.sc-a').addEventListener('click', function () {
       ra.textContent = '请求播放…';
       clip(JSON.parse(JSON.stringify(CHIME)), {
         onState: function (s) { if (s === 'playing') ra.textContent = '已在播放 ✓'; },
@@ -540,7 +551,7 @@
       });
       setTimeout(function () { if (/请求播放/.test(ra.textContent)) ra.textContent = '没有开始 ✗'; }, 2500);
     });
-    root.querySelector('.sc-w').addEventListener('click', function () {
+    q('.sc-w').addEventListener('click', function () {
       var ctx = audioContext();
       if (!ctx) { rw.textContent = '浏览器不支持 ✗'; return; }
       var t0 = ctx.currentTime + 0.05;
@@ -561,7 +572,7 @@
     if (pending.length) setTimeout(drainPending, 600);
   }
 
-  window.MusicPlayer = { mountAll: mountAll, mount: mount, clip: clip, audioContext: audioContext, mountCheck: mountCheck, transport: T, env: { isIOS: isIOS, isWeChat: isWeChat, isAndroid: isAndroid, canWav: canWav } };
+  window.MusicPlayer = { mountAll: mountAll, mount: mount, clip: clip, audioContext: audioContext, mountCheck: mountCheck, transport: T, env: { isIOS: isIOS, isWeChat: isWeChat, isAndroid: isAndroid, canWav: canWav, canPlay: canPlay } };
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', function () { mountAll(); });
   else mountAll();
 })();

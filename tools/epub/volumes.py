@@ -415,33 +415,33 @@ VOLUMES: list[Volume] = [
         [_p("travel", "旅行的逻辑")],
     ),
     Volume(
-        "finance-1-markets",
-        "金融 I：市场与交易",
+        "finance-1-value",
+        "金融 I：折现、证据与价值",
         "zh-CN",
         "金融",
-        "市场如何定价，以及一个交易者在这套定价机制里究竟在做什么。",
-        [_p("markets", "市场的逻辑"), _p("trader", "交易的手艺")],
-        series="金融",
+        "三张表怎样互相锁死，一份对未来现金的索取权怎样折回今天，以及一家公司值一个区间而不是一个数。",
+        [_p("finance", "金融的逻辑（第 00–36 课）", only=r"^([0-2]\d|3[0-6])_")],
+        series="金融的逻辑",
         series_index=1,
     ),
     Volume(
-        "finance-2-statements",
-        "金融 II：财报与估值",
+        "finance-2-price",
+        "金融 II：价格怎样形成、被什么驱动",
         "zh-CN",
         "金融",
-        "三张表如何互相锁死，盈余质量从哪里泄漏，以及一家公司到底值多少钱。",
-        [_p("financials", "财报的逻辑"), _p("valuation", "估值的逻辑")],
-        series="金融",
+        "从订单簿、做市与套利，到流动性、杠杆、情绪与资金流：价值之外，那最后一笔成交是怎么来的。",
+        [_p("finance", "金融的逻辑（第 37–64 课）", only=r"^(3[7-9]|[45]\d|6[0-4])_")],
+        series="金融的逻辑",
         series_index=2,
     ),
     Volume(
-        "finance-3-investing",
-        "金融 III：投资的逻辑",
+        "finance-3-survival",
+        "金融 III：尺寸、生存与组合",
         "zh-CN",
         "金融",
-        "把前两卷的机制接到一个真实的问题上：长期地把钱配置到哪里去。",
-        [_p("investing", "投资的逻辑")],
-        series="金融",
+        "一个判断变成结果之前，还要经过仓位、成本、回撤与时间；再把同一台机器搬进没有护栏的市场。不是投资建议。",
+        [_p("finance", "金融的逻辑（第 65–84 课与附录 A1–A6）", only=r"^(6[5-9]|7\d|8[0-4]|A\d)_")],
+        series="金融的逻辑",
         series_index=3,
     ),
     Volume(
@@ -465,7 +465,7 @@ VOLUMES: list[Volume] = [
     ),
 ]
 
-# The eight competitive-sport volumes. Each pairs the track that explains why
+# The shared spine, then the eight competitive-sport volumes. Each pairs the track that explains why
 # the game is the way it is with the unlisted `*_play` companion that teaches
 # you to actually play it — theory and practice of one sport in one book.
 _SPORTS = [
@@ -479,7 +479,20 @@ _SPORTS = [
     ("f1", "F1", "F1 的逻辑", "从零开始开赛车"),
 ]
 
-for _i, (_track, _short, _theory, _play) in enumerate(_SPORTS, start=1):
+VOLUMES.append(
+    Volume(
+        "sports-logic",
+        "运动的逻辑",
+        "zh-CN",
+        "运动",
+        "九项运动共用的那条推理线：规则制造稀缺、泊松与爆冷、给状态定价、期望值革命、运气与实力、保守偏差、套利会消失、工资帽与动力链。先读这一卷，再读各项运动。",
+        [_p("sports_logic", "运动的逻辑")],
+        series="竞技的逻辑",
+        series_index=1,
+    )
+)
+
+for _i, (_track, _short, _theory, _play) in enumerate(_SPORTS, start=2):
     VOLUMES.append(
         Volume(
             f"sport-{_track.replace('_', '-')}",

@@ -82,6 +82,15 @@ def mark_wide_tables(source: str, min_cols: int = 6) -> str:
     return _TABLE.sub(repl, source)
 
 
+def open_details(source: str) -> str:
+    """E-readers cannot click a <details> open, and some hide its body. Self-check answers and "show the logic"
+    boxes live in <details>, so flatten each into a plain block: the summary becomes a bold lead line."""
+    source = re.sub(r"<details\b[^>]*>", '<div class="details">', source, flags=re.I)
+    source = re.sub(r"</details\s*>", "</div>", source, flags=re.I)
+    source = re.sub(r"<summary\b[^>]*>", '<p class="summary"><strong>', source, flags=re.I)
+    return re.sub(r"</summary\s*>", "</strong></p>", source, flags=re.I)
+
+
 def strip_control_labels(source: str) -> str:
     def repl(m: re.Match[str]) -> str:
         block = m.group(0)
@@ -573,6 +582,7 @@ def transform_lesson(
     parser = LessonTransformer(widgets, link_map, path.parent, keep_lang)
     source = strip_control_labels(path.read_text(encoding="utf-8"))
     source = mark_wide_tables(source)
+    source = open_details(source)
     parser.feed(escape_stray_lt(source))
     parser.close()
     title = parser.title

@@ -187,8 +187,9 @@ function compareEvents(A, B, opt) {
   const f = (list) => {
     let l = list.map(e => ({ beat: e.beat, d: e.d, midis: e.midis.map(m => m + (list === B ? (opt.transposeB || 0) : 0)).sort((a, b) => a - b) }));
     if (opt.ignoreRests) l = l.filter(e => e.midis.length);
-    if (opt.from != null) l = l.filter(e => e.beat >= opt.from - 1e-9);
-    if (opt.to != null) l = l.filter(e => e.beat < opt.to - 1e-9);
+    const from = list === B && opt.fromB !== undefined ? opt.fromB : opt.from, to = list === B && opt.toB !== undefined ? opt.toB : opt.to;   // fromB/toB：证人只是一个片段时，证人一侧用自己的拍号范围（null = 不截）
+    if (from != null) l = l.filter(e => e.beat >= from - 1e-9);
+    if (to != null) l = l.filter(e => e.beat < to - 1e-9);
     return l;
   };
   let a = f(A), b = f(B);

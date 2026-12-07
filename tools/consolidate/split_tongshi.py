@@ -24,14 +24,14 @@ PATHS = [
   '许多人怎样共同生活：稀缺（经济）→ 强制的理由（政治）→ 统治怎样组织与失败（政体）→ 规则（法律）→ 把这一切用到今天的世界（世界的逻辑），最后以检验一位思想者作结。',
   ['economics', 'politics', 'regimes', 'law', 'world_regions', 'liu-zhongjing']),
  ('money', '💹', '通识 F · 钱',
-  '怎样给一份对未来的索取权定价：折现率 → 财报 → 价值区间 → 价格怎样形成 → 仓位与生存 → 时间与组合。五门课是同一门学科，下面按推荐顺序排列（各课主页有跨课阅读顺序）。',
-  ['valuation', 'financials', 'markets', 'trader', 'investing']),
+  '怎样给一份对未来的索取权定价：折现 → 财报 → 价值区间 → 价格怎样形成 → 价格的驱动 → 仓位与生存 → 时间与组合。原来的五门课已合并成一条 91 课的线（旧链接自动跳转）。',
+  ['finance']),
  ('craft', '🍳', '通识 G · 手艺与生活',
   '把知识变成手艺：做饭、一杯饮品、一杯酒，再到作曲、电影、旅行与身体训练。',
   ['cooking', 'beverages', 'drinks', 'music', 'film', 'travel', 'training']),
 ]
 SPORTS = ('sports', '🏟️', '运动 H · 竞技的逻辑',
-          ['soccer', 'hockey', 'basketball', 'baseball', 'american_football', 'tennis', 'golf', 'f1', 'snowboard'])
+          ['sports-logic', 'soccer', 'hockey', 'basketball', 'baseball', 'american_football', 'tennis', 'golf', 'f1', 'snowboard'])
 
 s = open(P, encoding='utf-8').read()
 arts = {m.group(1): m.group(0) for m in re.finditer(r'    <article class="series" id="([^"]+)".*?</article>\n', s, re.S)}

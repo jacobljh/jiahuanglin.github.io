@@ -1,0 +1,128 @@
+#!/usr/bin/env python3
+"""Builds tools/fin_qa/lessons.json, the plan of 《金融的逻辑》 (the 2026-12 merge of valuation, financials, markets,
+trader and investing), from the mapping in tools/nontech_audit/reports/money.md §7.2. Source refs resolve to files."""
+import json, os, re, glob
+T = {'v': 'valuation', 'f': 'financials', 'm': 'markets', 't': 'trader', 'i': 'investing'}
+def src(ref):
+    k, rest = ref[0], ref[1:]
+    num, _, note = rest.partition(' ')
+    hits = glob.glob(f'all_lessons/{T[k]}/lessons/{num}_*.html')
+    assert len(hits) == 1, ref
+    return {'file': hits[0][len('all_lessons/'):], 'note': note}
+PARTS = [
+ ('0', '导览', ''),
+ ('1', '第一部分 · 折现：时间与风险的价格', '折现'),
+ ('2', '第二部分 · 证据：读懂财报', '证据'),
+ ('3', '第三部分 · 价值区间：把生意折成一个区间', '价值区间'),
+ ('4', '第四部分 · 价格的形成', '价格的形成'),
+ ('5', '第五部分 · 价格的驱动与方法', '价格的驱动'),
+ ('6', '第六部分 · 尺寸与生存：坐进交易员的椅子', '尺寸与生存'),
+ ('7', '第七部分 · 时间与组合：长期持有者', '时间与组合'),
+ ('A', '附录 · 拆掉护栏：加密市场', '拆掉护栏'),
+]
+L = [  # (n, slug, title, part, [sources], new?)
+ ('00','orientation','好消息为什么跌：索取权、价值、价格与头寸','0',['m00','f00','v00','i00','t00'],0),
+ ('01','what_a_share_is','一股股票是什么：剩余索取权与清偿瀑布','1',['m13 §1','i01'],0),
+ ('02','time_value','时间价值与折现：明年的一块钱为什么不值今天的一块钱','1',['v01'],0),
+ ('03','risk_free_rate','r 的地板：无风险利率，名义与实际','1',['v02','m11 §1'],0),
+ ('04','bonds_ytm','债券与到期收益率：最纯粹的一串现金流','1',['v03'],0),
+ ('05','duration_convexity','久期与凸性：越远的现金流为什么越敏感','1',['v04','i07','m11 widget'],0),
+ ('06','yield_curve','收益率曲线：利率的期限结构与倒挂','1',['v05'],0),
+ ('07','credit_spreads','信用利差：会违约的债','1',[],1),
+ ('08','risk_premium_capm','风险溢价与 CAPM：为承担风险要多少补偿','1',['v06'],0),
+ ('09','wacc','WACC：一家公司的钱有多贵','1',['v07'],0),
+ ('10','filings','财报是一叠文件：年报、附注与分部','2',['f01'],0),
+ ('11','three_statements','三张表是一台机器','2',['f02'],0),
+ ('12','accruals_quality','应计与盈余质量','2',['f03'],0),
+ ('13','revenue_recognition','收入确认：钱什么时候算挣到','2',['f04'],0),
+ ('14','income_statement','利润表瀑布','2',['f05'],0),
+ ('15','taxes','税','2',['f06'],0),
+ ('16','balance_sheet','资产负债表','2',['f07'],0),
+ ('17','ma_consolidation','并购与合并报表','2',['f08'],0),
+ ('18','cash_flow','现金流量表、FCFF/FCFE 与所有者盈余','2',['f09','i01 owner earnings'],0),
+ ('19','roic_wacc','ROIC 对 WACC：增长什么时候创造价值','2',['f10'],0),
+ ('20','moats','护城河：高回报为什么没被竞争抹平','2',['f11','i05'],0),
+ ('21','capital_allocation','资本配置与回购','2',['f12','m10'],0),
+ ('22','dcf_assembly','组装 DCF：配对索取者、显式期与终值','3',['v08','v11 §1','i06','m13 §2'],0),
+ ('23','sensitivity_margin','敏感度与安全边际','3',['v09','i03','m13 §3'],0),
+ ('24','multiples','倍数是压缩的 DCF（含 PEG）','3',['v10','i06 §PEG'],0),
+ ('25','ev_bridge','完整的 EV 桥：从企业价值到每股价值','3',['v11'],0),
+ ('26','no_universal_method','没有万能读法：业务模型决定指标与估值尺','3',['f17','v12','i08'],0),
+ ('27','saas','订阅与 SaaS','3',['f18'],0),
+ ('28','banks','银行','3',['f19','v13 bank'],0),
+ ('29','insurance','保险','3',['f20'],0),
+ ('30','retail','零售与消费','3',['f21'],0),
+ ('31','cyclicals_resources','周期与资源','3',['f22','v13 cyclicals, resources'],0),
+ ('32','reits','地产与 REIT','3',['f23'],0),
+ ('33','platforms','平台与双边市场','3',['f24'],0),
+ ('34','red_flags','危险信号','3',['f25'],0),
+ ('35','optionality','期权与可执行的选择权','3',['v15'],0),
+ ('36','triage_checkpoint','检查点：30 分钟分诊一家公司','3',['f26','v16'],0),
+ ('37','price_last_trade','价格是最后一笔成交；市场先生','4',['m01','i02'],0),
+ ('38','order_book','订单簿','4',['m02'],0),
+ ('39','liquidity_impact','流动性与冲击成本','4',['m03'],0),
+ ('40','market_makers','做市商与价差：从外面看','4',['m04'],0),
+ ('41','plumbing','管道：发行、路由与清算','4',['m23'],0),
+ ('42','players_retail','玩家地图与散户','4',['m05','m06'],0),
+ ('43','institutions','机构','4',['m07'],0),
+ ('44','hedge_funds_shorting','对冲基金与做空','4',['m08'],0),
+ ('45','passive_etf','被动洪流与 ETF 套利','4',['m09'],0),
+ ('46','sell_side','卖方：盈利模型与目标价','4',['m25','f13'],0),
+ ('47','forward_consensus','向前建模与一致预期','4',['m27','f14'],0),
+ ('48','buy_side_variant','买方与差异化观点','4',['m26','f15'],0),
+ ('49','reverse_dcf','反向 DCF：价格与哪些假设相容','4',['v14'],0),
+ ('50','earnings_day','财报日','4',['f16'],0),
+ ('51','two_worldviews','两种世界观','5',['m12'],0),
+ ('52','quant','量化','5',['m14'],0),
+ ('53','arbitrage','套利','5',['m15'],0),
+ ('54','momentum_reflexivity','动量与反身性','5',['m16'],0),
+ ('55','hft_microstructure','高频与微观结构','5',['m17'],0),
+ ('56','leverage_derivatives','杠杆与衍生品','5',['m18'],0),
+ ('57','execution','执行','5',['m19'],0),
+ ('58','earnings_x_multiple','盈利 × 倍数：什么驱动股价','5',['m28'],0),
+ ('59','macro_liquidity','宏观、利率与流动性：共同因子','5',['m29','m11 §2–4'],0),
+ ('60','flows_narrative','资金流、定位与叙事','5',['m30'],0),
+ ('61','crashes','崩盘与流动性黑洞','5',['m20'],0),
+ ('62','referee','裁判：每条规则都是一道伤疤','5',['m24 §1–2'],0),
+ ('63','efficient_markets','有效市场与 Grossman–Stiglitz 悖论','5',['m21'],0),
+ ('64','machine_checkpoint','检查点：一台完整的机器','5',['m22','m31'],0),
+ ('65','immediacy','即时性是有价的','6',['t01'],0),
+ ('66','quoting_spread','双边报价与价差','6',['t02'],0),
+ ('67','inventory','库存：成交那一刻你被迫持有的风险','6',['t03'],0),
+ ('68','measuring_risk','给风险称重：敞口与希腊字母','6',['t04'],0),
+ ('69','hedging','对冲：只留下被付钱的风险','6',['t05'],0),
+ ('70','view_to_bet','从观点到下注','6',['t06'],0),
+ ('71','kelly','下多大：凯利与破产概率','6',['t07'],0),
+ ('72','being_wrong','你一定会错：亏损的不对称与止损','6',['t08'],0),
+ ('73','adverse_selection','逆向选择：会反咬你的对手方','6',['t09'],0),
+ ('74','edge_decay','优势从哪来，又怎样衰减','6',['t10'],0),
+ ('75','pnl_attribution','盈亏归因：强，还是运气好','6',['t11'],0),
+ ('76','psychology_discipline','最后一个对手：自己的心理与纪律','6',['t12','i11'],0),
+ ('77','a_traders_day','交易员的一天','6',['t13'],0),
+ ('78','compounding','复利与亏损的不对称','7',['i04'],0),
+ ('79','risk_not_volatility','风险不只是波动','7',['i12'],0),
+ ('80','diversification','分散的数学：相关性与组合','7',[],1),
+ ('81','second_level_pendulum','二阶思维与钟摆','7',['i10','i09'],0),
+ ('82','active_vs_passive','主动还是被动：费用算术与没有优势者的默认选项','7',['i13'],0),
+ ('83','rules_before_emotion','规则先于情绪：清单与卖出纪律','7',['i14'],0),
+ ('84','finale','终章：脾气、复利与整台机器','7',['i15'],0),
+ ('A1','crypto_stress_test','加密为什么是一场压力测试','A',['t14','m24 §3'],0),
+ ('A2','prediction_markets','预测市场：价格就是概率','A',['t15','t19'],0),
+ ('A3','perps_funding','永续合约与资金费率','A',['t16','t20'],0),
+ ('A4','basis_carry','基差与 carry：delta 中性的套利','A',['t17'],0),
+ ('A5','amm_onchain','AMM 与链上做市：无常损失','A',['t18','t21'],0),
+ ('A6','crypto_finale','尾声：没有护栏时，每条原理被放大','A',['t22'],0),
+]
+pt = {p[0]: p for p in PARTS}
+out = {'track': 'finance', 'title': '金融的逻辑', 'total': len(L),
+       'engine': '资产是对未来现金的索取权；价值是它的折现，价格是最后一笔成交；你的结果是二者之差乘以尺寸减去成本——前提是你活过路径。',
+       'parts': [{'key': k, 'title': t, 'clause': c} for k, t, c in PARTS], 'lessons': []}
+for i, (n, slug, title, part, srcs, new) in enumerate(L):
+    out['lessons'].append({'pos': i + 1, 'n': n, 'file': f'{n}_{slug}.html', 'title': title, 'part': part,
+                           'part_title': pt[part][1], 'new': bool(new), 'sources': [src(s) for s in srcs]})
+used = {s['file'] for l in out['lessons'] for s in l['sources']}
+allsrc = {p[len('all_lessons/'):] for t in T.values() for p in glob.glob(f'all_lessons/{t}/lessons/[0-9]*.html')}
+missing = sorted(allsrc - used)
+assert not missing, missing
+json.dump(out, open('tools/fin_qa/lessons.json', 'w'), ensure_ascii=False, indent=1)
+print(len(L), 'lessons; all', len(allsrc), 'source lessons placed')

@@ -51,6 +51,28 @@ module.exports = [
     ly: `r8 g' g' g' | ees'2 | r8 f' f' f' | d'2~ | d'2`,
     source: WIKI + 'Symphony_No._5_(Beethoven)  (CC BY-SA, <score> 块 0)' },
 
+  /* ───── 第 08 课 ───── */
+  /* 《致爱丽丝》开头叠句（起拍 + 第 1–8 小节第一结尾）。Mutopia 源码是绝对音高、3/8；起拍 \partial 8。 */
+  { piece: 'fur-elise-refrain', voice: 0, name: '右手：起拍 + 第 1–8 小节（第一结尾）', compare: { to: 13 },
+    ly: `e''16 dis'' | e'' dis'' e'' b' d'' c'' | a'8 r16 c' e' a' | b'8 r16 e' gis' b' | c''8 r16 e' e'' dis'' |
+         e'' dis'' e'' b' d'' c'' | a'8 r16 c' e' a' | b'8 r16 e' c'' b' | a'4`,
+    source: MUTOPIA + 'BeethovenLv/WoO59/fur_Elise_WoO59/fur_Elise_WoO59.ly  (Public Domain)' },
+  { piece: 'fur-elise-refrain', voice: 1, name: '左手：第 1–8 小节（第一结尾）', compare: { to: 13 },
+    ly: `r8 | R4. | a,16 e a r16 r8 | e,16 e gis r r8 | a,16 e a r r8 | R4. | a,16 e a r r8 | e,16 e gis r r8 | a,16 e a r`,
+    source: MUTOPIA + 'BeethovenLv/WoO59/fur_Elise_WoO59/fur_Elise_WoO59.ly  (Public Domain)' },
+  /* 莫扎特 K.545 第一乐章：第 1–2 小节，第二主题第 14–15 小节（呈示部）与第 59–60 小节（再现部，\transpose d g, ）。
+     右手由源码的 \relative 换算成绝对音高（strha = \relative c' { r1 d''8 … } → D6）。省略装饰音。
+     注意：第 08 课这几条证人是 2026-12 经网页读取工具逐小节转写的（读了源码，但不是把 .ly 文件下载下来机械解析），strha 的起始行另外逐字核对过。 */
+  { piece: 'k545-home', voice: 0, name: '右手：第 1–2 小节', compare: { to: 8 },
+    ly: `c''2 e''4 g'' | b'4. c''16 d'' c''4 r4`,
+    source: MUTOPIA + 'MozartWA/KV545/K545-1/K545-1.ly  (CC BY-SA 3.0 排版；作品 1788，公有领域)' },
+  { piece: 'k545-home', voice: 0, name: '右手：第二主题，呈示部第 14–15 小节（G 大调）', compare: { from: 12, to: 20, fromB: null, toB: null },
+    ly: `d'''8 b'' g''4. a''16 b'' a''8 g'' | g''8. fis''16 fis''4 r2`,
+    source: MUTOPIA + 'MozartWA/KV545/K545-1/K545-1.ly  (CC BY-SA 3.0 排版；作品 1788，公有领域)' },
+  { piece: 'k545-home', voice: 0, name: '右手：第二主题，再现部第 59–60 小节（C 大调）', compare: { from: 24, fromB: null },
+    ly: `g''8 e'' c''4. d''16 e'' d''8 c'' | c''8. b'16 b'4 r2`,
+    source: MUTOPIA + 'MozartWA/KV545/K545-1/K545-1.ly  (CC BY-SA 3.0 排版；作品 1788，公有领域)' },
+
   /* 巴赫 BWV 846 前奏曲前 8 小节（Mutopia；右手带 \transpose c c'，+12）。 */
   { piece: 'bach-prelude-c', voice: 0, name: '右手琶音（前 8 小节）', transpose: 12,
     ly: `r8 g16 c' e' g c' e' r8 g16 c' e' g c' e' | r8 a16 d' f' a d' f' r8 a16 d' f' a d' f' |

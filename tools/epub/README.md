@@ -5,7 +5,7 @@ Binds the HTML lesson tracks in `all_lessons/` into sideloadable e-books.
 ```bash
 python3 tools/epub/build.py --list                  # show volume slugs
 python3 tools/epub/build.py --volume sport-soccer   # build one
-python3 tools/epub/build.py --all                   # build all 48
+python3 tools/epub/build.py --all                   # build all 49
 python3 tools/epub/validate.py dist/epub/*.epub     # structural check
 ```
 
@@ -28,7 +28,7 @@ The everyday loop after editing a lesson is:
 python3 tools/epub/build.py --all && python3 tools/epub/sync_kobo.py --apply --eject
 ```
 
-Editing one lesson rebuilds in ~11 s and syncs 1 file instead of 48 — measured
+Editing one lesson rebuilds in ~11 s and syncs 1 file instead of 49 — measured
 at 1.4 MB rather than 61 MB.
 
 This works because **the build is reproducible**: rebuilding unchanged sources
@@ -40,7 +40,7 @@ iterates maps in random order. Without that last one every volume looks changed
 on every build.
 
 Reproducibility matters for more than transfer time. Replacing a book makes the
-Kobo re-import it, and re-importing all 48 after every build is how you lose
+Kobo re-import it, and re-importing all 49 after every build is how you lose
 your place in all of them.
 
 Safety: only `Fundamentals/` on the device is ever written to — books you
