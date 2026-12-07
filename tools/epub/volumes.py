@@ -352,6 +352,14 @@ VOLUMES: list[Volume] = [
         [_p("biology", "生命的逻辑")],
     ),
     Volume(
+        "medicine",
+        "医学的逻辑",
+        "zh-CN",
+        "科学",
+        "身体看不见里面，多数病会自己好转或变坏，每一种干预都有代价：怎样才知道一种疗法有没有用，又该怎样替一个病人做决定。",
+        [_p("medicine", "医学的逻辑")],
+    ),
+    Volume(
         "mind",
         "心智：心理学与计算心智",
         "zh-CN",
@@ -408,6 +416,16 @@ VOLUMES: list[Volume] = [
         series_index=4,
     ),
     Volume(
+        "war",
+        "战争的逻辑",
+        "zh-CN",
+        "政治",
+        "打仗双方都亏，为什么不先谈好：战争是一笔没谈成的交易——看不清、信不过、分不开，一副解释而不辩护的眼镜。",
+        [_p("war", "战争的逻辑")],
+        series="社会如何运转",
+        series_index=5,
+    ),
+    Volume(
         "world-regions",
         "世界的逻辑",
         "zh-CN",
@@ -415,7 +433,7 @@ VOLUMES: list[Volume] = [
         "把经济、政治、政体与法律的工具用到今天的世界：一个地区一个地区地读懂它为什么是现在的样子。",
         [_p("world_regions", "世界的逻辑")],
         series="社会如何运转",
-        series_index=5,
+        series_index=6,
     ),
     Volume(
         "arts",

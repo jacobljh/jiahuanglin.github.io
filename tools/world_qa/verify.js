@@ -50,6 +50,7 @@ const SIBS = [
   { name: '政体的逻辑', dir: path.join(ALL, 'regimes/lessons') },
   { name: '经济的逻辑', dir: path.join(ALL, 'economics/lessons') },
   { name: '法律的逻辑', dir: path.join(ALL, 'law/lessons') },
+  { name: '战争的逻辑', dir: path.join(ALL, 'war/lessons') },
 ];
 const sibTitles = {};
 // Files that a consolidation move retires (tools/consolidate/moves/*.json "from") and redirect stubs are not real siblings:
@@ -60,7 +61,7 @@ const MOVED_FROM = (() => { const out = new Set(); const md = path.join(__dirnam
 for (const s of SIBS) { const m = {}; for (const f of fs.readdirSync(s.dir).filter(f => /^\d\d_.*\.html$/.test(f)).sort()) {
   const p = path.join(s.dir, f); if (MOVED_FROM.has(p)) continue; const src = fs.readFileSync(p, 'utf8'); if (src.includes('consolidated-stub')) continue;
   m[f.slice(0, 2)] = h1Of(src); } sibTitles[s.name] = m; }
-const SIB_RE = /地理的逻辑|人类与文明简史|人类简史|政治的逻辑|人类学|刘仲敬思想的逻辑|政体的逻辑|经济的逻辑|法律的逻辑|同一系列|geography|history|politics|anthropology|liu_zhongjing|regimes|economics|law/;
+const SIB_RE = /地理的逻辑|人类与文明简史|人类简史|政治的逻辑|人类学|刘仲敬思想的逻辑|政体的逻辑|经济的逻辑|战争的逻辑|法律的逻辑|同一系列|geography|history|politics|anthropology|liu_zhongjing|regimes|economics|law|war/;
 function sibOf(pre) { for (const k of Object.keys(sibTitles)) if (pre.includes(k)) return k; return null; }
 
 console.log(`verify: ${files.length} file(s) present of ${TOTAL} planned in ${PLAN.dir}${structureOnly ? ' [structure-only]' : ''}`);
