@@ -82,3 +82,5 @@ Agents run on Opus at high effort. The coordinator only instructs, reviews and i
 - validate_chain: "3d" series retired (batons_3d.json → tools/chain/retired/); cross-series check now reads lessons_3d.json last forces vs WM S00-01 → 0 problems. Only failure: synthetic_vision/11 49,226 B > 48 KB budget, pre-existing in HEAD, not ours.
 - linkcheck all_lessons: 0 broken (404.html's 5 absolute paths are expected). Layout probe 375 px en/zh on all 32: fixed 3D 07 legend + 3D 08 label overlap; remaining "pt out" = canvas-clipped strokes (benign).
 - PENDING: EPUB rebuild (transform.py supports bilingual keep_lang); commit only if the user asks.
+- 18:15 COMMITTED 1d10af59 + PUSHED origin/master (user asked). Shared files staged hunk-by-hunk: only vision hunks of all_lessons/index.html (cards) and 20 inbound pages; redesign session's crumb/banner edits left unstaged.
+- 20:24 EPUB: all 54 volumes rebuilt (1,778 lessons), validate.py ok on all 108 files. transform.py now strips the other language from 'English · 中文' readout labels/captions; volumes.py computer-vision description updated. Both tools changes uncommitted.

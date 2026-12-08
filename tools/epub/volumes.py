@@ -89,7 +89,8 @@ VOLUMES: list[Volume] = [
         "Computer Vision and 3D",
         "en",
         "Computers / Computer Vision",
-        "From image formation to multi-view geometry, reconstruction, and neural scene representations.",
+        "One warehouse, built up for readers new to the field: a packing-line camera that learns to see "
+        "and stay right in production, then a small robot that learns where things are in the room.",
         [
             _p("computer_vision", "Computer Vision"),
             _p("computer_vision_3d", "3D Vision"),

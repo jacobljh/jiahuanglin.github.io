@@ -21,6 +21,8 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 
+CJK_RE = re.compile(r"[\u3400-\u9fff\uff00-\uffef]")
+
 VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
@@ -530,6 +532,17 @@ class LessonTransformer(HTMLParser):
             return f"<{body}/>"
         return f"<{body}>"
 
+    def _one_lang(self, text: str) -> str:
+        """Bilingual pages label some widget readouts as 'English · 中文' in one string; keep this book's half."""
+        if " · " not in text or not CJK_RE.search(text) or not re.search(r"[A-Za-z]{2}", text):
+            return text
+        segs = text.split(" · ")
+        if self.lang == "zh":
+            keep = [x for x in segs if CJK_RE.search(x) or not re.search(r"[A-Za-z]{2}", x)]
+        else:
+            keep = [x for x in segs if not CJK_RE.search(x)]
+        return " · ".join(keep) if keep else text
+
     def _emit_widget(self) -> None:
         """Replace one <canvas> with its rendered frames and captured readouts."""
         w = self.widgets.get(self._canvas_i)
@@ -549,13 +562,13 @@ class LessonTransformer(HTMLParser):
             if multi:
                 bits.append(labels.get(f.kind, f.kind))
             if f.caption:
-                bits.append(html.escape(f.caption, quote=False))
+                bits.append(html.escape(self._one_lang(f.caption), quote=False))
             if bits:
                 out.append(f'<p class="frame-label">{" · ".join(bits)}</p>')
             if f.readouts:
                 cells = "".join(
-                    f"<tr><th>{html.escape(k, quote=False)}</th>"
-                    f"<td>{html.escape(v, quote=False)}</td></tr>"
+                    f"<tr><th>{html.escape(self._one_lang(k), quote=False)}</th>"
+                    f"<td>{html.escape(self._one_lang(v), quote=False)}</td></tr>"
                     for k, v in f.readouts
                 )
                 out.append(f'<table class="readout-table"><tbody>{cells}</tbody></table>')
