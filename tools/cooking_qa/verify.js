@@ -22,6 +22,7 @@ const SIBS = [
   { name: '从零学会做饭', dir: path.join(ALL, 'cooking_play/lessons') },
   { name: '酒的逻辑', dir: path.join(ALL, 'drinks/lessons') },
   { name: '金融的逻辑', dir: path.join(ALL, 'finance/lessons') },
+  { name: '品味的逻辑', dir: path.join(ALL, 'taste/lessons') },
 ];
 for (let i = 0; i < args.length; i++) {
   if (args[i] === '--structure-only') structureOnly = true;

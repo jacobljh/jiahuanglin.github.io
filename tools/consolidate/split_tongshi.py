@@ -27,8 +27,8 @@ PATHS = [
   '怎样给一份对未来的索取权定价：折现 → 财报 → 价值区间 → 价格怎样形成 → 价格的驱动 → 仓位与生存 → 时间与组合。原来的五门课已合并成一条 91 课的线（旧链接自动跳转）。',
   ['finance']),
  ('craft', '🍳', '通识 G · 手艺与生活',
-  '把知识变成手艺：做饭、一杯饮品、一杯酒，再到作曲、电影、旅行与身体训练。',
-  ['cooking', 'beverages', 'drinks', 'music', 'film', 'travel', 'training']),
+  '把知识变成手艺：做饭、一杯饮品、一杯酒，再到作曲、电影、旅行与身体训练，最后问怎样判断「好」。',
+  ['cooking', 'beverages', 'drinks', 'music', 'film', 'travel', 'training', 'taste']),
 ]
 SPORTS = ('sports', '🏟️', '运动 H · 竞技的逻辑',
           ['sports-logic', 'soccer', 'hockey', 'basketball', 'baseball', 'american_football', 'tennis', 'golf', 'f1', 'snowboard'])

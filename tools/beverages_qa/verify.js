@@ -45,6 +45,7 @@ const SIBS = [
   { name: '从零学会做饭', dir: path.join(ALL, 'cooking_play/lessons') },
   { name: '酒的逻辑', dir: path.join(ALL, 'drinks/lessons') },
   { name: '医学的逻辑', dir: path.join(ALL, 'medicine/lessons') },
+  { name: '品味的逻辑', dir: path.join(ALL, 'taste/lessons') },
 ];
 const sibTitles = {};
 // skip redirect stubs left by tools/consolidate/apply_moves.py, so a moved lesson's number maps to the live file
