@@ -293,9 +293,41 @@
     } catch (e) { /* ignore */ }
     return false;
   }
+  /* A Chinese title breaks where a reader would: after "\uFF1A" (the part after
+     it goes on its own line) and otherwise only between clauses (after
+     "\uFF0C\u3001\uFF1B"), never inside a word ("结 / 局"). Only for text-only titles. */
+  function clauses(text) {
+    var f = doc.createDocumentFragment();
+    var parts = text.replace(/([\uFF0C\u3001\uFF1B\uFF1A])/g, '$1\u0000').split('\u0000');
+    for (var i = 0; i < parts.length; i++) {
+      if (!parts[i]) continue;
+      var c = doc.createElement('span'); c.className = 'lib-clause';
+      c.textContent = parts[i]; f.appendChild(c);
+    }
+    return f;
+  }
+  function splitTitle() {
+    try {
+      var h = doc.querySelector('main h1');
+      if (!h || h.children.length) return;
+      var t = h.textContent;
+      if (!/[一-鿿]/.test(t)) return;
+      t = t.replace(/^\s+|\s+$/g, '');
+      var i = t.indexOf('\uFF1A');
+      h.textContent = '';
+      if (i > 0 && i < t.length - 1) {
+        h.appendChild(clauses(t.slice(0, i + 1)));
+        var sub = doc.createElement('span'); sub.className = 'lib-title-sub';
+        sub.appendChild(clauses(t.slice(i + 1)));
+        h.appendChild(sub);
+      } else {
+        h.appendChild(clauses(t));
+      }
+    } catch (e) { /* ignore */ }
+  }
   function ready() {
     if (themeAwarePage()) root.setAttribute('data-theme-canvas', 'keep');
-    addToggle(); scanSvgs();
+    splitTitle(); addToggle(); scanSvgs();
   }
   if (doc.readyState === 'loading') doc.addEventListener('DOMContentLoaded', ready);
   else ready();

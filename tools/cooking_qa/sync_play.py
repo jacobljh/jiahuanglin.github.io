@@ -57,7 +57,7 @@ def chrome():
         if not os.path.exists(p): print('missing', f); continue
         t = open(p, encoding='utf-8').read(); o = t; nn = '%02d' % n
         t = re.sub(r'<title>.*?</title>', '<title>%s · %s | 从零学会做饭</title>' % (nn, T[n]), t, count=1, flags=re.S)
-        hdr = ('<header class="topnav"><div class="inner"><a class="crumb-link" href="../../index.html">all_lessons</a><span class="crumb">/</span>'
+        hdr = ('<header class="topnav"><div class="inner"><a class="crumb-link" href="../../index.html">Fundamentals</a><span class="crumb">/</span>'
                '<a class="crumb-link" href="index.html">从零学会做饭</a><span class="crumb">/</span><span class="crumb">%s</span>'
                '<span class="step-pill">第 %d 课 / 共 %d 课</span></div></header>') % (nn, n + 1, TOTAL)
         t = re.sub(r'<header class="topnav">.*?</header>', hdr, t, count=1, flags=re.S)

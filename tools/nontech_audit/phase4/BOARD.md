@@ -53,5 +53,5 @@ principles, this is for educational purpose"; then "instruct, coordinate and rev
   **Medicine: all 19 reviewed.**
 - Final checks: all kit verifiers 0 errors (war 1 accepted warning, rel 2 old 正信 warnings); linkcheck 0 broken outside
   the untracked computer_vision*_new drafts (another session's); EPUB --all via lock: 54 volumes, validate all ok.
-- Not committed yet (awaiting the user). Commit set: all_lessons/{medicine,war}, tools/{med_qa,war_qa},
+- COMMITTED + PUSHED 2a3b53b (origin/master). Commit set was: all_lessons/{medicine,war}, tools/{med_qa,war_qa},
   tools/nontech_audit/phase4, modified tracked files. Exclude dist/, computer_vision*_new/, tools/vision_qa/.

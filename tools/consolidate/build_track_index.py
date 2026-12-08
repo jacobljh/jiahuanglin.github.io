@@ -42,7 +42,7 @@ out = f'''<!doctype html>
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
-<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">all_lessons</a><span class="crumb">/</span><span class="crumb">{c['crumb']}</span><span class="crumb">/</span><span class="crumb">index</span><span class="step-pill">{n} lessons · {c['hours']} read</span></div></header>
+<header class="topnav"><div class="inner"><a class="crumb-link" href="../index.html">Fundamentals</a><span class="crumb">/</span><span class="crumb">{c['crumb']}</span><span class="crumb">/</span><span class="crumb">index</span><span class="step-pill">{n} lessons · {c['hours']} read</span></div></header>
 <main>
 
 <h1>{c['title']}</h1>

@@ -4,7 +4,7 @@ Reads the paths from all_lessons/index.html (sections id="grp-path-*", article o
 import os, re
 ROOT = 'all_lessons'
 s = open(os.path.join(ROOT, 'index.html'), encoding='utf-8').read()
-STYLE = 'margin:14px 0 18px;padding:10px 14px;border-left:3px solid #2a6fdb;background:rgba(42,111,219,.07);border-radius:4px;font-size:14px;line-height:1.55'
+# (2026-12 redesign) the banner is styled by assets/lib.css (.path-banner); no inline style
 n = 0
 for sec in re.finditer(r'<section class="series-group" id="(grp-path-[a-z]+)">(.*?)\n  </section>', s, re.S):
     gid, body = sec.group(1), sec.group(2)
@@ -28,7 +28,7 @@ for sec in re.finditer(r'<section class="series-group" id="(grp-path-[a-z]+)">(.
             if i > 0: parts.append('Before this: ' + link(i - 1) + '.')
             if i < len(tracks) - 1: parts.append('After this: ' + link(i + 1) + '.')
             parts.append('<a href="%s#%s">All paths</a>' % (os.path.relpath(os.path.join(ROOT, 'index.html'), os.path.dirname(f)), gid))
-        banner = '<!-- path-banner --><div class="path-banner" style="%s">%s</div><!-- /path-banner -->' % (STYLE, ' '.join(parts))
+        banner = '<!-- path-banner --><div class="path-banner">%s</div><!-- /path-banner -->' % ' '.join(parts)   # styled by assets/lib.css
         h = open(f, encoding='utf-8').read()
         h = re.sub(r'\n?<!-- path-banner -->.*?<!-- /path-banner -->', '', h, flags=re.S)
         m = re.search(r'<p class="subtitle"[^>]*>.*?</p>', h, re.S) or re.search(r'</h1>', h)

@@ -19,8 +19,8 @@ out = []
 A = out.append
 A('<!doctype html>\n<html lang="zh-CN">\n<head>\n<meta charset="utf-8">\n<meta name="viewport" content="width=device-width,initial-scale=1">')
 A(f'<title>{meta["title"]}</title>\n<link rel="stylesheet" href="style.css">\n</head>\n<body>\n')
-A('<header class="topnav">\n  <div class="inner">\n    <a class="crumb-link" href="../../index.html">all_lessons</a>\n    <span class="crumb">/</span>')
-A(f'    <span class="crumb">{plan["series"]} / lessons</span>\n    <span class="crumb">/</span>\n    <span class="crumb">index</span>\n    <span class="step-pill">{meta["pill"]}</span>\n  </div>\n</header>\n\n<main>')
+A('<header class="topnav">\n  <div class="inner">\n    <a class="crumb-link" href="../../index.html">Fundamentals</a>\n    <span class="crumb">/</span>')
+A(f'    <span class="crumb">{plan["series"]}</span>\n    <span class="crumb">/</span>\n    <span class="crumb">index</span>\n    <span class="step-pill">{meta["pill"]}</span>\n  </div>\n</header>\n\n<main>')
 A(f'<p class="kicker">{meta["kicker"]}</p>\n<h1>{meta["h1"]}</h1>\n<p class="subtitle">{meta["subtitle"]}</p>' + (f'\n{banner}\n' if banner else '\n'))
 for b in meta['blocks']:
     A(f'<div class="callout{(" " + b["cls"]) if b.get("cls") else ""}">\n  <div class="label">{b["label"]}</div>\n  {b["html"]}\n</div>\n')
