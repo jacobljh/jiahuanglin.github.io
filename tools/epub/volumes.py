@@ -229,6 +229,25 @@ VOLUMES: list[Volume] = [
         ],
     ),
     Volume(
+        "os-networking",
+        "Operating Systems and Networking",
+        "en",
+        "Computers / Operating Systems",
+        "How one machine is shared among many programs, and how machines exchange bytes over a network that loses them.",
+        [
+            _p("operating_systems", "Operating Systems"),
+            _p("networking", "Computer Networking"),
+        ],
+    ),
+    Volume(
+        "security",
+        "Security and Cryptography",
+        "en",
+        "Computers / Security",
+        "Threat models, the cryptographic building blocks, and the isolation and careful code that make systems hold.",
+        [_p("security", "Security and Cryptography")],
+    ),
+    Volume(
         "data-intensive-systems",
         "Data-Intensive Systems",
         "en",
