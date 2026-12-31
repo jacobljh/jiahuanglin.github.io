@@ -488,6 +488,14 @@ VOLUMES: list[Volume] = [
         [_p("music_industry", "音乐产业的逻辑")],
     ),
     Volume(
+        "show_business",
+        "娱乐产业的逻辑",
+        "zh-CN",
+        "生活",
+        "你笑了一分钟，没有付钱，那是谁在付？演员经纪、综艺、主播与 MCN、短剧，都是有人站在两拨找不到对方的人中间：它替两边省了什么，又从哪一边收钱。",
+        [_p("show_business", "娱乐产业的逻辑")],
+    ),
+    Volume(
         "artist",
         "艺人的逻辑",
         "zh-CN",

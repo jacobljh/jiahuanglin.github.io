@@ -50,7 +50,7 @@ n=len(L); assert len(B)==n+1
 bat={"in00":B[0]}
 for i in range(n-1): bat[f"{i:02d}-{i+1:02d}"]=B[i+1]
 bat[f"out{n-1:02d}"]=B[n]
-sib=[("演唱会的逻辑","concert"),("作曲的逻辑","music"),("电影的逻辑","film"),("品味的逻辑","taste"),("心理学","psychology"),("经济的逻辑","economics"),("法律的逻辑","law"),("训练的逻辑","training"),("音乐产业的逻辑","music_industry"),("场馆的逻辑","venues")]
+sib=[("演唱会的逻辑","concert"),("作曲的逻辑","music"),("电影的逻辑","film"),("品味的逻辑","taste"),("心理学","psychology"),("经济的逻辑","economics"),("法律的逻辑","law"),("训练的逻辑","training"),("音乐产业的逻辑","music_industry"),("场馆的逻辑","venues"),("娱乐产业的逻辑","show_business")]
 json.dump({"series":"艺人的逻辑","dir":"all_lessons/artist/lessons","parts":[{"name":a,"from":b,"to":c} for a,b,c in PARTS],
 "lessons":[{"n":i,"slug":s,"h1":h,"clock":c} for i,(s,h,c) in enumerate(L)],"batons":bat,"siblings":[{"name":a,"dir":b+"/lessons"} for a,b in sib]},
 open(os.path.join(os.path.dirname(__file__),"lessons.json"),"w"),ensure_ascii=False,indent=1)
