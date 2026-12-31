@@ -1,0 +1,12 @@
+# Facts added by the reviewers of the real-film version (2026-12-30)
+- **30** 《黑寡妇》 3.67亿 worldwide cinema: https://www.cinemablend.com/news/2572346/scarlett-johansson-black-widow-lawsuit-disney-reveals-much-marvel-movie-made-disney-premier-access-theaters (quotes the court filing).
+- **31** Amazon's "first streams" credits a title for getting someone to start **or extend** a subscription (Reuters 2018): not purely new members.
+- **31** 《KPop 猎魔女团》 budget about 1亿 dollars, fee capped at 2000万: https://fortune.com/2025/08/27/kpop-demon-hunters-sony-netflix-rights-deal/ , https://www.rte.ie/news/business/2025/0906/1532062-kpop-hunters-netflix . [~] terms trace to Puck (not opened); some outlets say 25%.
+- **31** [~] cost-plus of one to two tenths: Variety via AOL, https://www.aol.com/entertainment/netflix-chief-doubles-down-streamer-215646935.html (search summary only).
+- **27** Rhythm & Hues filing: Vancouver subsidies, strong dollar, no buyer found (TheWrap's report of the filing). Directors' guild preview rule: the director may ask for a public preview; the 100-person minimum is for the private screening a producer may choose instead.
+- **28** 《给阿嬷的情书》 opened in six provinces and cities, nationwide on 2026-05-03 (source on the page; accounts differ on 青海 or 海南). Second week per day: about 1.7 times, not 2.9.
+- **22** The Legendary–Warner deal ran out in 2014; two 2014 films are outside the 28-film table: 《哥斯拉》 160 / 529.1 and 《300 勇士：帝国崛起》 110 / 330.8 (million dollars, The Numbers). Both positive under the lesson's rule.
+- **23** 《战狼 2》's 2亿 production cost has no stated source in the cited article; its guarantee was paid in instalments tied to release.
+- **21** 《光环》 (Halopedia, Shacknews): 1000万 plus 15% was an opening ask, later lowered and signed; both studios left in October 2006 after Universal failed to get the producers' share cut. The paper behind the 61.7% (its Table 4): it stopped 34 of 40 weak films and passed only 16 of 41 strong ones.
+- **32** (Ho, Ho and Mortimer) revenue-sharing contracts set a minimum stock, about 10 tapes on average; rentals per title about 254 (sharing) against 268 (outright), first month 68 against 54. Cachon and Lariviere: 8 dollars is probably below cost.
+- **33** 《三星堆》: 115万 after three days, 149.5万 after a week (late October reports), consistent with about 180万.
