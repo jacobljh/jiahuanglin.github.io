@@ -1,0 +1,3 @@
+// w15: 传闻 logistic，R0=1%，每 D 小时翻一番（早期）；把握 a(h)=1−.6e^{−h/12}；一周后信任 = 100 − 50R(h) − (1−a)W；先发已知的：传闻速度减半
+const R=(h,k)=>1/(1+99*Math.exp(-k*h)),a=h=>1-.6*Math.exp(-h/12);
+for(const [D,W,hold] of [[5,40,0],[2.5,40,0],[5,40,1],[5,10,0],[5,60,0],[12,40,0]]){const k=Math.log(2)/D*(hold?.5:1);const T=h=>100-50*R(h,k)-(1-a(h))*W;let b=0;for(let h=0;h<=72;h++)if(T(h)>T(b))b=h;console.log({D,W,hold,best:b,Tb:T(b).toFixed(1),T0:T(0).toFixed(1),T48:T(48).toFixed(1),acc:a(b).toFixed(2),R:R(b,k).toFixed(3),wrong10:(100-50*R(10,k)-W).toFixed(1),right20:(100-50*R(20,k)).toFixed(1),wrong30:(100-50*R(30,k)-W).toFixed(1),right40:(100-50*R(40,k)).toFixed(1)})}

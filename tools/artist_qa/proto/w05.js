@@ -1,0 +1,5 @@
+// w05 多写几首. m 首/年, Y 年, p 认真写的一首命中率, w 一首歌要几周. 一年 48 周.
+function rng(seed){let h=(seed^0x9e3779b9)>>>0;h=Math.imul(h^(h>>>16),0x45d9f3b)>>>0;h=(h^(h>>>16))>>>0;const f=()=>{h=(h+0x6D2B79F5)>>>0;let t=h;t=Math.imul(t^(t>>>15),t|1);t^=t+Math.imul(t^(t>>>7),t|61);return((t^(t>>>14))>>>0)/4294967296};f();return f}
+function pe(m,p,w){const have=48/m;const q=Math.min(1,have/w);return p*q*q;}
+function half(n,p){let a=[];for(let i=0;i<200;i++){const r=rng(1000+i);const k=Math.max(1,Math.round(n*Math.pow(2,3*r()-1.5)));let h=0;for(let j=0;j<k;j++)if(r()<p)h++;a.push([k,h]);}a.sort((x,y)=>y[0]-x[0]);let t=0,b=0,nt=0,nb=0;a.forEach((x,i)=>{if(i<100){t+=x[1];nt+=x[0]}else{b+=x[1];nb+=x[0]}});return{share:t/(t+b),rt:t/nt,rb:b/nb,sn:nt/(nt+nb)}}
+if(require.main===module)for(const [m,Y,p,w] of [[10,1,.08,4],[12,2,.08,4],[10,3,.08,4],[10,10,.08,4],[12,3,.08,4],[24,3,.08,4],[16,3,.08,4],[4,3,.08,4],[10,3,.04,4],[10,3,.16,4],[10,1,.16,4]]){const q=pe(m,p,w),n=m*Y,h=half(n,q);console.log({m,Y,p,w},'n',n,'pe',q.toFixed(4),'P',(1-Math.pow(1-q,n)).toFixed(3),'mean',(n*q).toFixed(2),'wait',(1/q).toFixed(1),'half',h.share.toFixed(3),h.rt.toFixed(4),h.rb.toFixed(4),h.sn.toFixed(3));}

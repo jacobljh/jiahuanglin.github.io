@@ -1,0 +1,49 @@
+# FLAGS.md — coordinator rulings (override BIBLE and FACTS paraphrase)
+- R1. A claim needs a FACTS item or a derivation on the page. COULD NOT VERIFY is out, even as a hedge.
+- R2. Motives only if the person stated them on record. No invented scene.
+- 00: lead 周杰伦 (about 1 亿 播放/观看 for the 2022 replay is a count of views, not people; 海口 2023 four nights 15.46 万 入场). Contrast: total world listening.
+- 01: lead Caruso and the gramophone. 「只好 1%，收入多 65%」 is model output only: say so next to it, and give Hamlen's finding (sales rise less than in proportion to voice quality) as the honest limit.
+- 02: lead 周杰伦 at 《超级新人王》 (year and placing disputed: write 「1997 年前后」 or as FACTS words it; 吴宗宪 hired 周杰伦 to write songs, 杨峻荣 pushed for the record), contrast The Beatles at Decca. ρ = 0.5 is generous: real methods for ordinary jobs score lower (FACTS), and no study links auditions to later fame. Consider ρ 0.4 as default if the numbers still read well; report.
+- 03: lead 乐华娱乐, contrast TFBOYS/时代峰峻 (public facts, minors: neutral, brief). Trainees who do not debut owe nothing unless in breach; those who debut repay only their own share. 「出道的人要撑起没出道的人」 is business arithmetic on the company's side, never a debt in the contract. The 10% debut rate and 60 万 are 示意. The baton 03-04 was reworded: take it from lessons.json.
+- 04: lead 乐华 contract terms, contrast Taylor Swift 2018. The artist keeps the advance: write 「除了预付款，一分钱也没分到」. No claim about what "Chinese courts" hold beyond FACTS wording.
+- 05: lead 《Jay》 (2000), contrast 李宗盛《山丘》. 「写五十首挑十首」 only in the hedged FACTS wording; "ten days" is out. A flat hit rate is disputed (Kozbelt): say so in 模型的边界.
+- 06: lead 揽佬《大展鸿图》, contrast 周杰伦《说好不哭》. Large cascades mostly come from one big broadcast, not long person-to-person chains: the R model covers one of two ways a song spreads. Say this in the body, not only in the limits; the widget may add a broadcast term.
+- 13: lead The Beatles 1963 (「至少 240 天」, counted from public show lists), contrast 张学友 60+ tour (324 shows, about 93% Friday–Sunday, never more than 3 days in a row); never mention cancellations or health. ρ/(1−ρ) = 4, 9, 19 is waiting time in multiples of one job: 「平均要等的时间，等于 4 件事的工夫」. 80% → 95% is 「到原来的近五倍」. China: no mandatory daily cap for adult performers found: say nothing beyond FACTS.
+- 14: lead PLEDIS's published fan etiquette, contrast BELIFT LAB's (refuses all gifts). Intermittent reward: the study supports slower fading once reward stops, not that an occasional reward raises p. Widget: the consistency control changes how slowly the behaviour fades.
+- 15: lead Tylenol 1982 (company decisions and dates; recall nationwide on day six; the company was the victim of tampering, so it does not show that a guilty party recovers the same way; do not dwell on the harm: one neutral clause), contrast Perrier 1990 (first explanation wrong). Trust asymmetry is weaker in low-risk fields: hedge. No performer named. The baton's 「两天」「十年」 is a figure of speech: do not back it with data.
+- 16: lead 《晴天》, contrast Kate Bush. The two half-lives are 示意: no source; quote Candia et al. (music's fast phase about 5.6 years) in prose apart from the model and set the model's fast half-life as a control. 23.5 replicates poorly (peaks 14 to 23): hedge.
+- 17: lead 周杰伦 2007, contrast Taylor Swift's masters. 「最适合转身的时候，正是最不需要转身的时候」 is a model result, no study supports it: label it.
+- 18: lead 虚拟邓丽君 2013, contrast ABBA Voyage, which shows a copy can also sell 「在场」: treat it as a real challenge to the lesson's claim, not a footnote. 北京互联网法院: 一审, outcome of any appeal unknown. NO FAKES: not law (2026-12). Deezer: 50%+ of uploads on peak days but 1–3% of streams, partly because it keeps AI tracks out of recommendations. EU Art. 50: hedge as FACTS does.
+- 07: lead Bowie/Ziggy Stardust, contrast 张惠妹/阿密特. Bowie's change was abrupt, not slow: change the step to 「换形象靠一件新作品当理由，快慢都有人做过」. Negativity effect holds for honesty-type traits and reverses for ability: the 16-to-1 model is about 「说到做到」, not about singing one wrong note: say so. Moderately consistent messages can beat highly consistent ones for familiar names. 3 July 1973 is the public announcement.
+- 08: lead Taylor Swift's 1989 Secret Sessions, contrast Weverse. Monthly leave rates about 17% (light) and 6.5% (super) are our conversion of Spotify's six-month figures: say so. Horton & Wohl: no direct quote.
+- 09: lead 周杰伦's listeners, July 2019: never name or hint at any other artist, also not in link text or URL slugs shown. Contrast Melon 2020. Weibo already counted each account once and was still gamed: 去重 helps, is not enough.
+- 10: lead 乐华娱乐 2024, contrast 周杰伦/巨星传奇 filings (the company's money, never "周杰伦 earned"). 「代言消耗名字」 has no study: the constants are assumptions, stated in the body.
+- 11: lead Jordan–Nike (an athlete: say why it still fits), contrast 周杰伦's many brands (reported 34 by 2010, still signed in 2020: it goes against the simple peak: use it honestly). The peak at 8 is a model assumption; what makes n₀ large is part of the lesson. 广告法 penalties: 第六十二条.
+- 12: lead Presley/Parker (「律师的报告认定」, never 「法院判定」; which income the 50% covered is disputed), contrast 杰威尔's written approval right (never used in the period covered). No figure for Chinese commissions.
+- FACTS_name lists about 20 items per lesson: use the 5–8 the argument needs.
+
+## Canon from finished lessons (other lessons must agree)
+- verify.js reports "dangling href index.html" until the index page is built: expected, ignore.
+- 04: advance 800 万, artist share 30%, 300 万 a year. Year 5: recouped from the artist's share → artist 0 beyond the advance, company 700 万; recouped off the total → 210 万 / 490 万. First payout in year 9.
+- 05: 8% per song: 10 songs 56.6%, 24 86.5%, 30 91.8%, 72 rushed 76.7%; the more prolific half takes 74.2% of the hits. 《Jay》: November 2000, 10 songs, after nearly two years of contract songwriting.
+- 06: R = 0.9: 4.9 万; ads doubled 9.5 万; +0.1 shares 31.3 万; the claim holds only above R = 0.8. R = 1.2 from one person: 64 of 200 runs pass a million; from ten: 193. 杰威尔 founded 2007 with 方文山 and 杨峻荣. 《说好不哭》 16 September 2019, over 300 万 copies (张, not people) in the first hour. 06 ends on 「名字，就是下一首歌的第一批听众」.
+- 07: odds ×1.2 kept, ÷20 broken (one slip cancels 16.4 kept promises; about keeping one's word, not ability). After 16 kept 94.9%, one slip 48.0%. Slip chance = 0.2 × distance; belief grows only under 5.7%. 3 July 1973 is the public announcement.
+- 08: 10万 new listeners a month, 3% become fans, leave 17% / 6% a month → 25万 fans; doubling arrivals or halving departures both 50万 in the long run, after one year 17.5万 vs 9.8万. Leave rates are our conversion.
+- 09: 周杰伦 35 → top 20 → top 4 → 1, 17–21 July 2019; 影响力 is platform points, not people. 2,000 × 500 beats 500,000 × 1; counting each account once, 250 accounts per person ties.
+- 13: waits of 4 / 9 / 19 jobs at 80 / 90 / 95%. 张学友 60+: 324 shows over 961 days. Beatles 1963: 「至少 240 天」 everywhere.
+- 14: 100 people a year → 3.8 visits a week, 42% on a given morning; one exception in ten → 7.7 and 67%.
+- 15: best hour 16 (89 points); wrong at 10 → 58; right at 20 → 93; with 「先说已经知道的」 best hour 27, 94 points. Tylenol share 三成多 → 不足一成 → about 三成 after a year; nationwide recall on day six.
+- 10: best share of time for works: 45% over 10 years, 35% over 5, 15% over 3, 0 over 1–2. All-jobs earns 38% of the best split over ten years (3.24 vs 8.47). 乐华 2024: 90.9% 艺人管理, 5.5% music, about 61% of 艺人管理 revenue paid to artists.
+- 11: totals 4 brands 2.75, 8 → 3.33 (peak), 9 → 3.31, 16 → 2.45; the ninth pays 0.37 and lowers the total by 0.02.
+- 12: agent stops at 2 weeks on 15%, 8 on 50%, 11 if both sides count together; artist's take 115.6 万 → 91.6 万. Deals: agent 16, artist 8, cost 98 万 over ten years; the rate cancels out. 周杰伦 holds 40% of 杰威尔. Presley/Parker settled 1983, no ruling on the commission.
+- 00: 274 years to meet everyone (19 round the clock); 200 hours to record one song (示意). 2022 replay close to 一亿次 views (次, not people). 00 promises that 05 and 10 do the 「多试几次」 arithmetic.
+- 01: top share 39.5%, top ten 99.3%, first is 1.65× second. Caruso 100 英镑 for ten arias vs nearly 1.5 万英镑 for the company; 01 promises 04 explains that split.
+- 02: ρ 0.40: true best 2.4%, top 1% 13.3%; five rounds 12.8% and 46.5%. 周杰伦 「1997 年（也有资料写 1998 年）」「没有拿到冠军」. 02 promises 09 explains votes versus people.
+- 03: one trainee 60 万, one debut 600 万, one lasting artist 3000 万 (示意); gains 56.5 / 10.7 / 2.0 points in years 1 / 3 / 5. Debuted artists repay only their own share. 乐华 7 万多份 applications, 106 signed.
+- 16: 100 万 a day at the peak, 55 万 heat (halves every 8 weeks) + 45 万 old works (every 8 years); week 27 heat 9.6%, 48.3 万 still listening; one-song singer 13.9 万. 16 must use 08's and 10's FINISHED numbers (08: two pools, 25万 fans; 10: all-jobs earns 38% of the best split, it is not the lowest).
+- 17: turn in year 5 9.49, year 11 7.85, never 7.35. 杰威尔: 「2007 年，和方文山、杨峻荣办起了」, no date, no shares beyond the 40% in 12.
+- 18: 《晴天》 31 July 2003. Conclusion: presence can be copied too; what cannot is the person's consent and responsibility for a promise.
+- Changed in review: 02 「平均胜过」 82.9% (default), 74.4% (50 people), 96.5% (five rounds): never 90%. 03: EJAE cut. 01: the Caruso promise about 04 is weakened. 10: early totals 2.01 and 2.85. 12: at 50% the widget shows 57 万, at 15% 98 万.
+- 17 (after review): 「第 5 年转身最好」 comes from one modelling rule: never repeat it. Only 「拖到很晚比较差」 (year 11 worse than year 5) holds.
+- 16: fans after new listeners halve: 25万 → 20.6万 (1 year), 14.4万 (3 years), 12.5万 in the end.
+- 17 new claim: waiting until there is nothing left to lose earns less over 15 years than leaving at the peak (7.85 vs 9.49; 8.02 vs 8.68 under the other rule); exception in the limits box. 12: the company advances costs, deducts the artist's share, then splits (as in 04).

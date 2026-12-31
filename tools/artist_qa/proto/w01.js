@@ -1,0 +1,4 @@
+// 01: 100 singers, q=.99^i, share ∝ q^s, cap per singer (water-filling)
+const sh=(s,cap)=>{const n=100,w=[...Array(n)].map((_,i)=>.99**(i*s));let out=Array(n).fill(0),free=[...Array(n).keys()],left=1;
+ while(free.length){const W=free.reduce((a,i)=>a+w[i],0);const over=free.filter(i=>left*w[i]/W>cap+1e-12);if(!over.length){free.forEach(i=>out[i]=left*w[i]/W);break}over.forEach(i=>out[i]=cap);left-=cap*over.length;free=free.filter(i=>!over.includes(i));if(left<=1e-12)break}return out};
+for(const [s,c] of [[1,1],[10,1],[25,1],[50,1],[100,1],[50,.01],[50,.02],[50,.05],[50,.1],[50,.2],[10,.02]]){const x=sh(s,c),S=(a,b)=>x.slice(a,b).reduce((p,q)=>p+q,0);console.log('s',s,'cap',c,'top',(100*x[0]).toFixed(1),'top10',(100*S(0,10)).toFixed(1),'last50',(100*S(50,100)).toFixed(3),'1/2',(x[0]/x[1]).toFixed(2),'sum',S(0,100).toFixed(4),'n with >=0.1%',x.filter(v=>v>=.001).length)}
