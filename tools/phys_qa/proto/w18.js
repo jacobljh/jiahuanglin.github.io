@@ -1,66 +1,34 @@
-// proto/w18.js — prototype + arithmetic for 18_finale (「打破一种对称：守恒量开始漂移」).
-// Run: node tools/phys_qa/proto/w18.js   (light, single-file)
-// Model (mirrors the widget): unit-mass particle in 2-D, U = ½k(1 + ε sin Ωt)(x² + (1+α)y²), Ω = 1.7.
-//   k = 0: free particle (all three symmetries); k > 0, α = 0, ε = 0: central force about the origin
-//   (rotation + time, translation broken by the fixed centre); α > 0 breaks rotation; ε > 0 breaks time.
-//   Start (x, y, vx, vy) = (1, 0, 0.3, 0.8); velocity Verlet, dt = 1e-3, T = 40.
-//   Drift measures: |p − p0|/|p0| (vector), |L − L0|/|L0|, |E − E0|/|E0| (E includes U at the current t).
-// Re-derivation: Fx = −∂U/∂x = −k(t)x, Fy = −k(t)(1+α)y. Torque τ = xFy − yFx = −k(t)·α·x·y (zero iff α = 0).
-//   dE/dt = v·(a + ∇U) + ∂U/∂t = ∂U/∂t = ½kεΩ cos(Ωt)(x² + (1+α)y²)  (zero iff ε = 0).
-//   dp/dt = F (zero iff k = 0).
-var OM = 1.7;
-function f(x, d){ return (+x).toFixed(d === undefined ? 3 : d); }
-function e(x){ return (+x).toExponential(1); }
-function run(k, al, ep, T, dt){
-  T = T || 40; dt = dt || 1e-3;
-  var x = 1, y = 0, vx = 0.3, vy = 0.8, t = 0;
-  function kk(t){ return k*(1 + ep*Math.sin(OM*t)); }
-  function E(){ return 0.5*(vx*vx + vy*vy) + 0.5*kk(t)*(x*x + (1 + al)*y*y); }
-  function L(){ return x*vy - y*vx; }
-  var E0 = E(), L0 = L(), px0 = vx, py0 = vy, P0 = Math.hypot(px0, py0);
-  var dE = 0, dL = 0, dP = 0, Emin = 1, Emax = 1, Lmin = 1, Lmax = 1, Eend = 1;
-  var ax = -kk(t)*x, ay = -kk(t)*(1 + al)*y, n = Math.round(T/dt), i;
-  var xmin = 1, xmax = 1, ymin = 0, ymax = 0;
-  for(i = 0; i < n; i++){
-    vx += 0.5*dt*ax; vy += 0.5*dt*ay; x += dt*vx; y += dt*vy; t += dt;
-    ax = -kk(t)*x; ay = -kk(t)*(1 + al)*y; vx += 0.5*dt*ax; vy += 0.5*dt*ay;
-    var re = E()/E0, rl = L()/L0, rp = Math.hypot(vx - px0, vy - py0)/P0;
-    dE = Math.max(dE, Math.abs(re - 1)); dL = Math.max(dL, Math.abs(rl - 1)); dP = Math.max(dP, rp);
-    Emin = Math.min(Emin, re); Emax = Math.max(Emax, re); Lmin = Math.min(Lmin, rl); Lmax = Math.max(Lmax, rl); Eend = re;
-    xmin = Math.min(xmin, x); xmax = Math.max(xmax, x); ymin = Math.min(ymin, y); ymax = Math.max(ymax, y);
-  }
-  return {E0:E0, L0:L0, P0:P0, dE:dE, dL:dL, dP:dP, Emin:Emin, Emax:Emax, Lmin:Lmin, Lmax:Lmax, Eend:Eend, box:[xmin, xmax, ymin, ymax]};
-}
-function pct(x){ var v = 100*x; return v < 0.01 ? '<0.01%' : (v < 10 ? v.toFixed(2) : v.toFixed(1)) + '%'; }
-function show(name, k, al, ep){ var r = run(k, al, ep);
-  console.log(name, 'p', pct(r.dP), '(' + e(100*r.dP) + '%)', ' L', pct(r.dL), '(' + e(100*r.dL) + '%)', ' E', pct(r.dE), '(' + e(100*r.dE) + '%)',
-    ' E/E0 range', f(r.Emin, 3) + '–' + f(r.Emax, 3), 'end', f(r.Eend, 3), ' L/L0 range', f(r.Lmin, 3) + '–' + f(r.Lmax, 3), ' box', r.box.map(function(v){ return f(v, 2); }).join(',')); return r; }
-
-console.log('--- presets (lesson §四) ---');
-show('自由粒子 k=0         ', 0, 0, 0);
-show('中心力 k=1            ', 1, 0, 0);
-show('压扁势阱 α=0.5        ', 1, 0.5, 0);
-show('规律随时间变 ε=0.3    ', 1, 0, 0.3);
-console.log('--- prose cases ---');
-show('α=0.02 (small asym)   ', 1, 0.02, 0);
-show('ε=0.05 (small)        ', 1, 0, 0.05);
-show('both α=0.5 ε=0.3      ', 1, 0.5, 0.3);
-show('k=0 α=0.5 ε=0.3 (dead)', 0, 0.5, 0.3);
-show('k=2 central           ', 2, 0, 0);
-console.log('--- integrator check: halve dt on the central case (drift should shrink ~4x) ---');
-[1e-3, 5e-4].forEach(function(dt){ var r = run(1, 0, 0, 40, dt); console.log('dt', dt, 'E drift', e(100*r.dE) + '%', 'L drift', e(100*r.dL) + '%'); });
-
-console.log('--- §二 plug-in numbers ---');
-// torque at (0.6, 0.4) with k = 1, α = 0.5: τ = −kαxy
-var tau = -1*0.5*0.6*0.4; console.log('τ at (0.6,0.4), k=1, α=0.5:', f(tau, 3), '; as share of L0 = 0.8 per unit time:', f(100*Math.abs(tau)/0.8, 1) + '%');
-// dE/dt at t = 0 with k = 1, ε = 0.3, start (1, 0): ½kεΩ·cos0·(1)
-var E0c = 0.5*(0.09 + 0.64) + 0.5*1*1; var dEdt = 0.5*1*0.3*OM*1*1;
-console.log('E0 (k=1) =', f(E0c, 3), '; dE/dt at t=0 (ε=0.3) =', f(dEdt, 4), '=', f(100*dEdt/E0c, 1) + '% of E0 per unit time');
-console.log('L0 = 1·0.8 − 0·0.3 =', f(0.8, 1), '; |p0| =', f(Math.hypot(0.3, 0.8), 3), '; E0 free =', f(0.5*0.73, 3));
-// dp/dt at start for k = 1: F = (−1, 0)
-console.log('F at start (k=1) = (−1, 0); |F|/|p0| per unit time =', f(1/Math.hypot(0.3, 0.8)*100, 0) + '%');
-
-console.log('--- self-check 18 ---');
-// Q2: α = 0, ε = 0.3: L stays, E drifts, p drifts; dE/dt at t=0 as above
-show('Q2 α=0 ε=0.3          ', 1, 0, 0.3);
-console.log('Q2 dE/dt(0) =', f(dEdt, 3), 'per unit time, E0 =', f(E0c, 3), '→', f(100*dEdt/E0c, 0) + '% of E0 per unit time; τ = −kαxy = 0 since α = 0');
+// w18.js — 课 18 原型与算术。Run: node tools/phys_qa/proto/w18.js
+// 链条（一行一节，因为…所以必须问…）
+// 一 因为星够不着、只有光来，所以必须问：一个光子总共能带什么？→ 方向、能量、时间、偏振，再加数目（19–28 课的地图）
+// 二 因为清单里最简单的是方向，所以先问：只有方向能读出什么？→ 夹角，读不出远近 → 天球 = 缺了距离剩下的样子
+// 三 因为方向会随时间变，所以加上时间：所有星绕同一点转，15°/h → 可「天转」和「地转」给出一模一样的方向
+// 四 因为看天分不出谁在转，所以必须找一个不看天的实验 → 傅科摆，转速 15.04°/h × sinφ → 地在转，而且转速认得纬度
+// 五 因为摆的转速只跟纬度有关，轴和竖直方向的夹角就是关键，所以问：星空自己能不能直接给出纬度？→ 天极高度 = 纬度，中天高度 = 90° − |φ − δ|
+// 六 动手：把 φ、δ、日子放进同一条式子；看见「最高的时刻」天天往前挪
+// 七 因为挪动说不通「一天转一圈」，所以必须问：地球一天到底转多少？→ 约 361°，恒星日短 3.93 分钟，一年多一圈
+// 八 因为方向和时间都用上了，天上还是大片「空」的，所以问：那里真的没有星吗？→ 135 个光子/0.1 s：看不见是来得太稀 → 19
+'use strict';
+const D=Math.PI/180,P=(...a)=>console.log(...a);
+const SID=23+56/60+4.0905/3600, RATE=360/SID;               // FACTS 18 恒星日
+P('sidereal h',SID.toFixed(5),'rate',RATE.toFixed(4),'deg/h');
+P('per day extra deg',(360/365.2422).toFixed(4),'total/day',(360+360/365.2422).toFixed(2),'min',(360/365.2422/RATE*60).toFixed(3),'(24-SID)min',((24-SID)*60).toFixed(3));
+P('30 d (min)',(30*(24-SID)*60).toFixed(1),' 15 d',(15*(24-SID)*60).toFixed(1),' 90 d',(90*(24-SID)).toFixed(2),'h  365.24 d',(365.2422*(24-SID)).toFixed(2),'h');
+P('--foucault'); for(const [n,f] of [['LA',34.11],['Beijing',39.91],['pole',90],['Singapore',1.28],['30',30]]){const r=RATE*Math.sin(f*D);P(n,'sin',Math.sin(f*D).toFixed(4),'deg/h',r.toFixed(3),'period h',(360/r).toFixed(2));}
+P('Paris 11.3 deg/h -> lat',(Math.asin(11.3/RATE)/D).toFixed(1),' period',(360/11.3).toFixed(1));
+P('pendulum 12.2 m T',(2*Math.PI*Math.sqrt(12.2/9.8)).toFixed(2),'s; turn per swing deg',(RATE*Math.sin(34.11*D)/3600*7.01).toFixed(4),'10 min',(RATE*Math.sin(34.11*D)/6).toFixed(2));
+P('angles: 1cm subtends 1" at m',(0.01*206264.8).toFixed(0),' fist 10cm/60cm deg',(Math.atan(.1/.6)/D).toFixed(1),' moon 31\' deg',(31/60).toFixed(3));
+// ---- widget model
+function calc(phi,dec,day){const s=Math.sin(phi*D)*Math.sin(dec*D),c=Math.cos(phi*D)*Math.cos(dec*D);
+  const alt=H=>Math.asin(Math.max(-1,Math.min(1,s+c*Math.cos(H*D))))/D;const mx=alt(0),mn=alt(180);
+  let up=mn>=0?24:mx<=0?0:2*Math.acos(-s/c)/D/RATE;
+  let tr=12-day*(24-SID);              // 中天时刻，从正午起算的小时数（12 = 午夜）
+  tr=((tr%SID)+SID)%SID; let dark=0;const N=720;for(let i=0;i<N;i++){const t=6+12*(i+.5)/N;if(alt((t-tr)*RATE)>0)dark+=12/N;}
+  return {mx,mn,up,tr,dark,clock:(tr+12)%24};}
+const show=(n,...a)=>{const r=calc(...a);P(n,'max',r.mx.toFixed(1),'min',r.mn.toFixed(1),'up',r.up.toFixed(1),'dark',r.dark.toFixed(1),'clock',Math.floor(r.clock)+':'+String(Math.round(r.clock%1*60)).padStart(2,'0'));};
+const S={polaris:89.37,vega:38.78,sirius:-16.72,canopus:-52.70},C={bj:39.91,gz:23.13,sh:31.23,sg:1.28,syd:-33.87,la:34.11};
+show('bj polaris 0',C.bj,S.polaris,0);show('bj canopus',C.bj,S.canopus,0);show('gz canopus',C.gz,S.canopus,0);show('sh canopus',C.sh,S.canopus,0);
+show('bj sirius 0',C.bj,S.sirius,0);show('bj sirius 90',C.bj,S.sirius,90);show('bj sirius 183',C.bj,S.sirius,183);show('syd sirius',C.syd,S.sirius,0);show('syd polaris',C.syd,S.polaris,0);show('bj vega',C.bj,S.vega,0);show('la polaris',C.la,S.polaris,0);
+P('dec limit Beijing',C.bj-90,' always up dec >',90-C.bj);
+P('--mags'); P('1 mag',(100**.2).toFixed(3),' sun/moon 14 mag',(10**(.4*14)).toExponential(2));
+const F0=8.8e5,A=Math.PI*.35**2;P('pupil cm2',A.toFixed(4),'mag0/s',(F0*A).toExponential(3),'mag6/s',(F0*A*10**-2.4).toFixed(0),'per .1s',(F0*A*10**-2.4*.1).toFixed(0),'mag 11 per .1s',(F0*A*10**-4.4*.1).toFixed(2));

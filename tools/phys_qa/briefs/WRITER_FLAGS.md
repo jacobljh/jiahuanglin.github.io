@@ -69,3 +69,20 @@
 ## 14 (W4)
 - Mechanical = electrical 0.7178 J/turn. Ørsted lecture story labelled myth. Check 「你自己可以这样想象」; cooktop/transformer
   one-liners; stalled motor draws more current (qualitative).
+
+# 2026-12-30 astronomy extension (18–29): rulings and quotable numbers
+- 23: spec_check had the electron spin factor twice for Ca → Ca⁺ (fixed). RULING: writer's ground-state absorber ratio 348/347/344/325 at 1.5/5/20/100 Pa replaces BIBLE_ASTRO F.23's 402/402/400/388; 「约 400 倍」 only as the FACTS value for the real spectrum. Ca⁺ share 99.7% (1.5 Pa), 98.5% (20 Pa).
+- 24: lawn-model Proxima = 380 km (1 AU = 1.4 m). Gaia DR4 reach ≈ 10,000 pc. Sirius B ≈ 0.0081 R☉.
+- 24: coordinator fixed the parallax sketch (lines crossed title and p label).
+- 25: RULING halo a = 3 kpc, v∞ = 220 (gives 230 km/s at 8.3 kpc, as FACTS); mass ratios 5.8 at 30 kpc, 9.6 at 50 kpc replace 4.4 / 7.4. 230 km/s ⇒ 1.02×10¹¹ M☉ (1.05 belongs to 233.6). β Aur edge-on 2.18 + 2.13; published 2.376 + 2.291 ⇒ i ≈ 77°.
+- 26: RULING pp + CNO, mass slider to 5 M☉. Toy Sun stops at 15.0 MK, 0.47 R☉; toy ignition limit ≈ 0.14 M☉ (real ≈ 0.08); 0.05 M☉ peaks 1.11 MK. Turn-off 2.9 M☉ (Hyades), 0.93 M☉ (47 Tuc).
+- 21: RULING r₀ scales as λ^(6/5): 10 m 0.99″ vs 200 mm 1.16″ (replaces 1.12 / 1.27). Useful magnification: 0.43×D(mm) where the eye just keeps up; 2×D rule of thumb.
+- 22: target fills 10⁻³ of the field, mirror emissivity 5% (示意); skin 306 K, 9.5 µm (replaces 310 K, 9.3 µm); cold-dust preset 100 K at 25 µm.
+- 27: widget needs ≥ 3 transits; 1/215 chance; 3.5×10⁹ photons. 28: model stops at 62 Hz (real signal peaks near 150 Hz); 35 Hz → stop 0.128 s; τ(35 Hz) 0.165 s; light escape ≈ 5 万年 rough estimate.
+- 18: widget day slider = days since midnight culmination (FACTS has no right ascensions); night fixed 18:00–6:00 示意. Polaris δ 89.37°.
+- 19: dark sky 22 ⇒ SNR 26.7 dark / 10.2 city / 20.4 with ×4 time or 400 mm (replaces 25.6 / 51.1). 20: sphere 200/1000 mm 20.9 µm vs 3.36 µm; path error 3.12 µm at the central focus.
+- REVIEW 21–22 done. Hubble on the Moon ≈ 110 m everywhere; 280 K peak 10.3 µm; the 0.0002 K radio argument removed (wrong). RULING: the two unsourced standard-physics sentences on galactic radio light (22) are accepted.
+- TODO after 23's review: 「铁和同温度的气体」 must say dense gas (浓密的气体), to agree with 22's limits box.
+- REVIEW 23–24 done (dense-gas wording fixed there). 24 widget: candles fail when the calibrator cannot be measured (0.3 mas → 16%, 1 mas → 量不出). RULING: listed standard-physics additions accepted.
+- REVIEW 25–26 done. RULING: 25 keeps the spherical M(<r) formula for the disc; the lesson discloses the error (161 vs ≈183 km/s at 8.3 kpc). 26: toy 5 M☉ stops at 2450 万度; Hyades turn-off 2.9 粗算 / 2.3–2.5 from the model table.
+- REVIEW 27–29 done. 「相当少见」 replaces 「最少见」 for hot Jupiters (index too). α limit quoted with ±0.4 systematic.

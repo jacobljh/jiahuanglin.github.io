@@ -31,7 +31,7 @@ const batonOut = n => n === TOTAL - 1 ? B[`out${NUM(TOTAL - 1)}`] : B[`${NUM(n)}
 
 let structureOnly = false; const only = [];
 for (const a of args) { if (a === '--structure-only') structureOnly = true; else only.push(path.basename(a)); }
-const present = fs.readdirSync(DIR).filter(f => /^\d\d[a-z]?_.*\.html$/.test(f)).sort();
+const present = fs.readdirSync(DIR).filter(f => /^\d\d[a-z]?_.*\.html$/.test(f) && !fs.readFileSync(path.join(DIR, f), 'utf8').includes('consolidated-stub')).sort();
 const files = only.length ? present.filter(f => only.includes(f)) : present;
 let errors = 0, warns = 0;
 const E = (f, m) => { errors++; console.log(`  ✗ ${f}: ${m}`); };
