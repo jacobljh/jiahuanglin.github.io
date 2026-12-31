@@ -48,7 +48,9 @@ m_ = open(M).read()
 a = re.search(r'<article class="series" id="%s".*?</article>' % re.escape(aid), m_, re.S)
 if not a: sys.exit('no article ' + aid)
 art = a.group(0)
-new = re.sub(r'(<div class="lesson-list"[^>]*>\n).*?(\n      </div>)', lambda mm: mm.group(1) + '\n'.join(body) + mm.group(2), art, count=1, flags=re.S)
+# (?:.*?\n)?? also matches a list with no rows yet; without it an empty list silently stayed empty.
+new, hit = re.subn(r'(<div class="lesson-list"[^>]*>\n)(?:.*?\n)??(      </div>)', lambda mm: mm.group(1) + '\n'.join(body) + '\n' + mm.group(2), art, count=1, flags=re.S)
+if not hit: sys.exit('no lesson-list in ' + aid)
 new = re.sub(r'<span class="series-count">\d+ lessons</span>', f'<span class="series-count">{total} lessons</span>', new, count=1)
 new = re.sub(r'href="[^"]*" *(>Open series)', f'href="{tix}"\\1', new, count=1) if 'Open series' in new else new
 print(aid, total, 'lessons' + (f' ({len(main)} + {total - len(main)})' if '--extra' in opts else ''))
