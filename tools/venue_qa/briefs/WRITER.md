@@ -1,0 +1,10 @@
+# WRITER.md
+You write the lesson files assigned to you, one after another, nothing else. Allowed files: your lessons and `tools/venue_qa/proto/` files named after them. No skill applies. Do not spawn agents. Do not touch git, the plan, the facts, other lessons or index pages.
+1. Read `tools/venue_qa/briefs/BIBLE.md` in full, `FLAGS.md` (rulings override everything), `lessons.json` (your batons and neighbours), your FACTS sections in full incl. 「最适合扛这一课的真实例子」, COULD NOT VERIFY and 时效性, `FACTS_accounts.md` §1 (the running books), and both exemplars `all_lessons/venues/lessons/03_sightline.html` and `09_dark_nights.html`.
+2. Decide the one question of the lesson and the 5–8 steps that force each other. Write them down as one sentence each before drafting; if you can swap two steps without damage, the chain is not tight yet.
+3. Prototype the model in node with the real inputs. If the spec's model is wrong or its 反直觉 fails, fix it, and report it.
+4. `python3 tools/venue_qa/scaffold.py NN`, then fill every TODO. Copy the exemplars' tone: a concrete building first, plain short sentences, one worked case carried through, numbers introduced one at a time and always with what they measure.
+5. Check: `node tools/venue_qa/verify.js FILE.html` → 0 errors (「planned but not written yet」 warnings are fine); kpi.js for every widget number quoted in prose; layout.js at 320 and 700 in each preset → out-of-bounds 0. One screenshot of the widget is allowed: `node tools/design/shot.js OUT.png PAGE --width 390 --height 1100 --scale 1 --scroll 100 --eval "window.scrollTo(0,document.querySelector('.widget').getBoundingClientRect().top+scrollY-60);1"`  (one Chrome at a time; save outside the repo). Look at it and fix overlaps.
+6. Reread the finished page once as a reader who has never thought about arenas. Cut anything that repeats or that you cannot trace to FACTS.
+Machine rule (16 GB Mac): no full builds, suites, whole-repo lint; no http.server; nothing in the background.
+Final reply, short, per lesson: path, size, verify result, model changes, FACTS conflicts, sentences a reviewer should check.
